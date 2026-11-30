@@ -8,6 +8,69 @@ retained as reported release history, not current guarantees or benchmark eviden
 
 # Changelog
 
+## [0.12.2] - 2026-11-30
+
+### Upgrade notes
+
+- Re-run the installer after upgrading: the shipped skill, guide and role texts changed.
+- **Model-authored graphs are no longer supported.** Setup refuses briefs with `decompose: true`, and
+  `flowcrew guide <run-id> <text> --plan <file>` exits 2 before anything is stored. Use the fixed work → gate → repair
+  workflow; to change the structure of a task, prepare a new run with retained outputs declared as inputs. Finish or
+  cancel any run admitted with a model-authored graph (planner stages or a replaced plan) before upgrading: this
+  version's `status`, `cancel` and `land` refuse its records. The `plan` role is removed. Fixed-graph runs from
+  earlier versions keep working.
+- In new runs, plain guidance is queued for the next eligible author invocation, and a required command must pass: a
+  failure is no longer excused because the command also failed on the setup base. Runs admitted earlier keep the
+  behaviour of their original runtime pin.
+- `changes.patch`, gate change views and output archives contain only files Git would admit:
+  - files the source tracked at setup;
+  - new files the project's own `.gitignore` files do not exclude;
+  - every declared output.
+  Ignored, untracked byproducts that are not declared outputs no longer reach deliveries; raw command receipts still
+  record them.
+- When the project is the top level of a Git work tree (including a linked worktree), the run's project copy now holds
+  an ordinary repository cloned from the source: the source HEAD, history, tags, index and `core.filemode`, with no
+  remote or hooks. Authors and declared commands find it by normal discovery. Provider invocations and declared
+  commands no longer receive an invocation-private synthetic Git context, and explicit Git environment values are
+  accepted. The root `.git` is never delivered. Other projects have no repository, as before.
+
+### Fixed
+
+- **Git inside runs.** Declared commands that use Git (`git checkout-index`, `git describe`, tracked-file lists) no
+  longer fail with exit 128 inside a run, and authors see their real changes in `git status` and `git diff`.
+- **Generated files in deliveries.** Ignored byproducts of declared commands no longer appear in `changes.patch` or
+  output archives, and no longer mark a delivery `unreviewed`.
+- **Process-group closure on macOS.** Darwin reports `EPERM` instead of `ESRCH` while a group's members are only
+  exiting; closure now waits for the group to empty instead of reporting it not closed. Every closure waits at most
+  once, and a group with foreign identity evidence is still refused without a signal.
+- **Control defects.**
+  - A committed append is reported as committed when the follow-up status read fails.
+  - Numeric results from older pinned operations are decoded correctly.
+  - Error output claims no effects only for setup.
+  - Resume settles received results, restores the safe base and checks frozen inputs before new work.
+- **Records.** An unreadable original is refused as unreadable. A retired dormant repair keeps its disposition.
+- A direct exit code survives an unconfirmed process closure.
+
+### Changed
+
+- **Work role.** The work-stage instructions add an adapted Ponytail section ("write the smallest complete change",
+  MIT notice shipped).
+- **Research briefs.** A research brief that can end in a claimed improvement asks for an evidence card: the
+  production baseline, decision data separate from search data, a compute-matched control, the search size and the
+  cost.
+- **`changes.patch`.** It carries every selected project change against the setup base, not only declared outputs.
+- **A refused setup** is shown as ended, with its reason and one session notification.
+- **Documentation.** README, guide, skills and examples state each fact once, in one owner document, and link to it.
+- **Release-time checks.** The private-text and tracked-ignored checks run at the release boundary instead of at
+  every test start.
+- **Removed.**
+  - Planner stages, plan answers, plan revisions, replacement intents and the `plan` role.
+  - The 0.11 configuration files the engine no longer read (`config/agents`, `config/workflows`, `config/skills`,
+    `config/defaults.yaml`, `validation.json`).
+  - The static purity scanner, the recurring scale benchmark and unused fixture corpora.
+  - Duplicate checks across ops, records, contract, core and exec, each removed fact checked by mutation against its
+    remaining holder.
+
 ## [0.12.1] - 2026-11-25
 
 ### Upgrade notes
