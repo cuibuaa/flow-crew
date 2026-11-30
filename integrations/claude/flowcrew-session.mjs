@@ -1,6 +1,6 @@
 import {observeStatus} from '../../rewrite-src/host/identity.mjs';
 // Standalone Claude Code hook. The explicit configuration file argument declares
-// { storeRoots: [absolute paths], tasksRoot: absolute path to Claude's tasks }.
+// Exactly { storeRoots: [nonempty unique absolute paths], tasksRoot: absolute path to Claude's tasks }.
 import { createHash, randomUUID } from 'node:crypto';
 import { closeSync, fsyncSync, linkSync, mkdirSync, readFileSync, readdirSync,
   renameSync, unlinkSync, writeFileSync, openSync, realpathSync, statSync } from 'node:fs';
@@ -11,13 +11,11 @@ import { pathToFileURL } from 'node:url';
 /** @typedef {import('../../rewrite-src/contract/runtime.js').RunStatusFile} RunStatusFile */
 /** @typedef {{storeRoots: string[], tasksRoot: string}} Config */
 /** @typedef {{storeRoot: string, run: string, id: string, created: boolean, closed: boolean, reported?: string}} Slot */
-/** @typedef {{key: string, run: string, status?: RunStatusFile, closed: boolean}} Observation */
+/** @typedef {{key: string, run: string, status?: RunStatusFile, unavailable?: string, closed: boolean}} Observation */
 
-import { parseRunStatusFile, parsePublicRunStatus, statusLabel, activityNotices as notices, commandLimit } from '../../rewrite-src/contract/status.mjs';
+import { parseRunStatusFile, parsePublicRunStatus, statusLabel, activityNotices as notices, commandLimit, consumerDisposition } from '../../rewrite-src/contract/status.mjs';
 /** @param {unknown} value */
 export const valid = value => parsePublicRunStatus(value).ok;
-const terminal = new Set(['complete', 'accepted_blocked', 'incomplete', 'failed', 'cancelled']);
-const actionable = new Set([...terminal, 'parked', 'escalated']);
 /** @param {any} value */
 const object = value => value !== null && typeof value === 'object' && !Array.isArray(value);
 /** @param {any} value @param {string[]} required @param {string[]} optional */
@@ -93,7 +91,7 @@ function entries(directory) {
 /** @param {RunStatusFile} status */
 const activityDetails = status => notices(status).map(item => `${'source' in item ? `${item.source} ${item.lastTool ?? 'execution'}` : `command ${item.command}`}; stage ${item.stage ?? 'none'}: ${item.notice?.message}`).join('; ');
 /** @param {RunStatusFile} status */
-const details = status => `${statusLabel(status)}${status.stopReason === null ? '' : ` (${status.stopReason})`}; stage ${status.focus === null ? 'none' : status.focus === status.currentStage ? status.step.stageLabel ?? status.focus : status.focus}; `
+const details = status => `${statusLabel(status)}${status.preparationReason ? `: ${status.preparationReason}` : ''}${status.stopReason === null ? '' : ` (${status.stopReason})`}; stage ${status.focus === null ? 'none' : status.focus === status.currentStage ? status.step.stageLabel ?? status.focus : status.focus}; `
   + `C2 gate ${status.backstop.gateSuffix}/3, failure ${status.backstop.failureSuffix}/4; usage ${status.usage.state}; `
   + (status.attention ? `attention: ${status.attention.detail}; ` : '')
   + (activityDetails(status) ? `${activityDetails(status)}; ` : '')
@@ -116,9 +114,9 @@ const transition = ({ key, status }) => status ? JSON.stringify([key, statusLabe
 // A pure step; folding these steps over an observed sequence is the Wake policy.
 /** @param {readonly Observation[]} observed @param {Readonly<Record<string, Slot>>} runs */
 export function decideWake(observed, runs) {
-  const reports = observed.filter(item => item.status && (actionable.has(item.status.status) || item.status.interruption || statusLabel(item.status) === 'unknown' || notices(item.status).length > 0 || commandLimit(item.status))
+  const reports = observed.filter(item => item.status && (consumerDisposition(item.status).report || item.status.interruption || notices(item.status).length > 0 || commandLimit(item.status))
     && runs[item.key]?.reported !== transition(item));
-  const kind = reports.length ? 'report' : observed.some(item => item.status ? !terminal.has(item.status.status) : !item.closed) ? 'wait' : 'done';
+  const kind = reports.length ? 'report' : observed.some(item => item.status ? consumerDisposition(item.status).task !== 'completed' : !item.closed) ? 'wait' : 'done';
   const next = { ...runs };
   for (const item of reports) next[item.key] = { ...runs[item.key], reported: transition(item) };
   return { kind, reports, runs: next };
@@ -152,7 +150,7 @@ async function sync(config, session) {
   const owner = `claude:${session}`, directory = join(config.tasksRoot, session);
   const records = join(directory, '.flowcrew-state'), reservations = join(records, 'ids');
   durableDirectory(reservations);
-  /** @type {Map<string, {storeRoot: string, run: string, status?: RunStatusFile, withdrawn?: boolean}>} */
+  /** @type {Map<string, {storeRoot: string, run: string, status?: RunStatusFile, unavailable?: string, withdrawn?: boolean}>} */
   const sources = new Map();
   for (const file of entries(records)) {
     if (!file.isDirectory() || file.name === 'ids') continue;
@@ -168,7 +166,7 @@ async function sync(config, session) {
     try { status = read(join(storeRoot, 'runs', run.name, 'status.json')); } catch { /* unavailable */ }
     const parsed = parseRunStatusFile(status);
     const supported = parsed.ok && parsed.value.run === run.name;
-    if (status?.requester === owner) sources.set(key, { storeRoot, run: run.name, status: supported && parsed.ok ? await observeStatus(parsed.value) : undefined });
+    if (status?.requester === owner) sources.set(key, { storeRoot, run: run.name, status: supported && parsed.ok ? await observeStatus(parsed.value) : undefined, ...(!parsed.ok && parsed.kind === 'unavailable' ? {unavailable:parsed.detail} : {}) });
     else if (supported && sources.has(key)) sources.set(key, { storeRoot, run: run.name, withdrawn: true });
   }
   /** @type {Observation[]} */
@@ -179,10 +177,10 @@ async function sync(config, session) {
     const { storeRoot, run, status } = source, root = join(records, key);
     durableDirectory(root);
     const closed = read(join(root, 'closed')) === true;
-    const text = status ? details(status) : 'unavailable; status.json missing, invalid or unreadable';
+    const text = status ? details(status) : `unavailable; ${source.unavailable ?? 'status.json missing, invalid or unreadable'}`;
     /** @param {string} taskId */
     const entry = taskId => ({ id: taskId, subject: `FlowCrew ${run}`, description: text, activeForm: `FlowCrew ${run}: ${text}`,
-      status: !status ? 'in_progress' : terminal.has(status.status) ? 'completed' : status.status === 'pending' ? 'pending' : 'in_progress',
+      status: !status ? 'in_progress' : consumerDisposition(status).task,
       blocks: [], blockedBy: [] });
     const generations = entries(root).filter(file => /^slot-[0-9]+$/.test(file.name)).map(file => Number(file.name.slice(5)));
     let generation = generations.length ? Math.max(...generations) : 0;
@@ -232,9 +230,9 @@ async function sync(config, session) {
       }
       const next = { ...before, ...entry(slot.id), blocks: before?.blocks ?? [], blockedBy: before?.blockedBy ?? [] };
       if (JSON.stringify(before) !== JSON.stringify(next)) publish(path, next, false, root);
-      const isClosed = closed || Boolean(status && terminal.has(status.status));
+      const isClosed = closed || Boolean(status && consumerDisposition(status).task === 'completed');
       if (isClosed) publish(join(root, 'closed'), true, true);
-      observed.push({ key, run, status, closed: isClosed }); runs[key] = { ...slot, created: true, closed: isClosed };
+      observed.push({ key, run, status, unavailable:source.unavailable, closed: isClosed }); runs[key] = { ...slot, created: true, closed: isClosed };
       break;
     }
   }
@@ -243,8 +241,8 @@ async function sync(config, session) {
 
 /** @param {readonly Observation[]} observed */
 export function statusLine(observed) {
-  const active = observed.filter(({ status, closed }) => status ? !terminal.has(status.status) : !closed);
-  return active.length ? `FlowCrew: ${active.map(({ run, status }) => `${run} ${status ? `${statusLabel(status)}${status.focus ? `/${status.focus === status.currentStage ? status.step.stageLabel ?? status.focus : status.focus}` : ''}${status.step.label ? `; now ${status.step.label}` : ''}` : 'unavailable'}`).join(' | ')}\n` : '';
+  const active = observed.filter(({ status, closed }) => status ? consumerDisposition(status).task !== 'completed' : !closed);
+  return active.length ? `FlowCrew: ${active.map(({ run, status, unavailable }) => `${run} ${status ? `${statusLabel(status)}${status.focus ? `/${status.focus === status.currentStage ? status.step.stageLabel ?? status.focus : status.focus}` : ''}${status.step.label ? `; now ${status.step.label}` : ''}` : `unavailable${unavailable ? `; ${unavailable}` : ''}`}`).join(' | ')}\n` : '';
 }
 
 // Each transition has its own immutable claim. Filesystem exclusivity decides
@@ -262,7 +260,7 @@ export async function observe(config, session, event) {
       if (publish(join(claims, digest(transition(item))), true, true)) reports.push(item);
     }
     decision.reports = reports;
-    decision.kind = reports.length ? 'report' : observed.some(item => item.status ? !terminal.has(item.status.status) : !item.closed) ? 'wait' : 'done';
+    decision.kind = reports.length ? 'report' : decideWake(observed, decision.runs).kind;
   }
   return { ...decision, observed, line: statusLine(observed) };
 }
@@ -293,9 +291,11 @@ export async function runHook(payload, config, event = 'Stop') {
   try {
     const session = payload?.session_id;
     if (!matches(session, /^[A-Za-z0-9_-][A-Za-z0-9._-]*$/) || !requester(`claude:${session}`)) throw new Error('Invalid Claude session_id');
-    if (!fields(config, ['storeRoots', 'tasksRoot']) || !Array.isArray(config.storeRoots) || !config.storeRoots.length
-      || ![...config.storeRoots, config.tasksRoot].every(path => typeof path === 'string' && isAbsolute(path))
-      || new Set(config.storeRoots).size !== config.storeRoots.length) throw new Error('Expected absolute storeRoots and tasksRoot in hook config');
+    if (!fields(config, ['storeRoots', 'tasksRoot'])) throw new Error('Expected exactly storeRoots and tasksRoot in hook config');
+    if (!Array.isArray(config.storeRoots) || !config.storeRoots.length
+      || ![...config.storeRoots, config.tasksRoot].every(path => typeof path === 'string' && isAbsolute(path)))
+      throw new Error('Expected nonempty absolute storeRoots and absolute tasksRoot in hook config');
+    if (new Set(config.storeRoots).size !== config.storeRoots.length) throw new Error('Expected unique storeRoots in hook config');
     if (!['Stop', 'SessionStart', 'Wake', '--statusline'].includes(event)) throw new Error('Unknown hook event');
     if (event === 'Wake') return { ...await waitForWake(config, session), stdout: '' };
     const snapshot = await observe(config, session, event);

@@ -2,6 +2,7 @@ import { initializeEvidence } from '../../dist-rewrite/records/evidence.js';
 import { it, expect, vi } from 'vitest';
 import { mkdir, writeFile, readFile, readlink, symlink, link, lstat, readdir, chmod, access, unlink, rename, utimes } from 'node:fs/promises';
 import { dirname, join, resolve } from 'node:path';
+import { pathToFileURL } from 'node:url';
 import { createHash } from 'node:crypto';
 import { fixture, known } from '../fixtures/rewrite-host.js';
 import { stateFixture } from '../fixtures/rewrite-state.js';
@@ -62,6 +63,84 @@ it(("native selective import preserves raw byte names, modes, links and nested G
   finally {
     await f.close();
   }
+});
+it('full setup clones a top-level repository or linked worktree with source history, index and working bytes', async () => {
+  const f = await fixture();
+  try {
+    const source = join(f.outside, 'repository');
+    await mkdir(source);
+    const git = await nativeTool('git');
+    const run = async (cwd: string, ...args: string[]) => (await nativeExec([git, '-c', 'core.fsmonitor=false', '-C', cwd, ...args])).stdout;
+    await run(source, 'init', '--template=');
+    await run(source, 'config', 'user.name', 'Fixture');
+    await run(source, 'config', 'user.email', 'fixture@example.invalid');
+    await writeFile(join(source, 'tracked'), 'committed');
+    await writeFile(join(source, '.gitignore'), 'ignored\n');
+    await mkdir(join(source, 'outside'));
+    await writeFile(join(source, 'outside', 'tracked'), 'sparse tree');
+    await run(source, 'add', '.');
+    await run(source, 'commit', '-m', 'base');
+    await run(source, 'tag', 'baseline');
+    await writeFile(join(source, 'tracked'), 'second commit');
+    await run(source, 'commit', '-am', 'second');
+    const pool = join(f.outside, 'pool');
+    await nativeExec([git, 'clone', '--bare', '--no-hardlinks', source, pool]);
+    await writeFile(join(source, '.git', 'objects', 'info', 'alternates'), join(pool, 'objects') + '\n');
+    await mkdir(join(source, '.git', 'hooks'));
+    await writeFile(join(source, '.git', 'hooks', 'pre-commit'), '#!/bin/sh\nexit 1\n', { mode: 0o755 });
+    const linked = join(f.outside, 'linked');
+    await run(source, 'worktree', 'add', '-b', 'linked', linked);
+    const shallow = join(f.outside, 'shallow');
+    await nativeExec([git, 'clone', '--depth=1', '--template=', pathToFileURL(source).href, shallow]);
+    const sparse = join(f.outside, 'sparse');
+    await nativeExec([git, 'clone', '--template=', source, sparse]);
+    await run(sparse, 'sparse-checkout', 'init', '--cone', '--sparse-index');
+    await run(sparse, 'sparse-checkout', 'set', 'inside');
+    const monitor = join(source, '.git', 'hooks', 'fsmonitor');
+    await writeFile(monitor, '#!/bin/sh\nprintf called > "$(git rev-parse --git-path monitor-called)"\n', { mode: 0o755 });
+    const sources = [source, linked, shallow, sparse];
+    // Git may add objects to a source's object store while reading it (a sparse index expands); nothing else may change.
+    const sourceState = (path: string) => contentIdentity(path, ['.git/objects']);
+    for (const [index, input] of sources.entries()) {
+      await run(input, 'config', 'core.filemode', 'false');
+      await writeFile(join(input, 'tracked'), 'staged');
+      await run(input, 'add', 'tracked');
+      await writeFile(join(input, 'tracked'), 'unstaged');
+      await writeFile(join(input, 'added'), 'staged addition');
+      await run(input, 'add', 'added');
+      await writeFile(join(input, 'untracked'), 'untracked');
+      await writeFile(join(input, 'ignored'), 'ignored');
+      await run(input, 'config', 'core.fsmonitor', monitor);
+      const before = await Promise.all(sources.map(sourceState));
+      const target = join(f.work, 'clone-' + index);
+      const s = await setupFixture(false);
+      try { known(await setup({ ...s.request, project: input, target }, s.context)); }
+      finally {
+        const journal = await state.openJournal(s.location, 'read');
+        if (journal.ok) known(await state.reclaimRecordOperations(journal.value));
+        await s.f.close();
+      }
+      expect(await Promise.all(sources.map(sourceState))).toEqual(before);
+      expect((await lstat(join(target, '.git'))).isDirectory()).toBe(true);
+      expect(await run(target, 'rev-parse', 'HEAD')).toBe(await run(input, 'rev-parse', 'HEAD'));
+      expect(await run(target, 'log', '--format=%H')).toBe(await run(input, 'log', '--format=%H'));
+      expect(await run(target, 'tag')).toBe(await run(input, 'tag'));
+      expect([await run(target, 'ls-files', '--stage', '-z'), await run(target, 'cat-file', 'blob', ':added')])
+        .toEqual([await run(input, 'ls-files', '--stage', '-z'), 'staged addition']);
+      expect(await run(target, 'config', '--bool', 'core.filemode')).toBe('false\n');
+      expect(await run(target, 'remote')).toBe('');
+      await expect(access(join(target, '.git', 'objects', 'info', 'alternates'))).rejects.toMatchObject({ code: 'ENOENT' });
+      await expect(access(join(target, '.git', 'hooks'))).rejects.toMatchObject({ code: 'ENOENT' });
+      expect(await run(target, 'rev-parse', '--git-common-dir')).toBe('.git\n');
+      expect(await contentIdentity(target, ['.git'])).toBe(await contentIdentity(input, ['.git']));
+    }
+    const nested = join(source, 'subdirectory');
+    await mkdir(nested);
+    await writeFile(join(nested, 'ordinary'), 'nested project');
+    const target = join(f.work, 'non-top-level');
+    known(await state.recordOperation(f.journal, 'construct', { module, method: 'importTask', args: [nested, target, true] }));
+    await expect(access(join(target, '.git'))).rejects.toMatchObject({ code: 'ENOENT' });
+  } finally { await f.close(); }
 });
 it.each([false, true])('native no-replace publication race has one winner and never changes an occupied file, directory or symlink (copier noise=%s)', async (noise) => {
   const f = await fixture();
@@ -245,7 +324,7 @@ async function setupFixture(tmpOutside: boolean, insideHome = false) {
   await writeFile(join(source, 'ordinary'), 'source');
   const location = { ...f.location, run: 'Setup' }, scratch = join(f.location.storeRoot, 'work', 'Setup', 'tmp');
   await mkdir(scratch, { recursive: true });
-  const declaration = { ...f.brief.declaration, commands: [{ id: 'verify', argv: ['synthetic-verify'], env: {
+  const declaration = { ...f.brief.declaration, outputs:[{path:'ordinary',kind:'file' as const,existing:'replace' as const}], commands: [{ id: 'verify', argv: ['synthetic-verify'], env: {
    TMPDIR: join(tmpOutside ? f.root : cache, 'tmp') }, inputs: [], required: true }] };
   const bytes = Buffer.from('---\n' + JSON.stringify((({ body, ...rest }) => rest)(declaration)) + '\n---\n' + declaration.body),
    ref = identifyEvidence(bytes), brief = { ...f.brief, declaration, bytes: ref, digest: ref.sha256 };
@@ -261,15 +340,17 @@ async function setupFixture(tmpOutside: boolean, insideHome = false) {
    process, configRoot: f.configRoot, environment: privateEnvironment, privateEnvironment, abort: new AbortController().signal } };
 }
 
-it.each([false, true])('setup preserves any declared TMPDIR without a grant (outside=%s)', async outside => {
-  const s = await setupFixture(outside);
+it('completed setup binds original outputs and the copied base without launching work', async () => {
+  const s = await setupFixture(false);
   try {
     const measured = known(await setup(s.request, s.context));
     expect(measured).not.toHaveProperty('nativeGrant');
     expect(measured.commands).toEqual([]);
     const journal = known(await state.openJournal(s.location, 'read')), events = known(await state.readEvents(journal, 0));
     const authority = events.find(e => e.payload.type === 'run_authority')!.payload.authority;
-    expect(authority.commands[0].env.TMPDIR).toBe(s.request.brief.declaration.commands[0].env.TMPDIR);
+    const original=JSON.parse(Buffer.from(known(await readEvidence(journal,measured.outputs[0]))).toString());
+    expect(original).toMatchObject({path:'ordinary',snapshot:{kind:'file'}});
+    expect(authority.outputs[0]).toMatchObject({path:'ordinary',write:'project'});
     expect(events.some(e => e.payload.type === 'process' || e.payload.type === 'ownership')).toBe(false);
     // One complete fact binds the project base and its measurement.
     expect(measured.tree).toMatch(/^[0-9a-f]{64}$/);
@@ -351,7 +432,7 @@ it.each([false, true])('frozen input copy has independent inodes and mutation is
     try {
       const writer = known(await state.openWriter(journal, held, 'execution'));
       const { launchInvocation } = await import('../../dist-rewrite/host/process.js');
-      const receipt = known(await launchInvocation({}, { argv: [process.execPath, '-e', "require('fs').writeFileSync('frozen.txt','changed')"], cwd: s.target, env: {} }, s.context.process(writer), s.context.abort));
+      const receipt = known(await launchInvocation({ argv: [process.execPath, '-e', "require('fs').writeFileSync('frozen.txt','changed')"], cwd: s.target, env: {} }, s.context.process(writer), s.context.abort));
       expect(receipt).toMatchObject({ state: 'closed', exit: 0 });
       expect(await readFile(copy, 'utf8')).toBe('changed');
       expect(await readFile(original, 'utf8')).toBe('original');

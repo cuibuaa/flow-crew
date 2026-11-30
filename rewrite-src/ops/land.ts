@@ -9,7 +9,7 @@ import { lstatSync } from 'node:fs';
 import { resolve, join, dirname } from 'node:path';
 import { idSchema, executionBoundary, parseValue } from '../contract/brief.js';
 import { z } from 'zod';
-import { openJournal, readEvents, appendEvents } from '../records/state.js';
+import { openJournal, appendEvents } from '../records/state.js';
 import { readProjection } from '../records/state.js';
 import { validateRecordLayout } from '../records/content.js';
 import { rawEvidence, reclaimTargets } from '../records/held.js';
@@ -31,7 +31,7 @@ export interface LandReport {
 
 export interface UnmetAcceptance { readonly criterionId: string; readonly reason: string }
 
-/** The only landing operation: preserve the declared outputs, then reclaim the run's bytes. A run must be terminal, closed
+/** The only landing operation: preserve declared outputs and every project change, then reclaim the run's bytes. A run must be terminal, closed
  * and held under its epochs; a preservation failure deletes nothing. */
 export async function land(location: RunLocation, processFactory: ProcessPortsFactory,
   unitContext: RunContext, acceptUnmet: readonly UnmetAcceptance[] = []): Promise<Result<LandReport>> {
@@ -110,9 +110,7 @@ export async function land(location: RunLocation, processFactory: ProcessPortsFa
     };
     const outputs = await retainOutputs(scope);
     if (!outputs.ok) return outputs;
-    const fresh = await readEvents(journal, 0);
-    if (!fresh.ok) return fresh;
-    const appended = await appendEvents(writer, fresh.value.at(-1)?.seq ?? 0, [{ type: 'outputs_preserved', receipt: outputs.value }]);
+    const appended = await appendEvents(writer, null, [{ type: 'outputs_preserved', receipt: outputs.value }]);
     if (!appended.ok) return appended;
     const latest = await readProjection(journal);
     if (!latest.ok) return latest;
@@ -120,13 +118,12 @@ export async function land(location: RunLocation, processFactory: ProcessPortsFa
     if (outputs.value.preserved) {
       if (await fs.realpath(targets.project) !== targets.project) return refuse('invalid', 'Aliased project cannot be reclaimed');
       const delivery = join(resolve(location.storeRoot), 'deliveries', location.run);
-      // Delivery derives the patch scope from the same preserved outputs, against setup's base.
+      // The archive holds declared outputs; the patch carries the whole project against setup's base.
       const archived = await recordOperation<readonly AcceptedUnmetCriterion[]>(journal, 'gc', { module: new URL('../records/content.js', import.meta.url).href,
         method: 'materializeDelivery', args: [journal, outputs.value.artifacts, delivery, projection.launch.setup.tree, entries] });
       if (!archived.ok) return archived;
       acceptedUnmet = archived.value;
-      const cursor = await readEvents(journal, 0); if (!cursor.ok) return cursor;
-      const recorded = await appendEvents(writer, cursor.value.at(-1)?.seq ?? 0, [{ type: 'delivery_preserved',
+      const recorded = await appendEvents(writer, null, [{ type: 'delivery_preserved',
         at: new Date().toISOString(), delivery }]);
       if (!recorded.ok) return recorded;
       // Once the durable archive fact exists, retry needs neither the pin nor raw evidence.
@@ -179,8 +176,7 @@ export async function controlPreparation(location: RunLocation, command: string)
     const delivery = preserved?.delivery ?? join(resolve(location.storeRoot), 'deliveries', location.run);
     if (!preserved) {
       await fs.mkdir(delivery, { recursive: true });
-      const events = await readEvents(journal, 0); if (!events.ok) return events;
-      const recorded = await appendEvents(writer, events.value.at(-1)?.seq ?? 0,
+      const recorded = await appendEvents(writer, null,
         [{ type: 'delivery_preserved', at: new Date().toISOString(), delivery }]);
       if (!recorded.ok) return recorded;
     }

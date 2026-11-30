@@ -101,13 +101,6 @@ export async function composeInput(request: AttemptRequest, schema: AnswerSchema
     add('Working copy', `You work in \`${scope.layout.project}\`, a copy of the read-only source \`${state.launch.setup.project}\`; a path under the source`
       + ` in the task means the same relative path under the copy. Write scratch files only in \`${workspace}\`.`);
 
-    if (stage.purpose === 'plan' && request.plan.plan.stages.some(item => item.id !== stage.id)) {
-      const settled = new Set(context.settledStageIds ?? []);
-      add('Current plan', list(request.plan.plan.stages, item => `${item.id}: ${item.purpose} by ${item.role}`
-        + (item.after.length ? `, after ${item.after.join(', ')}` : '') + (settled.has(item.id) ? ', settled' : '')
-        + (item.purpose === 'gate' && item.repair ? `, a repairable rejection runs ${item.repair.stage}` : '')));
-      add('Roles', list(state.launch.roles, role => `${role.id}: ${role.description}`));
-    }
 
     // Command results, as files the model can open.
     const { commands, reusedCommands } = request.commandReview ?? {
@@ -139,7 +132,8 @@ export async function composeInput(request: AttemptRequest, schema: AnswerSchema
       const patch = resolve(workspace, 'change.patch'), baseDirectory = resolve(workspace, 'base');
       const change = await changeSince(scope.journal, base, tree, patch, baseDirectory);
       if (!change.ok) return change;
-      add('Change under review', `The base is the project as it was before any stage ran. Everything that differs from it is in \`${change.value.patch}\`:\n\n`
+      add('Change under review', `The base is the project as it was before any stage ran. Selected changes are in \`${change.value.patch}\`:\n\n`
+        + "The working copy has an ordinary root Git repository cloned from the source when the source is the top of a work tree (including a linked worktree), with source HEAD, history, tags, index and filemode, no source remotes or hooks, and all setup working bytes. Other projects have no repository. Root `.git` is checkpointed and restored with the project but never selected for review or delivery. Provider invocations and declared commands use normal Git discovery and any explicitly supplied Git variables, without an invocation-private synthetic Git environment. Internal evidence operations retain their own Git environment. Files tracked at setup remain selected even when ignored; other files follow only the project's per-directory `.gitignore` rules, with every declared output selected even if ignored. Directory outputs contain selected children. Without Git metadata, setup's tracked set is the base minus those ignores. Host global excludes and `.git/info/exclude` do not apply.\n\n"
         + fenced(change.value.stat || 'No change.')
         + (change.value.unpatched ? `\n\nThe end of that file also lists ${change.value.unpatched} differences a patch cannot carry (modes, empty directories, special files).` : '')
         + `\n\nTo get a copy of the base in \`${baseDirectory}\`, run:\n\n${fenced(change.value.baseCommand)}`

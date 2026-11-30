@@ -4,7 +4,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { parseBrief } from '../dist-rewrite/contract/brief.js';
 import { parseRuntime } from '../dist-rewrite/contract/runtime.js';
-import { admitPreparation } from '../dist-rewrite/ops/preparation.js';
+import { admitPreparation } from '../dist-rewrite/ops/setup.js';
 
 const examples = new URL('../examples/', import.meta.url).pathname;
 const names = (await readdir(examples)).filter(name => name.endsWith('.brief.md')).map(name => name.slice(0, -'.brief.md'.length)).sort();

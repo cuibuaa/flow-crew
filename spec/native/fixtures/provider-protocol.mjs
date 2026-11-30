@@ -23,7 +23,6 @@ export function nativePrompt(backend, text) {
   });
   const guidance = section('Operator guidance');
   return { text, instruction, schema, kind: schema.properties.kind.const,
-    revision: schema.properties.answer?.properties?.baseRevision?.const,
     project: process.cwd(), workspace: String(process.env.TMPDIR), stage: { purpose: schema.properties.kind.const },
     commands: results, section, guidance: guidance === undefined ? [] : [{ text: guidance }],
     correction: section('Your previous answer was not accepted') };

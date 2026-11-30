@@ -4,7 +4,7 @@ import { mkdir, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { stateFixture, get } from '../fixtures/rewrite-state.js';
 import { identifyCommand, runDeclaredCommand } from '../../dist-rewrite/exec/command.js';
-import { recorderFactory } from '../../dist-rewrite/ops/main.js';
+import { recorderFactory } from '../../dist-rewrite/ops/ports.js';
 import { readEvents, reserveCommand } from '../../dist-rewrite/records/state.js';
 
 const gate = vi.hoisted(() => ({ beforeLimit: undefined as undefined | (() => Promise<void>),
@@ -33,7 +33,7 @@ async function prepare(body: string, durationMs?: number) {
   await mkdir(ports.scratch, { recursive: true });
   const abort = new AbortController();
   return { f, command, key, reservation, ports, abort,
-    run: (againstBase = false) => runDeclaredCommand({ command, key, reservation, againstBase },
+    run: () => runDeclaredCommand({ command, key, reservation },
       { scope: f.scope, writer: f.execution, process: ports, abort: abort.signal }) };
 }
 
@@ -54,28 +54,6 @@ it('a command ending while its limit append is held commits all invocation recor
     expect(types.indexOf('command_limit')).toBeLessThan(types.indexOf('process'));
     expect(types.at(-1)).toBe('command');
   } finally { gate.beforeLimit = undefined; held.resolve(); t.abort.abort(); await running; await t.f.close(); }
-});
-
-it('a base-run limit record failure fails the run without committing the main receipt', async () => {
-  const t = await prepare("if(process.cwd().endsWith('_base.tree'))setTimeout(()=>process.exit(1),8000);else process.exit(1)", 5000);
-  let limits = 0;
-  const record = t.ports.recordProcess;
-  t.ports.recordProcess = payload => payload.type === 'command_limit'
-    ? (limits++, Promise.resolve({ ok: false, kind: 'unavailable', detail: 'base limit journal refused' })) : record(payload);
-  try {
-    expect(await t.run(true)).toMatchObject({ ok: false, kind: 'unknown', detail: expect.stringContaining('base limit journal refused') });
-    expect(limits).toBe(1);
-    expect((await t.f.projection()).commands).toHaveLength(0);
-    expect(get(await readEvents(t.f.journal, 0)).filter(event => event.payload.type === 'process')).toHaveLength(2);
-  } finally { t.abort.abort(); await t.f.close(); }
-});
-
-it('main and base limits share exactly one journal fact for their reservation', async () => {
-  const t = await prepare('setTimeout(()=>process.exit(1),1200)', 500);
-  try {
-    expect(await t.run(true)).toMatchObject({ ok: true, value: { base: { ok: true, execution: { state: 'complete', exit: 1 } } } });
-    expect(get(await readEvents(t.f.journal, 0)).filter(event => event.payload.type === 'command_limit')).toHaveLength(1);
-  } finally { t.abort.abort(); await t.f.close(); }
 });
 
 it('a real record-operation conflict during after-capture stays run-level with no command receipt', async () => {

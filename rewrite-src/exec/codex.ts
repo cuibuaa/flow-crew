@@ -4,10 +4,8 @@ import { randomUUID } from 'node:crypto';
 import { resolve } from 'node:path';
 import type { Adapter, BackendReply, BackendRequest, Ending } from '../contract/runtime.js';
 import type { LiveInvocation } from '../contract/live.js';
-import type { Ref, Result } from '../contract/brief.js';
-import { validateRecordRef } from '../records/evidence.js';
-import { invokeBackend, observeActivity, type TransportContext } from './transport.js';
-import { readUsage } from './usage.js';
+import type { Result } from '../contract/brief.js';
+import { invokeBackend, observeActivity, completeBackend, type TransportContext } from './transport.js';
 
 const object = (v: unknown): Record<string, unknown> => v !== null && typeof v === 'object' && !Array.isArray(v) ? v as Record<string, unknown> : {};
 // The saved native corpus establishes success envelopes only. No error-code vocabulary is verified.
@@ -15,19 +13,11 @@ const object = (v: unknown): Record<string, unknown> => v !== null && typeof v =
 
 // Lossless wire encoding of this contract's JSON Schema into Codex strict syntax.
 // Optional fields become explicit presence/absence object variants, never nullable defaults.
-function generationSchema(value: unknown): unknown {
+export function generationSchema(value: unknown): unknown {
   if (Array.isArray(value)) return value.map(generationSchema);
   if (value === null || typeof value !== 'object') return value;
   const source = value as Record<string, unknown>;
   const result = Object.fromEntries(Object.entries(source).filter(([key]) => key !== '$schema').map(([key, v]) => [key, generationSchema(v)]));
-  if (source.oneOf) {
-    const branches = source.oneOf as Record<string, unknown>[];
-    const tags = branches.map(branch => object(object(branch.properties).purpose).const);
-    if (tags.some(tag => typeof tag !== 'string') || new Set(tags).size !== tags.length
-      || branches.some(branch => !Array.isArray(branch.required) || !branch.required.includes('purpose')))
-      throw new Error('Unsupported non-disjoint oneOf');
-    result.anyOf = result.oneOf; delete result.oneOf;
-  }
   if (source.type === 'array' && Object.keys(object(object(source.items).not)).length === 0 && object(source.items).not !== undefined) {
     result.items = { type: 'string' }; result.maxItems = 0;
   }
@@ -58,8 +48,6 @@ export function createCodexAdapter(context: TransportContext): Adapter & LiveInv
       if (!generation.ok) return generation;
       const schema = await putEvidence(context.journal, new TextEncoder().encode(JSON.stringify(request.schema)));
       if (!schema.ok) return schema;
-      const carrier = await validateRecordRef(context.journal, generation.value);
-      if (!carrier.ok) return carrier;
       const schemaPath = resolve(request.scratch, 'schema-' + randomUUID() + '.json');
       try { await writeFile(schemaPath, JSON.stringify(wire), { flag: 'wx', mode: 0o444 }); }
       catch (error) { return { ok: false, kind: 'unavailable', detail: String(error) }; }
@@ -92,35 +80,11 @@ export function createCodexAdapter(context: TransportContext): Adapter & LiveInv
       } });
       if (!native.ok) return native;
       const process = native.value.process;
-      const commands: Ref[] = [];
-      for (const event of commandEvents) {
-        const saved = await putEvidence(context.journal, new TextEncoder().encode(event));
-        if (!saved.ok) return saved; commands.push(saved.value);
-      }
-      let answerBytes: Ref | undefined;
-      if (answer !== undefined) {
-        const saved = await putEvidence(context.journal, new TextEncoder().encode(answer));
-        if (!saved.ok) return saved;
-        answerBytes = saved.value;
-      }
       let ending = terminal.ending;
       if (ending === 'delivered' && (answer === undefined || native.value.malformed)) ending = 'invalid_answer';
       if (process.exit !== 0 && ending === 'delivered') ending = 'provider_unknown';
-      if (process.state === 'closure_unknown') ending = 'closure_unknown';
-      else if (request.abort.aborted) ending = 'cancelled';
-      const usage = await readUsage(context.journal, 'codex', [process.stdout]);
-      const raw = await putEvidence(context.journal, new TextEncoder().encode(JSON.stringify({
-        attempt: request.attempt, role: request.role, input: request.input, instruction: request.instruction, schema: schema.value, generationSchema: carrier.value,
-        settings: settings, process, raw: native.value.raw, nativeCommands: commands, answerBytes,
-      })));
-      if (!raw.ok) return raw;
-      return {
-        ok: true, value: {
-          raw: raw.value, exit: process.exit, signal: process.signal, ending, answerBytes,
-          closure: process.state === 'closed' ? 'dead' : process.state === 'not_started' ? 'dead' : 'unknown',
-          usage, nativeCommands: commands
-        }
-      };
+      return completeBackend(request, context, native.value, schema.value, generation.value, commandEvents,
+        answer, ending);
     }
   };
 }

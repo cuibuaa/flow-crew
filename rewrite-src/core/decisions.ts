@@ -1,13 +1,13 @@
 import { commandDeclarationIdentity } from '../exec/command.js';
 import { commandContext } from '../exec/policy.js';
-import { readEvents } from '../records/state.js';
-import { changedTreePaths, frozenInputsMatch } from '../records/content.js';
+import { readCommandEvents } from '../records/state.js';
+import { hashInputs, type ContentScope, changedTreePaths, frozenInputsMatch } from '../records/content.js';
 import { nextLifecycle, reservationOpen, attemptOpen, pendingGuidance } from '../records/state.js';
 import { isDeepStrictEqual } from 'node:util';
 import type { AnswerContext } from '../contract/answers.js';
 import type { DeclaredCommand, Hash, Result } from '../contract/brief.js';
-import type { Stage } from '../contract/plan.js';
-import { commandBasis, commandEvidenceLabel, currentCommandReceipts, type AttemptReceipt, type BaseRun, type Checkpoint, type CommandReceipt, type CommandReuse, type Journal, type Conclusion, type GateTransition, type OutputReceipt, type RunProjection } from '../contract/runtime.js';
+import { planGraph, type Stage } from '../contract/plan.js';
+import { commandEvidenceLabel, currentCommandReceipts, type AttemptReceipt, type Checkpoint, type CommandReceipt, type CommandReuse, type Journal, type Conclusion, type GateTransition, type OutputReceipt, type RunProjection } from '../contract/runtime.js';
 
 /** One common-loop next result based only on admitted dependencies and typed facts; never encodes a research/engineering branch. Refusals use Result; unknown/parked facts never become completion. */
 export type Next =
@@ -23,23 +23,28 @@ type RequiredCommandResult =
 
 /** What a required command's result is compared with: the delivered/current tree and the input identities recorded beside it. */
 type Target = Pick<Checkpoint, 'tree' | 'inputHashes'>;
-
-/** What a stored base run says, from the stored data alone (its exit included, so it does not depend on its caller's filtering):
- * `passes on the base tree` / `fails on the base tree too` for a complete run, otherwise `base run did not complete: ` followed by
- * `<state>: <reason>` and the stored detail (a), or `<kind>: <detail>` (b, c). */
-export const baseConclusion = (base: BaseRun) => {
-  const ended = base.ok ? base.execution : undefined;
-  if (ended?.state === 'complete') return ended.exit === 0 ? 'passes on the base tree' : 'fails on the base tree too';
-  const text = base.ok ? [`${ended!.state}: ${ended!.reason}`, base.refusal && `${base.refusal.kind}: ${base.refusal.detail}`, base.detail]
-    : [base.kind, base.detail];
-  return `base run did not complete: ${text.filter(Boolean).join(': ')}`;
-};
+export async function commandTarget(scope: ContentScope, tree: string): Promise<Result<Target>> {
+  const inputs = await hashInputs(scope);
+  return inputs.ok ? {ok:true,value:{tree,inputHashes:inputs.value}} : inputs;
+}
 
 /** The reuse rule for any declared command, required or not. The latest reservation decides; the receipt's key (declared inputs included) must still describe the target.
  * Undeclared commands depend on every author change: they count only while command executions alone lead to the target.
  * Declared commands count while the Git diff to the target misses their dependencies. Unknown history or diff runs. */
 export async function requiredCommandResult(journal: Journal, projection: RunProjection, command: DeclaredCommand,
   target: Target): Promise<RequiredCommandResult> {
+  return (await commandResults(journal, projection, [command], target)).get(command.id)!;
+}
+
+async function commandResults(journal: Journal, projection: RunProjection, commands: readonly DeclaredCommand[], target: Target) {
+  const events = await readCommandEvents(journal, commands.map(command => command.id), projection.cursor);
+  const results = new Map<string, RequiredCommandResult>();
+  for (const command of commands) results.set(command.id, await assessCommand(journal, projection, command, target, events));
+  return results;
+}
+
+async function assessCommand(journal: Journal, projection: RunProjection, command: DeclaredCommand, target: Target,
+  events: Awaited<ReturnType<typeof readCommandEvents>>): Promise<RequiredCommandResult> {
   const latest = projection.reservations.findLast(item => item.identity === command.id);
   let run: Extract<RequiredCommandResult,{kind:'run'}> = {kind:'run', failure:latest && latest.state !== 'committed'
     ? {reason:'command_unfinished' as const,detail:`interrupted request ${JSON.stringify(latest.invocation.address)} (${latest.state}); effect remains unknown`}
@@ -55,7 +60,6 @@ export async function requiredCommandResult(journal: Journal, projection: RunPro
   const evidence: CommandReuse = {receipt,sourceTree:receipt.after,source:{stage,attempt,invocation}};
   run = {...run,evidence};
   try {
-    const events = await readEvents(journal, 0);
     if (!events.ok) return run;
     const window = events.value.filter(event => event.seq <= projection.cursor);
     const start = window.findIndex(event => event.payload.type === 'command' && same(event.payload.receipt, receipt));
@@ -67,10 +71,8 @@ export async function requiredCommandResult(journal: Journal, projection: RunPro
     if (projection.authority && (!receipt.key.execution
       || !same(commandContext(projection.authority, command, receipt.key.execution.id), receipt.key.execution))) return run;
     if (receipt.execution.state !== 'complete') return {...run,failure:{reason:'command_unfinished',detail:JSON.stringify(receipt.execution)}};
-    // A non-zero exit that the base tree shares is the environment's, not the change's: it stays shown but does not block.
-    const basis = commandBasis(receipt);
-    if (receipt.execution.exit !== 0 && basis !== 'pre-existing') return {...run,failure:{reason:'command_nonzero',
-      detail:`exit ${receipt.execution.exit}${receipt.base ? `; ${baseConclusion(receipt.base)}` : ''}`}};
+    if (receipt.execution.exit !== 0) return {...run,failure:{reason:'command_nonzero',
+      detail:`exit ${receipt.execution.exit}`}};
     const inputs = command.inputs.map(id => target.inputHashes[projection.brief.declaration.inputs.findIndex(input => input.id === id)]?.sha256);
     if (!same(receipt.key.inputHashes, inputs)) return run;
     if (!command.dependsOn) {
@@ -91,8 +93,8 @@ export async function selectedCommandIds(stage: Stage, projection: RunProjection
   target: Target, final: boolean): Promise<string[]> {
   const declared = projection.brief.declaration.commands;
   const selected = new Set([...(stage.commands ?? []), ...(final ? declared.filter(command => command.required).map(command => command.id) : [])]);
-  for (const command of declared.filter(command => selected.has(command.id)))
-    if ((await requiredCommandResult(journal, projection, command, target)).kind === 'satisfied') selected.delete(command.id);
+  for (const [id, result] of await commandResults(journal, projection, declared.filter(command => selected.has(command.id)), target))
+    if (result.kind === 'satisfied') selected.delete(id);
   return [...selected];
 }
 
@@ -104,8 +106,7 @@ export async function reviewCommandEvidence(journal: Journal, projection: RunPro
     ? projection.commands.filter(receipt => !required.some(command => command.id === receipt.command))
     : projection.commands, stage, projection.brief);
   const reusedCommands: CommandReuse[] = [];
-  if (final) for (const command of required) {
-    const result = await requiredCommandResult(journal, projection, command, target);
+  if (final) for (const result of (await commandResults(journal, projection, required, target)).values()) {
     const evidence = result.kind === 'satisfied' ? result : result.evidence;
     if (!evidence) continue;
     const {receipt,sourceTree,source,dependencyIntersection} = evidence;
@@ -123,12 +124,9 @@ function decideUnguidedNext(projection: RunProjection): Result<Next> {
   if (projection.reservations.some(reservationOpen) || projection.attempts.some(receipt => attemptOpen(projection, receipt)))
     return { ok: false, kind: 'unknown', detail: `Unresolved execution facts; run flowcrew resume ${projection.run} to reconcile owned processes and accounting` };
   const stages = projection.plan.plan.stages;
-  const byId = new Map(stages.map(stage => [stage.id, stage]));
-  const depends = (id: string, ancestor: string) => stageDepends(projection,id,ancestor);
-  const gates = stages.filter(stage => stage.purpose === 'gate');
-  const last = gates.filter(gate => !gates.some(other => other.id !== gate.id && depends(other.id, gate.id)));
-  const bootstrap = gates.length === 0 && stages.length === 1 && stages[0].purpose === 'plan' && projection.revisions.length === 1 && !projection.launch.plan;
-  if (!bootstrap && last.length !== 1) return invalid('No unique delivery gate');
+  const {stages:byId, ancestors, gates, last} = planGraph(projection.plan.plan);
+  const depends = (id: string, ancestor: string) => ancestors(id).has(ancestor);
+  if (last.length !== 1) return invalid('No unique delivery gate');
   const delivered = (receipt: AttemptReceipt) => receipt.ending === 'delivered' && receipt.closure === 'dead';
   // Resetting a stage invalidates the applicability of its earlier review, while retaining the receipt.
   const latest = (id: string) => byId.get(id)?.purpose === 'gate'
@@ -142,7 +140,7 @@ function decideUnguidedNext(projection: RunProjection): Result<Next> {
     return !!receipt && delivered(receipt) && projection.transitions.some(item => item.stage === id && item.attempt === receipt.address.attempt
       && (item.outcome === 'accepted' || item.outcome === 'accepted_blocked'));
   };
-  const context = (stage: Stage): AnswerContext => stageContext(projection,stage,stage.id === last[0]?.id,settled);
+  const context = (stage: Stage): AnswerContext => stageContext(projection,stage,stage.id === last[0]?.id);
   const select = (stage: Stage): Result<Next> => {
     return ok({ kind: 'stage', stage, context: context(stage) });
   };
@@ -190,10 +188,9 @@ function decideUnguidedNext(projection: RunProjection): Result<Next> {
     }
     if (outcome === 'rejected_irreparable') return ok({ kind: 'stop', conclusion: conclusion('failed', 'gate_irreparable', receipt.answerRef) });
   }
-  const normal = bootstrap ? stages : stages.filter(stage => depends(last[0].id, stage.id));
+  const normal = stages.filter(stage => depends(last[0].id, stage.id));
   const frontier = normal.find(stage => !settled(stage.id) && stage.after.every(settled));
   if (frontier) return select(frontier);
-  if (bootstrap) return { ok: false, kind: 'conflict', detail: 'Settled bootstrap requires revision consumption' };
   if (normal.some(stage => !settled(stage.id))) return invalid('Blocked dependency frontier');
   const gateReceipt = latest(last[0].id);
   const checkpoint = projection.checkpoints.find(item => gateReceipt && same(item.address, gateReceipt.address));
@@ -202,22 +199,17 @@ function decideUnguidedNext(projection: RunProjection): Result<Next> {
 }
 
 /** Admitted dependency relation shared by review routing and continuation invalidation. */
-export function stageDepends(projection: Pick<RunProjection,'plan'>, id: string, ancestor: string, seen=new Set<string>()): boolean {
-  if (id === ancestor) return true;
-  if (seen.has(id)) return false;
-  seen.add(id);
-  return !!projection.plan.plan.stages.find(stage=>stage.id === id)?.after.some(parent=>stageDepends(projection,parent,ancestor,seen));
+export function stageDepends(projection: Pick<RunProjection,'plan'>, id: string, ancestor: string): boolean {
+  return planGraph(projection.plan.plan).ancestors(id).has(ancestor);
 }
 
-function stageContext(projection: RunProjection, stage: Stage, final: boolean,
-  settled: (id: string) => boolean): AnswerContext {
+function stageContext(projection: RunProjection, stage: Stage, final: boolean): AnswerContext {
   return {purpose:stage.purpose,final,revision:projection.plan.revision,roleIds:projection.launch.roles.map(role=>role.id),
-    commandIds:projection.brief.declaration.commands.map(command=>command.id),checkpointIds:projection.checkpoints.filter(item=>item.state === 'safe').map(item=>item.id),
+    commandIds:projection.brief.declaration.commands.map(command=>command.id),
     briefTexts:[projection.brief.declaration.body, ...(projection.brief.declaration.title ? [projection.brief.declaration.title] : []),
       ...projection.brief.declaration.criteria.map(item=>item.text)],
     criterionIds:projection.brief.declaration.criteria.map(item=>item.id),resultIds:projection.brief.declaration.results.map(item=>item.id),
-    allowBlocked:projection.brief.declaration.allowBlocked,settledStageIds:[...new Set([...projection.stageStates.filter(item=>settled(item.stage)).map(item=>item.stage),
-      ...(stage.purpose === 'plan' ? [stage.id] : [])])]};
+    allowBlocked:projection.brief.declaration.allowBlocked};
 }
 
 /** Review cannot outrun author guidance, including when every author was already settled. */
@@ -235,16 +227,9 @@ export function decideNext(projection: RunProjection): Result<Next> {
   const authors = stages.filter(stage => stage.purpose !== 'gate' && stageDepends(projection,boundary,stage.id));
   const author = [...projection.attempts].reverse().map(receipt=>authors.find(stage=>stage.id === receipt.address.stage)).find(Boolean) ?? authors.at(-1);
   if (!author) return invalid('Pending guidance has no applicable author stage');
-  return ok({kind:'stage',stage:author,context:stageContext(projection,author,false,id=>!stageDepends(projection,id,author.id)
-    && projection.stageStates.some(state=>state.stage === id && ['settled','skipped'].includes(state.state)))});
+  return ok({kind:'stage',stage:author,context:stageContext(projection,author,false)});
 }
 
-/** Follow engine-owned transitions to the next actual dispatch/publication boundary. */
-export function dispatchableFrontier(projection: RunProjection): Result<Next> {
-  const next = decideNext(projection);
-  return next.ok && next.value.kind === 'transition'
-    ? dispatchableFrontier({...projection,transitions:[...projection.transitions,next.value.transition]}) : next;
-}
 
 /** Decide final lifecycle from last full-brief gate bound to selected safe tree, no pending normal work, all required applicable complete-zero command receipts, and preserved output bytes. Labels are membership only; diagnostics cannot veto the gate. Never runs commands or infers success from text. Returns complete/accepted_blocked or exact incomplete/failed Conclusion, and invalid/conflict/unknown for unsafe facts. */
 export async function decidePublication(journal: import('../contract/runtime.js').Journal, projection: RunProjection, checkpoint: Checkpoint, outputs: OutputReceipt): Promise<Result<Conclusion>> {
@@ -252,8 +237,11 @@ export async function decidePublication(journal: import('../contract/runtime.js'
   if (!next.ok) return next;
   if (next.value.kind === 'stop') return ok(next.value.conclusion);
   if (next.value.kind !== 'publication' || !same(next.value.checkpoint, checkpoint)
-    || checkpoint.state !== 'safe' || checkpoint.brief !== projection.brief.digest || !await frozenInputsMatch(journal, projection.brief, checkpoint.inputHashes, projection.launch.setup.inputs))
+    || checkpoint.state !== 'safe' || checkpoint.brief !== projection.brief.digest)
     return invalid('Publication requires the current gate and selected safe delivery tree');
+  const frozen = await frozenInputsMatch(journal, projection.brief, checkpoint.inputHashes, projection.launch.setup.inputs);
+  if (!frozen.ok) return frozen;
+  if (!frozen.value) return invalid('Publication requires the current gate and selected safe delivery tree');
   const receipt = projection.attempts.find(item => same(item.address, checkpoint.address));
   if (!receipt || receipt.answer?.kind !== 'gate' || !receipt.answerRef || receipt.before !== checkpoint.tree)
     return invalid('Gate is not bound to delivery tree');
@@ -275,10 +263,9 @@ async function publicationFailure(journal: Journal, projection: RunProjection, c
   const rank = {command_missing:0,command_nonzero:1,outputs_unpreserved:2,command_unfinished:3} as const;
   type Failure = {status:'incomplete';reason:keyof typeof rank;detail:string};
   const failures: Failure[] = [];
-  for (const command of projection.brief.declaration.commands.filter(item => item.required)) {
-    const result = await requiredCommandResult(journal, projection, command, checkpoint);
+  for (const [id, result] of await commandResults(journal, projection, projection.brief.declaration.commands.filter(item => item.required), checkpoint)) {
     if (result.kind === 'run') failures.push({status:'incomplete',reason:result.failure.reason,
-      detail:`${command.id}: ${result.failure.detail}`});
+      detail:`${id}: ${result.failure.detail}`});
   }
   if (!outputs.preserved) failures.push({ status: 'incomplete', reason: 'outputs_unpreserved', detail: outputs.detail });
   if (!failures.length) return null;

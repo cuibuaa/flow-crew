@@ -3,7 +3,6 @@ import { createServer } from 'node:net';
 import { mkdir, writeFile, readFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { fixture, known } from '../fixtures/rewrite-host.js';
-import { evidenceRepository } from '../../dist-rewrite/records/evidence.js';
 
 it('P7 A7 declared TMPDIR is exact, undeclared TMPDIR is private scratch; all declared env keys apply last', async () => {
   const f = await fixture();
@@ -75,16 +74,3 @@ it('an author-launched subprocess reaches a test-owned Unix socket outside its p
   } finally { await new Promise<void>(resolve => server.close(() => resolve())); await f.close(); }
 });
 
-it('private Git refs/index/objects use invocation scratch and normal git leaves common metadata unchanged', async () => {
-  const f = await fixture();
-  try {
-    const commonDir = evidenceRepository(f.journal), privateDir = join(f.scratch, 'git');
-    const before = await readFile(join(commonDir, 'HEAD'));
-    const receipt = await f.launch("const cp=require('child_process');const r=cp.spawnSync('git',['status','--porcelain'],{encoding:'utf8'});if(r.status!==0){console.error(r.stderr);process.exit(1)}console.log(JSON.stringify({dir:process.env.GIT_DIR,index:process.env.GIT_INDEX_FILE,objects:process.env.GIT_OBJECT_DIRECTORY,alternate:process.env.GIT_ALTERNATE_OBJECT_DIRECTORIES}));", {
-      context: { git: { worktree: f.work, commonDir, privateDir, baseCommit: null } }
-    });
-    expect(receipt, await f.text(receipt.stderr)).toMatchObject({ exit: 0, state: 'closed' });
-    expect(JSON.parse(await f.text(receipt.stdout))).toEqual({ dir: privateDir, index: join(privateDir, 'index'), objects: join(privateDir, 'objects'), alternate: join(commonDir, 'objects') });
-    expect(await readFile(join(commonDir, 'HEAD'))).toEqual(before);
-  } finally { await f.close(); }
-});

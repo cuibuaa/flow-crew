@@ -50,9 +50,7 @@ keep searching.
 
 ## Project files
 
-Same as the `research-instrument` example: `items.txt`, `baseline.txt` and `evaluate.sh`
-are frozen; `candidate.txt` is the author's output and starts as a copy of the
-baseline. Run the evaluator with `/bin/sh evaluate.sh` from the project directory.
+`items.txt`, `baseline.txt` and `evaluate.sh` are frozen. The author may update `candidate.txt` and must create `report.md`. Run `/bin/sh evaluate.sh` from the project directory.
 
 ## What to do
 

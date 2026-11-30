@@ -7,13 +7,13 @@ Status remains available through [the CLI](cli.md#status-output) without a bound
 
 Setup accepts optional `--requester <session>` and records the binding for start. The canonical Claude hook associates
 `claude:<session-id>` with that calling session. Its explicit configuration supplies
-absolute `storeRoots` and `tasksRoot`. It reads canonical `runs/<run-id>/status.json`
+exactly two keys: a nonempty array `storeRoots` of unique absolute paths and an absolute `tasksRoot` path. It reads canonical `runs/<run-id>/status.json`
 views through the canonical decoder, projects its own checklist entries and reports
-attention transitions. New snapshots are v4; historical v2/v3 snapshots remain readable.
+attention transitions. New snapshots are v4; v2/v3 snapshots require migration or their original reader and never imply success. Compatibility is described in [runtime pin and restart](operations.md#runtime-pin-and-restart).
 A stored snapshot is the last recorded observation, not continuous liveness proof. It does
 not invoke the CLI, read SQLite, scan other session histories or control a run. The hook and monitor refresh controller birth/boot availability through the shared read-only native identity adapter. A dead controller, including one with a surviving helper, reports interruption once; unknown observation stays unknown. Both show the published step label.
 
-Checklist completion is a display of terminal engine state, not human acceptance.
+A refused setup reports once, completes its checklist entry and leaves the statusline; its preparation reason remains visible. Checklist completion is a display of terminal engine state, not human acceptance.
 Missing, invalid or unreadable snapshots stay unavailable. A bound requester and
 `notification.session: bound` establish identity only; `transport: unobserved` is not
 a delivery receipt. Inspect the actual terminal evidence before accepting results.
@@ -43,3 +43,5 @@ That receipt stays through reinstalls so uninstall can restore its saved user st
 line. A status line edited by the user after installation is preserved. Uninstall
 consumes the receipt after publishing settings. Installs without a receipt use only
 the closed historical command list; similar user commands are preserved.
+
+The Wake command under Stop and SessionStart has an explicit 86,400-second (24-hour) timeout. Re-run the installer to upgrade older registrations. If a run ends after that window while the session stays idle, the session wakes for the result only at its next Stop or SessionStart. Binding is recorded; delivery remains unobserved.

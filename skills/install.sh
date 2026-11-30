@@ -187,7 +187,7 @@ if [ -n "$CLAUDE_BIN" ]; then
     printf '%s\n' 'Claude Code FlowCrew integration removed; changed skill files are preserved.'
   else
   printf '✓ Claude Code skills installed and byte-verified at %s/\n' "$CLAUDE_TARGET"
-  printf '%s\n' '  /ship       — hand off a plan to FlowCrew'
+  printf '%s\n' '  /ship       — write a brief and prepare a FlowCrew run'
   printf '%s\n' '  /fc-status  — check run progress'
   printf '%s\n' '  Restart Claude Code to load the Stop wake hook (Claude >= 2.1.308).'
   INSTALLED_CLAUDE=true
@@ -221,7 +221,7 @@ if [ -n "$CODEX_BIN" ]; then
     exit 1
   fi
   printf '✓ Codex skills installed and enumerated at %s/\n' "$CODEX_TARGET"
-  printf '%s\n' '  $ship       — hand off a plan to FlowCrew (or choose ship from /skills)'
+  printf '%s\n' '  $ship       — write a brief and prepare a FlowCrew run (or choose ship from /skills)'
   printf '%s\n' '  $fc-status  — check run progress (or choose fc-status from /skills)'
   INSTALLED_CODEX=true
   fi

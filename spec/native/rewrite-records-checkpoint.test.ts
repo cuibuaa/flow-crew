@@ -144,8 +144,6 @@ describe('records content checkpoint authority', () => {
     const invocation = { charge: 'work' as const, address: { kind: 'stage' as const, run: 'Run', stage: 'work', attempt: 'budget',
      invocation: 1 } };
     await record({ type: 'invocation_reserved', invocation });
-    await record({ type: 'plan_committed', plan: { revision: 'new', digest: hash('plan'), executed: [], plan: { stages: [{ id: 'work',
-     purpose: 'work', role: 'author', after: [], instruction: 'Next',  }] } } });
     await writeFile(join(scope.layout.project, 'value'), 'new');
     const latest = await checkpoint();
     const before = known(await readEvents(scope.journal, 0));

@@ -34,7 +34,7 @@ else {
     "process.stderr.write('partial-stderr\\n');fs.writeFileSync(process.argv[1],'started');" +
     "const timer=setInterval(()=>{if(fs.existsSync(process.argv[2])){clearInterval(timer);" +
     "process.stdout.write('complete\\n');process.exitCode=7}},10)");
-  const receipt = await host.launchInvocation({}, {
+  const receipt = await host.launchInvocation({
    argv: [process.execPath, '-e', code, config.marker, config.release], env: { PATH: process.env.PATH, HOME: config.home }, cwd: config.work }, ports, new AbortController().signal);
   await publish(config.result, receipt);
 }

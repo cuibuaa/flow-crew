@@ -20,7 +20,7 @@ export function coreProjection(completed = false): RunProjection {
       closure:'dead',usage:{state:'unknown',raw:[]},evidence:[],inputChars:1,answerRef:ref,
       answer:{kind:'gate',answer:{outcome:'accepted',reason:'Observed',criteria:{correct:{status:'pass',evidence:'Bytes'}},findings:[],remainingWork:[]}}}]:[],
     transitions:completed?[{type:'gate_transition',stage:'gate',attempt:'GateAttempt',outcome:'accepted',next:null,evidence:[ref]}]:[],
-    stageStates:plan.stages.map((s,index)=>({stage:s.id,state:completed&&s.id!=='repair'?'settled':'pending',
+    stageStates:plan.stages.map((s,index)=>({stage:s.id,state:s.id==='repair'?'dormant':completed?'settled':'pending',
       obligation:'Revision:'+index,completed:completed&&s.id!=='repair'})),
     checkpoints:completed?[checkpoint]:[],received:[],obligations:[],closedInvocations:[],closedOwners:[],invocations:[],lineage:[],reservations:[],intervals:[],intents:[],operations:[],commands:[],
     owners:[],restoring:null,outputs:[],backstop:{gateSuffix:0,failureSuffix:0,bestPassCount:null,segment:0,settlement:null,obligation:null}};

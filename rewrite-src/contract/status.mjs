@@ -44,7 +44,7 @@ const timestamp = value => text(value) && /^\d{4}-\d{2}-\d{2}T(?:[01]\d|2[0-3]):
 const backend = one('codex', 'claude'), roots = array(path), grant = record({writableRoots: roots, protectedRoots: roots});
 const original = one('absent','file','directory','other'), admission = one('absent','present','either');
 /** @type {Check} */
-const dictionary = value => object(value) && Object.values(value).every(text);
+const dictionary = value => object(value) && Object.values(value).every(item => text(item));
 const authorityFields = {
   project: path, interpretation: array(text),
   preferences: array(record({role:id, backend, settings:record({source:record({model:one('role','settings','builtin'),
@@ -66,13 +66,13 @@ const condition = one(null,'gate','failure');
 const stopReasons = ['completed','accepted_blocked','gate_irreparable','command_missing','command_nonzero','command_unfinished',
   'outputs_unpreserved','backstop','attempt_failed','contract_refused','isolation_refused','cancelled','recovery_unknown','closure_unconfirmed','accounting_unsettled','claim_unreleased'];
 const stop = one(...stopReasons);
-const gate = record({stage:id,attempt:id,scope:one('progress','delivery'),outcome:one('accepted','accepted_blocked',
+const gate = record({stage:id,attempt:id,scope:one('delivery'),outcome:one('accepted','accepted_blocked',
   'rejected_repairable','rejected_irreparable'),answer:ref,cursor:value => natural(value) && value > 0},{result:id});
 const positive = /** @param {any} value */ value => natural(value) && value > 0;
 const birth = /** @param {any} value */ value => text(value) && !!value;
 const owner = record({pid:positive,start:birth,boot:birth,group:positive,authority:birth}, {}, true);
 const activation = record({state:one('active','inactive','unknown'),owner:nullable(owner),checkedAt:nullable(timestamp)});
-const ending = one('delivered','invalid_answer','invalid_plan','work_failed','technical_failure','auth','refused',
+const ending = one('delivered','invalid_answer','work_failed','technical_failure','auth','refused',
   'input_too_large','quota','duration','cancelled','isolation_failure','closure_unknown','provider_unknown');
 const backstopFields = {rule:one('C2'),gateThreshold:one(3),failureThreshold:one(4),scope:one('engine-outcomes'),
   gateSuffix:natural,failureSuffix:natural,bestPassCount:nullable(natural),segment:natural,
@@ -80,7 +80,7 @@ const backstopFields = {rule:one('C2'),gateThreshold:one(3),failureThreshold:one
 const attentionFields = {reason:one(...stopReasons,'command_limit'),detail:text,condition};
 const attentionOptional = {cursor:positive,obligations:array(record({kind:one('closure-unconfirmed','accounting-unsettled','claim-unreleased'),detail:text,members:array(record({pid:natural,state:text,parent:nullable(natural)}))},{owner:object}))};
 const statusFields = {
-  version:one(2,3,4),publishedAt:timestamp,run:id,identity,status:one('preparing','refused','pending','running','parked','complete','accepted_blocked',
+  version:one(4),publishedAt:timestamp,run:id,identity,status:one('preparing','refused','pending','running','parked','complete','accepted_blocked',
     'incomplete','failed','escalated','cancelled','interrupted','unknown'),statusSince:natural,currentStage:nullable(id),focus:nullable(id),journalCursor:natural,
   stopReason:nullable(stop),gates:array(gate),
   backstop:record(backstopFields,{pausedAt:timestamp}),
@@ -92,65 +92,53 @@ const statusFields = {
   notification:record({session:one('bound','unbound'),scope:one('persistent-status; optional bound-session wake'),
     transport:one('unobserved')})
 };
-/** A work or plan stage must carry `carried`; a gate has none of them, so only a gate may omit them (older files still show some).
+/** A work stage must carry `carried`; a gate has none of them, so only a gate may omit them (older files still show some).
  * @param {Record<string, Check>} required @param {Record<string, Check>} optional @param {Record<string, Check>} carried @returns {Check} */
 const withCarried = (required, optional, carried) => {
   const gate = record(required, {...optional, ...carried}), other = record({...required, ...carried}, optional);
   return value => (object(value) && value.purpose === 'gate' ? gate : other)(value);
 };
-const stageFields = {id,purpose:one('work','gate','plan'),role:id,after:array(id),
+const stageFields = {id,purpose:one('work','gate'),role:id,after:array(id),
   commands:array(id),revision:id,state:one('pending','dormant','running','settled','skipped'),attempts:natural,
   lastEnding:nullable(ending),
   verdict:nullable(one('accepted','accepted_blocked','rejected_repairable','rejected_irreparable')),
   startedAt:nullable(timestamp),settledAt:nullable(timestamp)};
 const segmentFields = {kind:one('attempt','pause'),startedAt:nullable(timestamp),endedAt:nullable(timestamp)};
 const segmentOptional = {attempt:id,invocation:positive,ending};
-const stageDefinition = withCarried({id,role:id,purpose:one('work','gate','plan'),after:array(id)},
-  {commands:array(id),skills:array(id),baseCheckpoint:id,repair:record({stage:id,returnsTo:id})},{instruction:text});
+const stageDefinitions = array(withCarried({id,role:id,purpose:one('work','gate'),after:array(id)},
+  {commands:array(id),skills:array(id),repair:record({stage:id,returnsTo:id})},{instruction:text}));
 const stageCarried = {goal:text,instruction:text};
-const stageOptional = {replacedBy:id,summary:text,
+const stageOptional = {summary:text,
   segments:array(record(segmentFields,{...segmentOptional,elapsedMs:natural})),
   commandProgress:array(record({command:id,state:one('passed','running','not_started','failed','unfinished')},{reused:text,source:text,basis:one('pre-existing','introduced')}))};
 const invocationAddress = record({run:id,stage:id,attempt:id,invocation:positive});
-const invocation = record({charge:one('plan','work','continuation','technical','correction','command'),address:value =>
+const invocation = record({charge:one('work','continuation','technical','correction','command'),address:value =>
   record({kind:one('stage'),run:id,stage:id,attempt:id,invocation:positive})(value) || record({kind:one('final'),run:id})(value)});
 const activity = record({invocation,source:one('author','gate','command'),stage:nullable(id),state:one('current','ended'),lastEventAt:nullable(timestamp),
   lastTool:nullable(text),summary:nullable(text),toolRunning:bool,observation:one('observing','progress','quiet','unknown')},
   {command:id,notice:record({cursor:positive,message:one('no observed progress for 10 min')})});
-const v4Optional = {activity:array(activity),guidance:array(record({guide:id,state:one('pending','delivered')},{invocation:invocationAddress})),checkpoints:record({count:natural,latestAt:nullable(timestamp)}),title:text,heldBytes:natural,heldSpacePending:one(true),briefDigest:hash,sourceProject:text,preparationReason:text};
-const statusOptional = {...v4Optional,startedAt:timestamp,lastActivityAt:timestamp,endedAt:timestamp,stages:array(withCarried(stageFields,stageOptional,stageCarried)),plan:record({revision:id,pending:record({stages:array(stageDefinition)},
+const v4Optional = {activity:array(activity),guidance:array(record({guide:id,state:one('pending','delivered')},{invocation:invocationAddress})),checkpoints:record({count:natural,latestAt:nullable(timestamp)}),title:text,heldBytes:natural,heldSpacePending:one(true),retainedPaths:record({run:path,project:path,work:path,pin:path}),briefDigest:hash,sourceProject:text,preparationReason:text};
+const statusOptional = {...v4Optional,startedAt:timestamp,lastActivityAt:timestamp,endedAt:timestamp,stages:array(withCarried(stageFields,stageOptional,stageCarried)),plan:record({revision:id,pending:record({stages:stageDefinitions},
   {observations:array(object)})}),journalStatus:one('preparing','refused','pending','running','parked','complete','accepted_blocked','incomplete','failed','escalated','cancelled'),commandActivity:array(record({command:id,stage:nullable(id),state:one('observing','progress','quiet','unknown')},
   {notice:record({cursor:value => natural(value) && value > 0,message:one('no observed progress for 10 min')})})),unconfinedCommands:array(id),reclaimed:record({at:timestamp,delivery:path}),
   interruption:record({detail:one('interrupted by restart','interrupted'),resume:text}),requester:validRequester,authority:validAuthority};
-const {focus,...fileFields} = statusFields;
-// v2/v3 stored displayed stages and availability. v4 publishes journal facts only.
-const historicalFields = {...fileFields,backstop:record(backstopFields),
-  attention:nullable(record(attentionFields,attentionOptional))};
-const historicalOptional = {...statusOptional,...Object.fromEntries(Object.keys(v4Optional).map(key => [key,one()]))};
-const historicalStages = {...stageFields,state:one('pending','running','settled','skipped','parked','needs-correction')};
-const historicalShape = record({...historicalFields,version:one(2,3)}, {...historicalOptional,focus,
-  stages:array(withCarried(historicalStages,{...stageOptional,segments:array(record(segmentFields,segmentOptional))},stageCarried))}, true);
 const journalShape = record({...statusFields,version:one(4),status:statusOptional.journalStatus}, statusOptional, true);
-/** @param {any} value */
-const fileShape = value => (value?.version === 4 ? journalShape : historicalShape)(value);
+
 const displayedStages = array(withCarried({...stageFields,
   state:one('pending','running','settled','skipped','parked','needs-correction','interrupted','unknown')},stageOptional,stageCarried));
-const historicalOutputShape = record({...historicalFields,focus},{...historicalOptional,stages:displayedStages},true);
 const journalOutputShape = record(statusFields,{...statusOptional,stages:displayedStages},true);
-/** @param {any} value */
-const outputShape = value => (value?.version === 4 ? journalOutputShape : historicalOutputShape)(value);
+
 /** @type {Record<string, (string|null)[]>} */
 const reasons = {preparing:[null],refused:[null],pending:[null],running:[null],parked:['backstop','attempt_failed','recovery_unknown','closure_unconfirmed','accounting_unsettled','claim_unreleased','command_unfinished'],complete:['completed'],
   accepted_blocked:['accepted_blocked'],incomplete:['command_missing','command_nonzero','command_unfinished','outputs_unpreserved'],
   failed:['gate_irreparable','attempt_failed','contract_refused','isolation_refused'],escalated:['recovery_unknown'],cancelled:['cancelled']};
 /** @param {any} value @param {Check} shape */
 function validSnapshot(value, shape) {
-  if (!shape(value) || value.version === 2 && !Object.hasOwn(value.host, 'readiness')
-    || value.version !== 2 && (Object.hasOwn(value.host, 'readiness') || Object.hasOwn(value, 'unconfinedCommands'))
+  if (!shape(value) || Object.hasOwn(value.host, 'readiness') || Object.hasOwn(value, 'unconfinedCommands')
     || value.identity.run !== value.run || value.statusSince > value.journalCursor
     || !reasons[value.journalStatus ?? value.status]?.includes(value.stopReason)
     || value.notification.session !== (value.requester === undefined ? 'unbound' : 'bound')) return false;
-  if (value.currentStage !== null && !(value.version === 4 ? ['running'] : ['running','parked']).includes(value.status)) return false;
+  if (value.currentStage !== null && value.status !== 'running') return false;
   const obligations = value.attention?.obligations, limited = value.attention?.reason === 'command_limit';
   // A command past its time limit is the one attention a running run carries without an obligation: it names no stop and no condition.
   if (limited && (value.status !== 'running' || value.stopReason !== null || value.attention.condition !== null || obligations?.length)) return false;
@@ -164,12 +152,12 @@ function validSnapshot(value, shape) {
   const keys = new Set();
   return value.gates.every(/** @param {any} g */ g => {
     const key = JSON.stringify([g.stage,g.attempt]);
-    if (keys.has(key) || g.cursor > value.journalCursor || g.scope === 'progress' && g.result !== undefined) return false;
+    if (keys.has(key) || g.cursor > value.journalCursor) return false;
     keys.add(key); return true;
   });
 }
 /** @param {any} value @returns {value is RunStatusFile} */
-export const validStatus = value => validSnapshot(value,fileShape);
+export const validStatus = value => validSnapshot(value,journalShape);
 /** Keep only fields in the current view, including its nested authority.
  * @param {any} value @param {Record<string, Check>} required @param {Record<string, Check>} optional
  */
@@ -185,35 +173,22 @@ export function currentAuthority(value) {
 }
 /** @param {unknown} value @returns {import('./brief.js').Result<RunStatusFile>} */
 export function parseRunStatusFile(value) {
-  return decodeStatus(value,fileShape,'status.json');
+  return decodeStatus(value,journalShape,'status.json');
 }
 /** Decode displayed CLI single/list values; never feed them back through the availability overlay.
  * @param {unknown} value @returns {import('./brief.js').Result<RunStatusFile>}
  */
 export function parsePublicRunStatus(value) {
-  return decodeStatus(value,outputShape,'public status output');
+  return decodeStatus(value,journalOutputShape,'public status output');
 }
 /** @param {any} value @param {Check} shape @param {string} contract
  * @returns {import('./brief.js').Result<RunStatusFile>}
  */
 function decodeStatus(value,shape,contract) {
-  if (!validSnapshot(value,shape)) return {ok:false,kind:'invalid',detail:`Unsupported or invalid ${contract} v2/v3/v4`};
-  // Historical writers published displayed state and aggregate stage times, not v4 journal facts.
-  // Adapt once at the wire boundary; all readers consume these same intervals and focus.
-  /** @type {Record<string, any>} */
-  const current = {focus:value.version === 4 ? null : value.currentStage,...project(value, statusFields, statusOptional)};
-  if (current.version !== 4 && current.stages) current.stages = current.stages.map(
-    /** @param {import('./runtime.js').RunStageStatus} stage */ stage => {
-      const running = stage.id === current.currentStage && stage.state === 'running';
-      const startedAt = stage.startedAt ?? (running ? current.step.startedAt : null);
-      return {...stage,...(stage.segments === undefined && startedAt !== null && (stage.settledAt !== null || running)
-        ? {segments:[{kind:'attempt',startedAt,endedAt:stage.settledAt,
-          ...(running && current.step.startedAt !== null && current.step.elapsedMs !== null
-            ? {elapsedMs:Math.max(0,Date.parse(current.step.startedAt)-Date.parse(startedAt)+current.step.elapsedMs)} : {}),
-          ...(stage.settledAt !== null && stage.lastEnding ? {ending:stage.lastEnding} : {})}]} : {})};
-    });
-  if (current.authority) current.authority = current.version !== 2 ? currentAuthority(current.authority)
-    : project(current.authority, authorityFields, authorityOptional);
+  if (value?.version === 2 || value?.version === 3) return {ok:false,kind:'unavailable',detail:`${contract} v${value.version} needs migration or its original reader`};
+  if (!validSnapshot(value,shape)) return {ok:false,kind:'invalid',detail:`Unsupported or invalid ${contract} v4`};
+  const current = project(value, statusFields, statusOptional);
+  if (current.authority) current.authority = currentAuthority(current.authority);
   return {ok:true,value:/** @type {RunStatusFile} */ (current)};
 }
 export const RUN_STATUS_LAYOUT = {runsDirectory:'runs',fileName:'status.json'};
@@ -230,25 +205,15 @@ export const stageNeedsCorrection = stage => stage.lastEnding !== null && stage.
  */
 export function displayedStageState(stage, snapshot) {
   const raw = stage.state;
-  return !stage.replacedBy && raw === 'running' && ['running','interrupted','unknown'].includes(snapshot.status)
+  return raw === 'running' && ['running','interrupted','unknown'].includes(snapshot.status)
     ? /** @type {'running'|'interrupted'|'unknown'} */ (snapshot.status)
-    : (snapshot.journalStatus ?? snapshot.status) === 'parked' && !stage.replacedBy && stage.id === snapshot.focus
+    : (snapshot.journalStatus ?? snapshot.status) === 'parked' && stage.id === snapshot.focus
       && !['settled','skipped'].includes(raw) ? 'parked'
     : stageNeedsCorrection(stage) ? 'needs-correction'
     : raw === 'dormant' || raw === 'running' ? 'pending' : raw;
 }
-// One version dispatch owns native observation and the corresponding display projection.
-/** @param {RunStatusFile} snapshot */
-const recordedStatus = snapshot => snapshot;
-/** @param {RunStatusFile} snapshot @param {(snapshot:RunStatusFile) => Promise<RunStatusFile>} observe */
-const observedStatus = (snapshot, observe) => observe(snapshot);
-const readContracts = {2:{observe:recordedStatus,display:recordedStatus},
-  3:{observe:observedStatus,display:availableStatus},4:{observe:observedStatus,display:journalDisplay}};
-/** @param {RunStatusFile} snapshot */
-export const statusReadContract = snapshot => readContracts[snapshot.version];
 /** @param {RunStatusFile} snapshot @returns {RunStatusFile} */
-export function currentStatus(snapshot) { return statusReadContract(snapshot).display(snapshot); }
-
+export function currentStatus(snapshot) { return journalDisplay(snapshot); }
 /** One projection of journal lifecycle and observed controller availability.
  * @param {RunStatusFile} snapshot @returns {RunStatusFile}
  */
@@ -303,3 +268,14 @@ export const activityNotices = status => status.status === 'running'
  * The one predicate the monitor and the session hook share; the journal's `command_limit` fact raises it and the command's end clears it.
  * @param {RunStatusFile} status */
 export const commandLimit = status => status.status === 'running' && status.attention?.reason === 'command_limit' ? status.attention : null;
+
+/** Public display disposition, including availability states; escalation remains actionable retained work.
+ * @param {RunStatusFile} snapshot
+ */
+export const consumerDisposition = snapshot => ({
+  preparing:{task:'in_progress',report:false}, pending:{task:'pending',report:false}, running:{task:'in_progress',report:false},
+  refused:{task:'completed',report:true}, complete:{task:'completed',report:true}, accepted_blocked:{task:'completed',report:true},
+  incomplete:{task:'completed',report:true}, failed:{task:'completed',report:true}, cancelled:{task:'completed',report:true},
+  parked:{task:'in_progress',report:true}, escalated:{task:'in_progress',report:true},
+  interrupted:{task:'in_progress',report:true}, unknown:{task:'in_progress',report:true}
+})[snapshot.status];

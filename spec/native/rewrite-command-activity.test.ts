@@ -7,11 +7,11 @@ import { wait } from '../fixtures/rewrite-host.js';
 import { identifyCommand, runDeclaredCommand } from '../../dist-rewrite/exec/command.js';
 import { readEvents, readHostState, reserveCommand, readAdvisoryActivity, putEvidence, storeEvidence, recordOperation } from '../../dist-rewrite/records/state.js';
 import { readEvidence } from '../../dist-rewrite/records/evidence.js';
-import { activityRecorder, commandActivityObserver } from '../../dist-rewrite/ops/activity.js';
+import { activityRecorder, commandActivityObserver } from '../../dist-rewrite/ops/ports.js';
 import { publishRunStatus } from '../../dist-rewrite/ops/status.js';
 import { groupState } from '../../dist-rewrite/host/process.js';
 import { INACTIVITY_WINDOW_MS, sampleActivity } from '../../dist-rewrite/host/activity.js';
-import { recorderFactory } from '../../dist-rewrite/ops/main.js';
+import { recorderFactory } from '../../dist-rewrite/ops/ports.js';
 import { activityNotices, commandLimit } from '../../dist-rewrite/contract/status.mjs';
 import type { ProcessPorts } from '../../dist-rewrite/host/process.js';
 
@@ -142,36 +142,7 @@ it('a command closes while its five-second activity sample is held without losin
   } finally {release();probe?.mockRestore();if(cadence)clearInterval(cadence);abort.abort();if(running)await running;await f.close();vi.useRealTimers();}
 });
 
-it('an old journal command_activity record still appears in status', async()=>{
-  const command={id:'Legacy',argv:['legacy'],env:{},inputs:[],required:false};
-  const f=await stateFixture({commands:[command]});
-  try {
-    await f.admit();
-    const key=get(await identifyCommand(command,f.scope));
-    const reservation=get(await reserveCommand(f.execution,(await f.projection()).cursor,command.id,key,
-      {charge:'command',address:{kind:'stage',run:'Run',stage:'work',attempt:'Legacy',invocation:1}}));
-    const owner={...f.owner,streams:{stdout:join(f.root,'legacy.out'),stderr:join(f.root,'legacy.err')}};
-    await f.append(f.execution,[{type:'ownership',owner,state:'live'},
-      {type:'command_activity',owner,key,state:'quiet',notice:'no observed progress for 10 min'}]);
-    const old=new DatabaseSync(f.database);old.exec('DROP TABLE advisory_activity');old.close();
-    const hasActivityTable=()=>{const db=new DatabaseSync(f.database);try {
-      return !!db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='advisory_activity'").get();
-    } finally {db.close();}};
-    const status=get(publishRunStatus(f.location,new Date().toISOString(),0));
-    expect(status.commandActivity).toEqual([{command:'Legacy',stage:'work',state:'quiet',notice:{
-      cursor:(await f.projection()).cursor,message:'no observed progress for 10 min'}}]);
-    expect(activityNotices(status)).toEqual(status.commandActivity);
-    expect(get(readAdvisoryActivity(f.journal))).toEqual([]);
-    expect(hasActivityTable()).toBe(false);
-    const cursor=(await f.projection()).cursor;
-    activityRecorder(f.journal)({invocation:reservation.invocation,source:'command',command:'Legacy',stage:'work',state:'current',
-      lastEventAt:null,lastTool:'legacy',summary:'command Legacy',toolRunning:true,observation:'observing'});
-    expect(hasActivityTable()).toBe(true);
-    expect(get(readAdvisoryActivity(f.journal))).toHaveLength(1);
-    expect((await f.projection()).cursor).toBe(cursor);
-    expect(get(await readEvents(f.journal,0)).at(-1)?.payload.type).toBe('command_activity');
-  } finally {await f.close();}
-});
+
 
 // A command that passes its declared limit is not touched: a journal fact makes it the run's attention, the operator lets it run or cancels.
 const limited = async (durationMs: number, onLimit: ((f: Awaited<ReturnType<typeof stateFixture>>, key: any) => Promise<any>) | undefined, argv = "process.stdout.write('measuring');setInterval(()=>{},1000)") => {

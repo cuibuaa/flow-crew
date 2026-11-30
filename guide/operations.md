@@ -30,7 +30,8 @@ run's workspace concurrently; unrelated edits cannot be attributed to its author
 `flowcrew setup <brief>` (syntax and printed fields: [CLI](cli.md#setup-and-start)) admits
 and records a run: it captures the brief, checks declarations, input identities, output
 dispositions, source/record separation and effective settings, pins the runtime and prepares
-the project copy. The copy includes everything except `.git`, including ignored files.
+the project copy. The copy includes everything, including ignored files.
+For a project at the top of a Git work tree (including a linked worktree), setup clones an ordinary root repository with source HEAD, history, tags, index and filemode, without source remotes or hooks, and keeps uncommitted, untracked and ignored working bytes. Other projects have no repository. Root `.git` is checkpointed and restored with the project but never delivered.
 Setup rechecks imported content facts before committing preparation evidence. It executes
 no provider or declared command, so success establishes neither command feasibility nor
 validation success. `flowcrew start <run-id>` launches exactly that admitted record.
@@ -69,10 +70,7 @@ Frozen-input hashes and snapshots detect changes at observation boundaries, reta
 evidence, restore eligible in-copy content and quarantine unproven or external changes.
 External frozen inputs are not automatically rolled back. Changes made and restored
 between observations can go undetected. Gate (review) invocations are independent and
-receive no guidance. A plan or gate invocation never delivers bytes: at settlement the engine
-restores the project and declared exact outputs to the tree it reviewed, whatever its tools
-left behind, and the attempt's after-capture keeps those bytes on record. Their tools
-still have host rights, and out-of-project changes are not comprehensively audited.
+receive no guidance. A gate invocation never delivers bytes: settlement restores the reviewed project and declared exact outputs, retaining its observed writes as evidence. Its tools still have host rights, and out-of-project changes are not comprehensively audited.
 A same-account journal is not a tamper-proof security boundary.
 
 On Linux with a systemd user manager, author invocations and engine commands use a
@@ -124,36 +122,9 @@ flowcrew cancel <run-id>
 flowcrew resume <run-id>
 ```
 
-The installed Claude session integration gives the Wake command under Stop and
-SessionStart an explicit 86,400-second (24-hour) timeout. This window covers runs
-lasting minutes to more than 12 hours; Claude still enforces a timeout on
-`asyncRewake` hooks. Re-run the installer to upgrade older registrations.
-If a run ends after that window while the session stays idle, the session wakes
-for the result only at its next Stop or SessionStart.
+Session binding and wake limits are documented in [session push](session-push.md).
 
-Text guidance records the
-cursor and stage/attempt observed by the operator and never interrupts the author.
-On its five-second observation cadence, the controller offers pending guidance to a
-running Claude author's native stream-json queue. The Codex adapter streams live activity but
-refuses same-turn steering in this release, so guidance waits for its next author
-invocation. Refused or ended offers also remain pending for the next author input.
-Pending guides stay ordered and apply to author planning, repair or continuation.
-When only a gate remains, the affected author continues with the guide and dependent
-stages are reviewed again. Independent reviewers never receive guidance. Mid-turn
-messages remain within the brief and cannot widen its authority.
-
-Status lists each guide as `pending` or `delivered` with its invocation. A guide shows
-`pending` until the invocation that received it ends, and `delivered` after that: delivery is
-recorded in the receiving invocation's receipt, which is written when the invocation ends,
-so a Claude author can have read the guide hours before status says so. The receipt confirms
-initial and steered delivery. Claude acknowledges a steered
-guide by echoing it when it takes the guide into a turn; a write Claude has not echoed is
-not delivery, and the invocation does not end at a result while such a guide is waiting
-(Claude runs one more turn for it). At most one guide message is in flight per invocation:
-guides accepted while one waits for its acknowledgement are held and sent together as one
-message (separated by a blank line) once it is acknowledged, and the acknowledgement of that
-message delivers all of them. The guide remains pending until its receipt is recorded; if the invocation ends or dies first, the guide is delivered again. Delivery does not prove
-that the requested change occurred.
+Accepted text guidance is queued in commit order for the next eligible work, repair or author continuation invocation. Independent reviewers never receive it. Receipt consumption determines pending or delivered; delivery does not prove compliance.
 
 Both provider adapters emit tool-start, tool-end, message and turn-end activity while
 the provider is running. Summaries are at most 200 characters and omit potentially
@@ -161,10 +132,7 @@ secret command arguments, message bodies and environment values. Activity is pro
 observation; final answers still require authenticated closure, content and schema. One reader
 consumes new raw-file bytes without filesystem watchers, so unavailable watch resources
 do not affect invocation completion. The reader reuses one 64 KiB buffer per invocation
-and polls every 100 ms for new bytes. Steering does not depend on that poll: the
-controller offers accepted guidance to a running Claude author about every five seconds
-(its observation cadence, which also refreshes the display), and Claude takes it into a turn
-when it can; the echo of the message is what counts as delivery. Live read errors are logged and retried from the unchanged offset;
+and polls every 100 ms for new bytes. Live read errors are logged and retried from the unchanged offset;
 only the final authoritative read/decode can fail completion. Final decoding consumes the
 retained bytes and closes Claude input on the root result or native exit. The root result
 ends a Claude invocation: after it Claude has 2 s to exit by itself, then the invocation's
@@ -172,17 +140,7 @@ owner is closed, which ends every process it started, even one still blocked on 
 receipt is `closed` with no exit code or signal and the answer stays delivered; an exit or
 signal observed before then still decides, as for any native exit.
 
-Status JSON includes `stages` in current-plan order, followed by replaced definitions
-marked with `replacedBy`. A replaced definition keeps its own execution state,
-engine-attempt count, ending, verdict, summary and times. `attempts` counts distinct
-engine attempts; continuation invocations are separate `segments`, not extra attempts.
-Optional segments carry attempt outcomes and recorded attempt/pause times. Older projections
-can publish outcomes with a null start and measured gaps between controller intervals,
-without replaying the journal. Per-try times remain unavailable when never retained. Optional `summary`
-is the stage's own recorded work summary or review reason verbatim. A running gate's
-optional `commandProgress` carries the declared commands and their recorded execution
-states. Gates retain satisfied-command sources after settlement: stage, attempt, invocation and
-result tree. Earlier invocations include `reused from <stage/attempt>` as a display label. Optional `startedAt`, `lastActivityAt` and `endedAt` describe recorded run times.
+The [status reference](cli.md#status-output) owns stage, timing, command-progress and evidence-source fields. Older fixed-workflow records may omit timing fields; missing facts stay absent.
 Optional `activity` shows current author tools, independent reviewer tools and engine commands before they end:
 source, last relevant event time, tool and summary. The dashboard displays those facts
 on the running stage; the session hook reads the same facts from the published v4 status file.
@@ -197,10 +155,7 @@ own captured streams. A silent intentional wait can produce the same advisory.
 The last-activity age fades without judging liveness. See [the status field table](cli.md#status-output)
 for the wire fields. Old files without these fields remain readable; missing facts stay absent.
 
-Start the read-only dashboard with `flowcrew monitor` and open its printed URL
-(default `http://127.0.0.1:8795`). Without `--store-root` it reads the CLI's selected
-store; repeat `--store-root DIR` for multiple stores. `--port N` and `--host H`
-change the listener; the default host is `127.0.0.1`.
+Use the [monitor command](cli.md#read-and-steer) to open the read-only dashboard.
 
 The header counts **Needs you**, **Running** and **Ended · 24h**. It shows one time track per run, a current-stage
 position, owning-session notification binding and collapsed evidence. An ended run that has
@@ -214,24 +169,7 @@ infers liveness from elapsed time or writes the status file. Unsupported status 
 make the file unavailable. Active totals sum recorded track time (with missing try times
 disclosed); ended rows show age only when an end time was recorded.
 
-To obtain a replacement using public output alone, save `flowcrew status <run-id>`
-as `status.json`, extract its `plan.pending` object into a plan JSON file, and edit that
-object. A human `guide --plan` cannot change the definition of an already-attempted
-stage, even if that stage remains in `plan.pending` or is parked: `admitPlan` refuses
-that change. Preserve attempted definitions and edit only unattempted work. For example, `node -e 'const fs=require("node:fs"); const s=JSON.parse(fs.readFileSync("status.json","utf8")); fs.writeFileSync("plan.json",JSON.stringify(s.plan.pending,null,2))'`.
-The pending object contains exact stage definitions (IDs, purposes, roles, `after`,
-full instructions, command IDs and repair/checkpoint fields), omitting settled/skipped
-stages; dependencies may still name retained executed stages. Keep the independent
-last gate and required verification obligations. Submit it with
-`flowcrew guide <run-id> "Explain the revised pending work" --plan plan.json`, then
-`flowcrew resume <run-id>`. `plan.revision` identifies the snapshot's admitted revision;
-guide binds the replacement to the current revision when submitted. Inspect a fresh
-status before submitting if the run has progressed.
-
-Replacement plans via `guide <run-id> <text> --plan <file>` require no open attempt or
-unsettled command reservation. An active attempt yields an actionable refusal; wait
-for the current step to finish or for the run to park. There is no park command. Replacement plans
-retain executed history and declared obligations. Guidance cannot widen brief authority.
+Guidance supplies author context within the brief. To change the workflow, prepare a new run with retained outputs as inputs; see [controls](cli.md#read-and-steer).
 
 After a controller dies, use `flowcrew status <run-id>` and then
 `flowcrew resume <run-id>`. Resume authenticates and closes owned survivors, retains
@@ -242,10 +180,9 @@ again. Continuation starts from the retained safe base, lets the author inspect 
 repair, and still requires independent review and current measured verification.
 
 Inspect the retained streams and actual effects before resuming. Text guidance can
-explain what to repair; `guide <run-id> <text> --plan <file>` can replace pending work
-when a different graph is required. Supply your pending graph as plan JSON, retaining
-the independent delivery gate and the brief's verification obligations. A later stage
-can select a deliberate new verification request. Resume consumes the stop it ended;
+explain what to repair. To change workflow structure, prepare a new run with retained
+outputs declared as inputs. A later stage can select a deliberate new verification request.
+Resume consumes the stop it ended;
 it preserves the old uncertain result without immediately re-deciding that ending.
 The old reservation and unknown result remain in history; they do not become
 successful or silently execute again. Historical parks
@@ -278,10 +215,9 @@ cancellation. There is no general iteration or stage deadline; a command may dec
 
 ## Runtime pin and restart
 
-Setup pins the built runtime and production dependency closure in a private copy. Its
-manifest identity is recorded. Supervisor, operation workers and resume use that pin;
-an ordinary package upgrade affects new runs only. External Node, providers and project
-tools remain external dependencies.
+Setup copies the built runtime, configuration, skills and production dependencies into a per-run pin. Start, resume, guide and the run controller load that verified copy. Status, cancel and land use the installed package and compatible record readers. Node, providers and project tools remain external dependencies. Current snapshot readers require v4; v2/v3 snapshots need migration or their original reader. No automatic store conversion occurs.
+
+Runs admitted with a model-authored graph are not supported by this version; finish or cancel them before upgrading.
 
 Missing or changed pins refuse continuation with an actionable original-pin restore
 or new-run instruction. A host restart does not automatically resume work or install
@@ -386,7 +322,7 @@ deliveries/<run-id>/
   project/<path>   # relative declared outputs
   external/<n>    # absolute declared outputs
   manifest.json   # outputs and acceptedUnmet (human acceptance records)
-  changes.patch   # Git-representable relative output changes; empty without relative outputs
+  changes.patch   # Selected Git-representable project changes against the setup base
 ```
 
 New manifests are objects: `outputs` lists each declared `path`, `archive` slot and
@@ -403,8 +339,12 @@ From the original source project, apply the patch with
 `git apply <delivery-dir>/changes.patch`, where `<delivery-dir>` is the reported delivery
 location. This reproduces only git-representable changes. The full output archive keeps
 content Git cannot represent, such as empty directories; restore that content from the
-archive as needed. The patch reuses the preserved output snapshots against setup's base;
-an unknown base produces an explicit comment instead of claiming an empty change.
+archive as needed. The patch captures selected Git-representable changes in the run's project copy against
+setup's base, including changes outside declared outputs and when there are no relative
+outputs. Files tracked at setup remain selected even when ignored; other files follow only the project's per-directory `.gitignore` rules, with every declared output selected even if ignored. Directory outputs contain selected children. Without Git metadata, setup's tracked set is the base minus those ignores. Host global excludes and `.git/info/exclude` do not apply. Declared outputs still define the required products and their existence checks;
+only those outputs have full archives. An unknown base produces an explicit comment
+instead of claiming an empty change. Older deliveries remain readable with their original
+patch scope.
 Land does not apply the patch or merge into the source project.
 Resume refuses reclaimed work. Archives are built privately and published without
 replacing a delivery directory. `run_reclaimed` is durable before raw bytes are removed.
@@ -442,13 +382,11 @@ run archive, source merge, push or conversation-ledger closure.
 ### Held space of ended runs
 
 An ended run that has not been landed still holds its project copy, runtime pin, work root and
-raw evidence. Status publishes `heldBytes` for it ([field](cli.md#status-output)), which is what land would free.
-Natural completion measures under the finishing writer after final capture, outside the SQLite
-write transaction; external cancellation leaves measurement to control/reconciliation after controller exit.
-Pending or failed measurement, including old ended unlanded runs, publishes `heldSpacePending: true`
-without `heldBytes`; the dashboard shows `held · incomplete` until all included runs are measured.
-Repeat cancel or land to recover. Failed or interrupted land retains the frozen
-measurement until cleanup completes. The controller lock identity survives land and is excluded from the measurement.
+raw evidence. Status reports this retained space as unmeasured (`heldSpacePending: true`),
+with the run record, project, work and pin paths in `retainedPaths`. Ending, cancel and status
+never walk these directories to measure bytes. Historical `held_measured` events and recorded
+`heldBytes` remain readable and displayed until cleanup completes. Unmeasured space is never
+shown as zero. Land keeps the same reclaim extents; its controller lock identity survives cleanup.
 The dashboard shows it ([monitor](#inspect-guide-and-stop)). Land the runs you have reviewed to free the space;
 nothing is deleted automatically.
 

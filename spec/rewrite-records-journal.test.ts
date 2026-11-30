@@ -1,7 +1,9 @@
 import { sqlFixture, get, type SqlFixture } from './fixtures/rewrite-sql.js';
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import { DatabaseSync } from 'node:sqlite';
-import { appendEvents, openJournal, openWriter, readEvents, readProjection, withState, claim, release, reconcileClaims, endPreparation } from '../dist-rewrite/records/state.js';
+import { appendEvents, openJournal, openWriter, readEvents, readCommandEvents, readProjection, readExecution, withState, claim, release, reconcileClaims, endPreparation } from '../dist-rewrite/records/state.js';
+import { putAuthored } from './fixtures/rewrite-bytes.js';
+import type { Invocation, JournalPayload } from '../dist-rewrite/contract/runtime.js';
 import * as host from '../dist-rewrite/host/process.js';
 let f: SqlFixture;
 const raw = { type: 'outputs_preserved' as const, receipt: { preserved: false, artifacts: [], detail: 'raw' } };
@@ -18,6 +20,21 @@ it('commits an atomic batch and CAS refuses stale and invalid cursors', async ()
   expect(await appendEvents(f.execution, 0, [raw])).toMatchObject({ ok: false, kind: 'conflict' });
   expect(await readEvents(f.journal, 3)).toMatchObject({ ok: false, kind: 'invalid' });
   expect(get(await readEvents(f.journal, 1)).map(e => e.seq)).toEqual([2]);
+});
+it('reads a committed command episode for a selection beyond the SQL parameter limit', async () => {
+  await f.admit();
+  const ref = putAuthored(Buffer.from('command evidence'));
+  const key = { tree: ref.sha256, declaration: 'b'.repeat(64), inputHashes: [], context: 'c'.repeat(64) };
+  const invocation = { charge: 'command' as const, address: { kind: 'stage' as const, run: 'Run', stage: 'work', attempt: 'Attempt', invocation: 1 } };
+  await f.append(f.execution, [{ type: 'invocation_reserved', invocation },
+    { type: 'command_reserved', reservation: { key, identity: 'Check', invocation, state: 'reserved' } },
+    { type: 'command', receipt: { key, command: 'Check', execution: { state: 'complete', exit: 0 }, stdout: ref, stderr: ref,
+      before: key.tree, after: key.tree, delta: ref, spent: { durationMs: 1 } } }]);
+  const cursor = (await f.projection()).cursor;
+  await f.append(f.execution, [raw]);
+  const selected = [...Array.from({ length: 32764 }, (_, i) => 'Other_' + i), 'Check'];
+  expect(get(await readCommandEvents(f.journal, selected, cursor))).toEqual(
+    get(await readEvents(f.journal, cursor - 1)).filter(event => event.seq <= cursor));
 });
 it('rolls back current rows and events together when a later fact refuses', async () => {
   await f.admit();
@@ -106,4 +123,76 @@ it('reconcileClaims deletes a reclaimed run claim instead of handing it off', as
   const retained = get(withState(f.database, false, db => ({ ok: true, value: db.prepare('SELECT epoch FROM resources WHERE epoch<>?').all(held.epoch) })));
   get(await reconcileClaims(f.journal, retained.map(row => ({ ...held, epoch: String(row.epoch) }))));
   expect(get(withState(f.database, false, db => ({ ok: true, value: db.prepare('SELECT * FROM resources WHERE epoch=?').all(held.epoch) })))).toEqual([]);
+});
+it.each(['author', 'setup', 'stage', 'final'] as const)('binds %s dispatch to its paid lifecycle episode', async site => {
+  await f.admit();
+  const invocation: Invocation = site === 'author'
+    ? { charge: 'work', address: { kind: 'stage', run: 'Run', stage: 'work', attempt: 'Attempt', invocation: 1 } }
+    : { charge: 'command', address: site === 'stage'
+      ? { kind: 'stage', run: 'Run', stage: 'work', attempt: 'Attempt', invocation: 1 }
+      : { kind: site, run: 'Run' } };
+  const pay = async (paid: Invocation, context: string) => f.append(f.execution, [
+    { type: 'invocation_reserved', invocation: paid },
+    ...(paid.charge === 'command' ? [{ type: 'command_reserved' as const, reservation: {
+      identity: 'Check', invocation: paid, state: 'reserved' as const,
+      key: { tree: 'a'.repeat(64), declaration: 'b'.repeat(64), inputHashes: [], context },
+    } }] : []),
+  ]);
+  const park = () => f.append(f.execution, [{ type: 'lifecycle', conclusion: {
+    status: 'parked', reason: 'recovery_unknown', detail: 'Interrupted activation',
+  } }]);
+  const resume = async (id: string) => f.append(f.control, [{ type: 'control_intent', intent: {
+    kind: 'resume', id, run: 'Run', expectedCursor: (await f.projection()).cursor, unit: f.launch.unit,
+  } }]);
+  expect(readExecution(f.journal, invocation)).toMatchObject({ ok: false, kind: 'conflict' });
+  await pay(invocation, 'c'.repeat(64));
+  const admitted = get(readExecution(f.journal, invocation));
+  expect(admitted).toEqual({ launch: f.launch, plan: (await f.projection()).plan, guidance: [] });
+  await park();
+  expect(readExecution(f.journal, invocation)).toMatchObject({ ok: false, kind: 'conflict' });
+  await resume('Resume');
+  expect(readExecution(f.journal, invocation)).toMatchObject({ ok: false, kind: 'conflict' });
+  await park();
+  await resume('ResumeAgain');
+  const fresh: Invocation = invocation.address.kind === 'stage'
+    ? { ...invocation, address: { ...invocation.address, invocation: 2 } } : invocation;
+  await pay(fresh, 'd'.repeat(64));
+  expect(readExecution(f.journal, fresh)).toEqual({ ok: true, value: admitted });
+  if (invocation.address.kind === 'stage')
+    expect(readExecution(f.journal, invocation)).toMatchObject({ ok: false, kind: 'conflict' });
+  await f.append(f.control, [{ type: 'control_intent', intent: { kind: 'cancel', id: 'Cancel', run: 'Run',
+    expectedCursor: (await f.projection()).cursor, unit: f.launch.unit } }]);
+  expect(readExecution(f.journal, fresh)).toMatchObject({ ok: false, kind: 'conflict' });
+});
+it.each(['ownership', 'process'] as const)('dispatch refuses unresolved %s only in the paid episode', async type => {
+  await f.admit();
+  const invocation: Invocation = { charge: 'work', address: { kind: 'stage', run: 'Run', stage: 'work', attempt: 'Attempt', invocation: 1 } };
+  await f.append(f.execution, [{ type: 'invocation_reserved', invocation }]);
+  const fact: JournalPayload = type === 'ownership' ? { type, owner: f.owner, state: 'dead' }
+    : { type, receipt: { owner: f.owner, state: 'closed', exit: 0, signal: null, stdout: f.ref, stderr: f.ref, durationMs: 1,
+      scope: 'group', guarantee: 'marker', detail: 'Fixture closure', unknownPids: [] } };
+  await f.append(f.execution, [fact]);
+  expect(readExecution(f.journal, invocation)).toMatchObject({ ok: false, kind: 'unknown' });
+  const fresh: Invocation = { ...invocation, address: { ...invocation.address, invocation: 2 } };
+  await f.append(f.execution, [{ type: 'invocation_reserved', invocation: fresh }]);
+  expect(readExecution(f.journal, fresh)).toMatchObject({ ok: true });
+});
+it('dispatch binds guidance, addressed settlement and terminal state', async () => {
+  await f.admit();
+  const address = { run: 'Run', stage: 'work', attempt: 'Attempt', invocation: 1 };
+  const invocation: Invocation = { charge: 'work', address: { kind: 'stage', ...address } };
+  const guide = { kind: 'guide' as const, id: 'Guide', run: 'Run', unit: f.launch.unit, expectedCursor: 5,
+    intervention: { kind: 'guide' as const, address, content: f.ref } };
+  await f.append(f.control, [{ type: 'control_intent', intent: guide }]);
+  await f.append(f.execution, [{ type: 'invocation_reserved', invocation }]);
+  await f.append(f.control, [{ type: 'control_intent', intent: { ...guide, id: 'Late', expectedCursor: 7 } }]);
+  expect(get(readExecution(f.journal, invocation)).guidance).toEqual([guide]);
+  await f.append(f.execution, [{ type: 'attempt_settled', receipt: { address, ending: 'delivered', before: 'a'.repeat(64),
+    after: 'a'.repeat(64), audit: f.ref, closure: 'dead', usage: { state: 'unknown', raw: [] }, evidence: [], inputChars: null, guidance: ['Guide'] } }]);
+  expect(readExecution(f.journal, invocation)).toMatchObject({ ok: false, kind: 'conflict' });
+  const fresh: Invocation = { ...invocation, address: { ...invocation.address, invocation: 2 } };
+  await f.append(f.execution, [{ type: 'invocation_reserved', invocation: fresh }]);
+  expect(get(readExecution(f.journal, fresh)).guidance).toEqual([{ ...guide, id: 'Late', expectedCursor: 7 }]);
+  await f.append(f.execution, [{ type: 'lifecycle', conclusion: { status: 'complete', reason: 'completed', detail: 'Finished' } }]);
+  expect(readExecution(f.journal, fresh)).toMatchObject({ ok: false, kind: 'conflict' });
 });

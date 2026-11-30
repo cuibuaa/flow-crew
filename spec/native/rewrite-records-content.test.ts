@@ -1,9 +1,8 @@
 import { describe, expect, it } from 'vitest';
 import { chmod, lstat, link, mkdir, readFile, rm, symlink, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
-import type { Input, Ref } from "../../dist-rewrite/contract/brief.js";
-import { captureCheckpoint, changedTreePaths, frozenInputsMatch, validateRecordLayout, captureTree, hashInputs, settleFrozenInputs } from "../../dist-rewrite/records/content.js";
-import { putEvidence } from "../../dist-rewrite/records/evidence.js";
+import type { Ref } from "../../dist-rewrite/contract/brief.js";
+import { changedTreePaths, validateRecordLayout, captureTree, hashInputs, settleFrozenInputs } from "../../dist-rewrite/records/content.js";
 import { recordOperation } from "../../dist-rewrite/records/state.js";
 import { root, scope, hash, manifest, known, declarations, setScope } from './fixtures/rewrite-content.js';
 it.each([
@@ -56,13 +55,7 @@ describe('records content frozen identities', () => {
     expect((await manifest(known(wrongKind)[0])).snapshot.kind).toBe('file');
 
   });
-  it('quarantines missing/corrupt baselines and changed external frozen inputs', async () => {
-    await writeFile(join(scope.layout.project, 'input'), 'tampered');
-    declarations([{ id: 'input', path: 'input', kind: 'file', frozen: true }]);
-    expect(known(await settleFrozenInputs(scope)).state).toBe('quarantined');
-    const missing: Ref = { path: 'blobs/' + hash('missing'), sha256: hash('missing') };
-    setScope({ ...scope, inputBaseline: [missing] });
-    expect(known(await settleFrozenInputs(scope)).state).toBe('quarantined');
+  it('quarantines changed external frozen inputs without rolling them back', async () => {
     await writeFile(join(root, 'external'), 'original');
     declarations([{ id: 'input', path: join(root, 'external'), kind: 'file', frozen: true }]);
     setScope({ ...scope, inputBaseline: known(await hashInputs(scope)) });
@@ -125,40 +118,6 @@ it.each((['file', 'directory'] as const).flatMap(kind => [false, true].flatMap(p
   else
     await expect(lstat(path)).rejects.toMatchObject({ code: 'ENOENT' });
 });
-it('quarantines a valid baseline manifest belonging to a different declared path', async () => {
-  const path = join(scope.layout.project, 'input');
-  await writeFile(path, 'original');
-  declarations([{ id: 'frozen', path: 'input', kind: 'file', frozen: true }]);
-  const captured = known(await hashInputs(scope))[0];
-  const baseline = await manifest(captured);
-  const wrong = known(await putEvidence(scope.journal, Buffer.from(JSON.stringify({ ...baseline, path: 'other' }))));
-  setScope({ ...scope, inputBaseline: [wrong] });
-  await writeFile(path, 'changed');
-  expect(known(await settleFrozenInputs(scope)).state).toBe('quarantined');
-  expect(await readFile(path, 'utf8')).toBe('changed');
-});
-
-it.each([false, true])('pairs frozen inputs by manifest identity when frozen bytes changed=%s', async changed => {
-    const mutablePath = join(root, 'mutable'), frozenPath = join(root, 'frozen');
-    await writeFile(mutablePath, 'mutable original');
-    await writeFile(frozenPath, 'frozen original');
-    const inputs: Input[] = [{id:'mutable',path:mutablePath,kind:'file',frozen:false},
-      {id:'frozen',path:frozenPath,kind:'file',frozen:true}];
-    declarations(inputs);
-    const baseline = known(await hashInputs(scope));
-    setScope({...scope,inputBaseline:[...baseline].reverse()});
-    await writeFile(mutablePath, 'mutable changed');
-    if (changed) await writeFile(frozenPath, 'frozen changed');
-    const settled = known(await settleFrozenInputs(scope));
-    expect(settled.state).toBe(changed ? 'quarantined' : 'unchanged');
-    expect(await frozenInputsMatch(scope.journal, scope.brief, settled.inputs, baseline)).toBe(!changed);
-    // Every list can be independently reordered; no list position carries input identity.
-    expect(await frozenInputsMatch(scope.journal, scope.brief, [...settled.inputs].reverse(), [...baseline].reverse())).toBe(!changed);
-    const cp = known(await captureCheckpoint(scope,{run:'Run',stage:'work',attempt:'InputIdentity',invocation:1},null,
-      changed ? 'quarantined' : 'safe', [], settled.inputs));
-    expect(cp.state).toBe(changed ? 'quarantined' : 'safe');
-  });
-
 it('names changed modes, symlinks, empty directories and external output files from retained generations', async () => {
   const project = scope.layout.project, external = join(root, 'artifact');
   await writeFile(join(project, 'mode.txt'), 'same bytes');

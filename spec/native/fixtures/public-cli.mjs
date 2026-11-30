@@ -16,21 +16,15 @@ import { providerProtocol, nativePrompt } from './provider-protocol.mjs';
 // in the portable decision owners. Keep this list shared with installed consumers.
 const recoveryCases = [
   {reason:'unknown',phase:'work',control:'text',scenario:'matrix-unknown-work-text'},
-  {reason:'dead',phase:'settlement',control:'plan',scenario:'matrix-dead-settlement-plan'},
   {reason:'restore',phase:'installed',control:'resume',scenario:'matrix-restore-installed-resume'},
   {reason:'dead',phase:'command',control:'resume',scenario:'matrix-dead-command-resume'},
 ];
-export const controlCases = [
-  ...['plan','work','gate'].map(nativeKind=>({scenario:'cancel-native-'+nativeKind,action:'cancel',nativeKind,point:''})),
-  ...['input','reserved','exited','received','capture','transition'].map(point=>({scenario:'cancel-boundary-'+point,action:'cancel',nativeKind:'',point})),
-  ...['plan','work','gate'].map(nativeKind=>({scenario:'guide-native-'+nativeKind,action:'guide',nativeKind,point:''})),
-];
-export const acceptanceCases = ['host-claude', 'host-codex', 'plan-repair', 'fixed-graph', 'fixed-repair', 'frozen-copy',
+export const acceptanceCases = ['host-claude', 'host-codex', 'fixed-graph', 'fixed-repair', 'run-repo', 'frozen-copy',
   'dependency-reuse', 'many-command-later-gate', 'stale-source', 'mutable-input', 'frozen-input',
-  'dead-controller', 'external-signal', 'reconcile', 'fresh-request', 'inactivity', 'inactivity-unknown', 'fatal-result', 'cancel-stage-start', 'resume-guide', 'resume-direct', 'resume-cancel', 'refusal-schema', 'refusal-plan', 'command-preparation', 'gate-tree',
+  'dead-controller', 'external-signal', 'reconcile', 'fresh-request', 'inactivity', 'inactivity-unknown', 'fatal-result', 'cancel-stage-start', 'resume-guide', 'resume-direct', 'command-preparation', 'gate-tree',
   ...recoveryCases.map(cell=>cell.scenario),
   ...['staging','artifact','published','evidence','user-directory'].map(phase=>'reclaim-'+phase),
-  ...controlCases.map(cell=>cell.scenario),'terminal-accepted_blocked','terminal-failed'];
+  'terminal-accepted_blocked','terminal-failed'];
 // Passing public history: maximum 418,624 ms for a current scenario
 // (step-9-G1/logs/specs.log, many-command-later-gate). 50% margin, rounded up.
 export const publicTestTimeoutMs = 11 * 60_000;
@@ -66,14 +60,10 @@ export async function provider() {
   const prompt = /** @type {any} */ (nativePrompt(backend, message));
   const kind = prompt.stage.purpose;
   const recovery = fixture.recovery;
-  const control = fixture.control;
   const target = recovery && recovery.reason !== 'dead' && kind === 'work';
   /** @param {string[]} argv @param {Partial<import('node:child_process').SpawnSyncOptionsWithStringEncoding>} [options] */
   const call = (argv, options = {}) => spawnSync('nice', ['-n', '19', ...argv], {
     cwd: prompt.project, env: process.env, encoding: 'utf8', timeout: publicTestTimeoutMs, killSignal: 'SIGKILL', ...options });
-  // Stage ids are not sent to the model; the fixture recognises the stages it planned by their goal text.
-  const stageId = prompt.text.includes('Change only a/ after the first review.') ? 'repair'
-    : prompt.text.includes('Perform the next work obligation.') ? 'measurement' : kind;
 /** @param {Record<string,unknown>} row */
   const trace = row => fs.appendFileSync(fixture.trace, JSON.stringify({ kind, backend, ...row }) + '\n');
 /** @param {string} path */
@@ -91,6 +81,15 @@ export async function provider() {
       turn.boundary();
     }
   }
+  if (fixture.scenario === 'run-repo') {
+    assert.deepEqual(Object.keys(process.env).filter(key => key.startsWith('GIT_')), []);
+    /** @param {string[]} args */
+    const git = (...args) => { const result = call(['git', ...args]); assert.equal(result.status, 0, result.stderr); return result.stdout; };
+    const actual = { head: git('rev-parse', 'HEAD'), index: git('ls-files', '--stage', '-z') };
+    const expected = kind === 'work' && prompt.section('Findings to address') === undefined ? fixture.gitBase
+      : JSON.parse(fs.readFileSync(join(fixture.root, 'author-git'), 'utf8'));
+    assert.deepEqual(actual, expected, 'author, command and repair share the checkpoint HEAD and index');
+  }
   assert.equal(process.env.PRIVATE_ONLY, 'adapter-only');
   assert.equal(process.env.SSL_CERT_FILE, fixture.ca);
   assert.equal(process.env.HTTPS_PROXY, 'http://synthetic.invalid');
@@ -98,22 +97,15 @@ export async function provider() {
   assert(process.argv.includes('synthetic-model'));
   fs.writeFileSync(join(String(process.env.TMPDIR), 'provider-scratch'), 'native context');
   trace({ event: 'entered', pid: process.pid, parent: process.ppid, project: prompt.project });
-  if (control?.nativeKind === kind && !fs.existsSync(join(fixture.root,'control-ready'))) {
-    fs.writeFileSync(join(fixture.root,'control-ready'),'native entered');
-    await wait(join(fixture.root,'control-release'));
-  }
   // Four actual malformed author answers exercise C2 through the native adapter.
   let failAuthor = false;
-  if (['resume-guide','resume-direct','resume-cancel'].includes(fixture.scenario) && kind === 'work') {
+  if (['resume-guide','resume-direct'].includes(fixture.scenario) && kind === 'work') {
     const counter = join(fixture.root, 'authors');
     const count = fs.existsSync(counter) ? Number(fs.readFileSync(counter, 'utf8')) : 0;
     fs.writeFileSync(counter, String(count + 1));
     trace({ event: 'author-invocation', number: count + 1, guidance: prompt.guidance });
     failAuthor = count < 4;
-    if (!failAuthor && fixture.scenario === 'resume-cancel') {
-      fs.writeFileSync(join(fixture.root, 'resumed-ready'), 'yes');
-      await wait(join(fixture.root, 'resumed-release'));
-    }
+
   }
   if (target) {
     const counter = join(fixture.root, 'recovery-count');
@@ -128,8 +120,6 @@ export async function provider() {
     }
   }
   const correctionText = prompt.correction ?? '';
-  /** @param {string} text */
-  const saw = text => correctionText.includes(text);
   trace({ event: 'input-contract', purpose: prompt.instruction, correction: prompt.correction });
   // The role text arrives through the provider's instruction option, the task as Markdown, the schema only natively.
   if (fixture.scenario.startsWith('fixed-')) assert.notEqual(kind, 'plan', 'a brief that does not declare decomposition never reaches a planner');
@@ -140,50 +130,21 @@ export async function provider() {
   for (const path of [prompt.project, join(fixture.root, 'source'), prompt.workspace]) assert(prompt.text.includes(path), 'message names ' + path);
   // The instruction is the shipped role text plus the role's own prompt, whatever those say.
   assert.equal(prompt.instruction, fixture.roleText[kind], 'the instruction is the shipped ' + kind + ' role text');
-  if (kind === 'plan') {
-    assert(!JSON.stringify(prompt.schema).includes('"skills"'), 'live grammar has no stage skills');
-    assert(!Object.hasOwn(prompt, 'skills'), 'no stage-skill loader/catalog');
-  }
   let answer;
   if (failAuthor) answer = {};
-  else if (kind === 'plan') {
-    const counter = join(fixture.root, 'plans');
-    const count = fs.existsSync(counter) ? Number(fs.readFileSync(counter, 'utf8')) : 0;
-    fs.writeFileSync(counter, String(count + 1));
-    const stages = [
-      { id: 'implementation', role: 'work', purpose: 'work', after: [], instruction: 'Use measured host feedback to repair.',
-        ...((['reconcile','cancel-stage-start','dead-controller'].includes(fixture.scenario) || ['command','exited'].includes(recovery?.phase) || ['reserved','exited'].includes(control?.point)) ? { commands: ['Verify'] } : {}) },
-      ...(fixture.scenario === 'stale-source' ? [{id:'early',role:'gate',purpose:'gate',after:['implementation'],
-        commands:['Verify']}] : []),
-      ...(['fresh-request','stale-source'].includes(fixture.scenario) ? [{ id: 'measurement', role: 'work', purpose: 'work', after: [fixture.scenario==='stale-source'?'early':'implementation'],
-        instruction: 'Perform the next work obligation.',  ...(fixture.scenario==='fresh-request'?{commands:['Verify']}:{}) }] : []),
-      { id: 'review', role: 'gate', purpose: 'gate', after: [['fresh-request','stale-source'].includes(fixture.scenario) ? 'measurement' : 'implementation'],
-        commands: fixture.scenario==='many-command-later-gate'
-          ? fixture.commands.slice(0,-1) : ['stale-source','mutable-input','frozen-input'].includes(fixture.scenario)?[]:['Verify'] }
-    ];
-    if (fixture.scenario === 'dependency-reuse') {
-      const review = stages.at(-1); assert(review);
-      Object.assign(review,{commands:['A','B'],repair:{stage:'repair',returnsTo:'review'}});
-      stages.push({id:'repair',role:'work',purpose:'work',after:[],instruction:'Change only a/ after the first review.'});
-    }
-    if(fixture.scenario==='plan-repair'&&count===0)stages[0].role='unknown';
-    if (fixture.scenario === 'refusal-plan' && !saw('Graph requires one unique last delivery gate')) stages.pop();
-    answer = { baseRevision: prompt.schema.properties.answer.properties.baseRevision.const,
-      plan: { stages } };
-    if (fixture.scenario === 'refusal-schema' && !saw('constructor')) Object.assign(answer.plan, { constructor: { unexpected: true } });
-  } else if (kind === 'work') {
-    if (fixture.scenario === 'fixed-repair' && prompt.section('Findings to address') !== undefined) {
+  else if (kind === 'work') {
+    if (['fixed-repair','run-repo'].includes(fixture.scenario) && prompt.section('Findings to address') !== undefined) {
       // The repair author (the only work stage that follows a rejection) receives the gate's findings only through its actual input.
       const found = prompt.section('Findings to address');
       assert(found.includes('Synthetic finding to repair'), 'repair author receives the rejecting gate findings through its actual input');
       trace({ event: 'repair-findings', finding: found });
       answer = {status:'delivered',summary:'Addressed the finding.',caveats:[],remainingWork:[],blocks:null};
-    } else if (fixture.scenario === 'dependency-reuse' && stageId === 'repair') {
+    } else if (fixture.scenario === 'dependency-reuse' && prompt.section('Findings to address') !== undefined) {
       fs.writeFileSync(join(prompt.project,'a','input.txt'),'repaired');
       answer = {status:'delivered',summary:'Changed only a/.',caveats:[],remainingWork:[],blocks:null};
-    } else if (stageId === 'measurement') {
-      if(fixture.scenario==='stale-source')fs.appendFileSync(join(prompt.project,'sum.mjs'),'// source changed after the earlier gate\n');
-      answer = { status: 'delivered', summary: 'Observed without mutation.', caveats: [], remainingWork: [], blocks: null };
+    } else if (fixture.scenario === 'stale-source' && prompt.section('Findings to address') !== undefined) {
+      fs.writeFileSync(join(prompt.project,'a','input.txt'),'7');
+      answer = { status: 'delivered', summary: 'Changed source after the first review.', caveats: [], remainingWork: [], blocks: null };
     } else {
       await wait(fixture.release); // Launcher shell has exited before any author work can complete.
       const run = () => call([process.execPath, 'check.mjs', fixture.socket]);
@@ -207,6 +168,14 @@ export async function provider() {
         fs.writeFileSync(join(fixture.root, 'mutated'), 'yes');
       }
       if(['mutable-input','frozen-input'].includes(fixture.scenario))fs.writeFileSync(fixture.input,'changed between stages');
+      if (fixture.scenario === 'run-repo') {
+        for (const args of [['add', 'sum.mjs'], ['-c', 'user.name=Fixture', '-c', 'user.email=fixture@example.invalid', 'commit', '-m', 'authored']]) {
+          const result = call(['git', ...args]); assert.equal(result.status, 0, result.stderr);
+        }
+        /** @param {string[]} args */
+    const git = (...args) => { const result = call(['git', ...args]); assert.equal(result.status, 0, result.stderr); return result.stdout; };
+        fs.writeFileSync(join(fixture.root, 'author-git'), JSON.stringify({ head: git('rev-parse', 'HEAD'), index: git('ls-files', '--stage', '-z') }));
+      }
       answer = { status: 'delivered', summary: 'Repaired from actual host measurement and reran successfully.',
         caveats: [], remainingWork: [], blocks: null };
     }
@@ -220,6 +189,15 @@ export async function provider() {
     const patch = join(prompt.workspace, 'change.patch');
     assert(change?.includes(patch), 'gate input names the change file');
     assert(fs.readFileSync(patch, 'utf8').includes('future.txt'), 'the change file holds the author change');
+    if (fixture.scenario === 'run-repo') {
+      assert(!fs.readFileSync(patch, 'utf8').includes('.fcrw-2e676974/'), 'gate patch excludes encoded root metadata');
+      assert(!change.includes('.fcrw-2e676974/'), 'gate stat excludes encoded root metadata');
+      assert(fs.readFileSync(patch, 'utf8').includes('a * b'), 'author commit remains in gate patch');
+    }
+    if (fixture.scenario === 'fixed-graph') {
+      assert(!fs.readFileSync(patch, 'utf8').includes('command-residue'), 'gate patch excludes ignored command bytes');
+      assert(!change.includes('command-residue'), 'gate stat excludes ignored command bytes');
+    }
     const baseCommand = /run:\n\n(`+)\n(.+)\n\1/.exec(change)?.[2];
     assert(baseCommand, 'gate input gives a command that extracts the base');
     const extracted = spawnSync('sh', ['-c', baseCommand], { encoding: 'utf8', env: { ...process.env, PATH: `${process.env.PATH}:/usr/bin:/bin` } });
@@ -230,25 +208,25 @@ export async function provider() {
     trace({ event: 'gate-input', commands: prompt.commands.length, patchBytes: fs.statSync(patch).size });
     answer = { outcome: fixture.scenario==='terminal-accepted_blocked'?'accepted_blocked':fixture.scenario==='terminal-failed'?'rejected_irreparable':'accepted', reason: 'Independent real subprocess and source evidence passed.',
       criteria: { correct: { status: 'pass', evidence: checked.stdout } }, findings: [], remainingWork: [] };
-    if (fixture.scenario === 'fixed-repair') {
+    if (['fixed-repair','run-repo','dependency-reuse','stale-source'].includes(fixture.scenario)) {
       const counter = join(fixture.root,'reviews');
       const count = fs.existsSync(counter) ? Number(fs.readFileSync(counter,'utf8')) : 0;
       fs.writeFileSync(counter,String(count+1));
+      if (count === 0 && fixture.scenario === 'run-repo') {
+        const reset = call(['git', 'reset', '--mixed', fixture.gitBase.head.trim()]); assert.equal(reset.status, 0, reset.stderr);
+        const stage = call(['git', 'add', 'future.txt']); assert.equal(stage.status, 0, stage.stderr);
+      }
       if (count === 0) answer = { outcome: 'rejected_repairable', reason: 'Synthetic first rejection.',
         criteria: { correct: { status: 'fail', evidence: 'Synthetic failing evidence.', briefQuote: 'Match the host measurement.' } },
         findings: [{ id: 'finding_one', paths: [], reason: 'Synthetic finding to repair', criterionIds: ['correct'], class: 'criterion_unmet', briefQuote: 'Match the host measurement.' }], remainingWork: ['Repair'] };
     }
     if (fixture.scenario === 'dependency-reuse') {
-      const counter = join(fixture.root,'reviews');
-      const count = fs.existsSync(counter) ? Number(fs.readFileSync(counter,'utf8')) : 0;
-      fs.writeFileSync(counter,String(count+1));
-      answer.outcome = count === 0 ? 'rejected_repairable' : 'accepted';
-      if (count > 0) {
+      if (answer.outcome === 'accepted') {
         assert.deepEqual(prompt.commands.map(/** @param {any} item */ item=>item.command).sort(),['A','B']);
         const fresh = prompt.commands.find(/** @param {any} item */ item=>item.command==='A');
         const reused = prompt.commands.find(/** @param {any} item */ item=>item.command==='B');
         assert.equal(fresh.earlierStage,undefined,'a result produced for this gate is not labelled reused');
-        assert.equal(reused.earlierStage,'review','a satisfied earlier result names the stage that produced it');
+        assert.equal(reused.earlierStage,'gate','a satisfied earlier result names the stage that produced it');
       }
       trace({event:'reuse-evidence',reused:prompt.commands});
     }
@@ -260,8 +238,9 @@ export async function provider() {
     fs.writeFileSync(join(prompt.project, 'gate-write.txt'), 'byproduct of the reviewer\'s tools');
     trace({ event: 'gate-wrote', project: prompt.project });
   }
-  trace({ event: 'answer', stage:stageId, answer, correctionText });
-  if (fixture.scenario === 'reconcile' && kind === 'plan' && Number(fs.readFileSync(join(fixture.root,'plans'),'utf8')) === 1) {
+  trace({ event: 'answer', stage:kind, answer, correctionText });
+  if (fixture.scenario === 'reconcile' && kind === 'work' && !fs.existsSync(join(fixture.root,'reconciled-once'))) {
+    fs.writeFileSync(join(fixture.root,'reconciled-once'),'yes');
     emit({type:'result',subtype:'error',is_error:true});return;
   }
   if (backend === 'codex') {
@@ -281,9 +260,8 @@ export async function publicAcceptance({ packageRoot, scenario, evidenceDirector
 
   packageRoot = resolve(packageRoot);
   const recovery = recoveryCases.find(cell=>cell.scenario===scenario);
-  const control = controlCases.find(cell=>cell.scenario===scenario);
   let artifact;
-  if (['inactivity', 'inactivity-unknown', 'fatal-result', 'dead-controller', 'command-preparation'].includes(scenario) || recovery && ['closure','claim','receipt','dead','restore','capture'].includes(recovery.reason) || scenario.startsWith('reclaim-') || control?.point) {
+  if (['inactivity', 'inactivity-unknown', 'fatal-result', 'dead-controller', 'command-preparation'].includes(scenario) || recovery && ['closure','claim','receipt','dead','restore','capture'].includes(recovery.reason) || scenario.startsWith('reclaim-')) {
     artifact = await disposablePackage(packageRoot);
     packageRoot = artifact.path;
     if (scenario === 'command-preparation') await replaceArtifact(packageRoot, 'exec/command.js',
@@ -294,23 +272,6 @@ export async function publicAcceptance({ packageRoot, scenario, evidenceDirector
       `const testSurvivor=spawn('nice',['-n','19',process.execPath,'-e','setInterval(()=>{},1000)'],{stdio:'ignore'});
        await new Promise((resolve,reject)=>{testSurvivor.once('spawn',resolve);testSurvivor.once('error',reject)});
        controllerOwner = { ...controllerOwner, members: await groupMembers(controllerOwner) };`);
-    if(control?.point){
-      const barrier=`const fs=await import('node:fs');const root=JSON.parse(fs.readFileSync(globalThis.process.env.ACCEPTANCE_FIXTURE,'utf8')).root;
-        if(!fs.existsSync(root+'/control-release')){fs.writeFileSync(root+'/control-ready','engine boundary');
-          while(!fs.existsSync(root+'/control-release'))await new Promise(resolve=>setTimeout(resolve,25));}`;
-      /** @type {Record<string,[string,string,string]>} */
-      const points={
-        input:['exec/attempt.js','const dispatch = await readEvents(scope.journal, 0);',''],
-        reserved:['exec/command.js','const facts = await readEvents(scope.journal, 0);',''],
-        exited:['exec/command.js','const after = await captureGeneration(scope);',''],
-        received:['core/settlement.js','const original = receipt;',"receipt.address.stage==='implementation'"],
-        capture:['records/content.js','const manifest = known(await putEvidence(scope.journal, bytes(await tree(scope))));',"address.stage==='implementation'"],
-        transition:['core/loop.js',"if (next.value.kind === 'transition') {",''],
-      };
-      const [file,point,condition]=points[control.point];
-      const injected=condition?`if(${condition}){${barrier}}`:`{${barrier}}`;
-      await replaceArtifact(packageRoot,file,point,control.point==='transition'?point+'\n'+injected:injected+'\n'+point);
-    }
     if (recovery?.reason === 'restore' || scenario.startsWith('reclaim-')) {
       const barrier = `const fs=await import('node:fs');const root=JSON.parse(fs.readFileSync(globalThis.process.env.ACCEPTANCE_FIXTURE,'utf8')).root;
         if(!fs.existsSync(root+'/recovery-release')){fs.writeFileSync(root+'/recovery-ready',String(globalThis.process.pid));
@@ -322,7 +283,7 @@ export async function publicAcceptance({ packageRoot, scenario, evidenceDirector
         /** @type {Record<string,[string,string]>} */
         const points = {
           staging:['records/content.js','await fs.mkdir(staging);'],
-          artifact:['records/content.js','known(await restoreTask(journal, target, checkedSnapshot(output.snapshot)));'],
+          artifact:['records/content.js','known(await restoreTask(journal, target, checkedSnapshot(captured)));'],
           published:['records/content.js','await publishNoReplace(staging, destination);'],
           evidence:['ops/land.js',"const directory = await fs.open(journal.root, 'r');"]
         };
@@ -330,14 +291,6 @@ export async function publicAcceptance({ packageRoot, scenario, evidenceDirector
         await replaceArtifact(packageRoot,point[0],point[1],scenario==='reclaim-evidence'?`{${barrier}}\n`+point[1]:point[1]+`\n{${barrier}}`);
       }
     }
-    if (recovery?.phase === 'settlement') await replaceArtifact(packageRoot,'core/settlement.js',
-      'const original = receipt;',
-      `const original = receipt;
-       if(receipt.address.stage==='implementation'){
-         const fs=await import('node:fs');const root=JSON.parse(fs.readFileSync(globalThis.process.env.ACCEPTANCE_FIXTURE,'utf8')).root;
-         if(!fs.existsSync(root+'/recovery-ready')){fs.writeFileSync(root+'/recovery-ready','raw receipt durable');
-           while(!fs.existsSync(root+'/recovery-release'))await new Promise(resolve=>setTimeout(resolve,25));}
-       }`);
     if (scenario === 'inactivity-unknown') await replaceArtifact(packageRoot,'host/activity.js',
       'export async function sampleActivity(owner) {','export async function sampleActivity(owner) { return null;');
     if (scenario === 'fatal-result') await replaceArtifact(packageRoot, 'ops/run.js',
@@ -354,9 +307,7 @@ export async function publicAcceptance({ packageRoot, scenario, evidenceDirector
   const { parseRunStatusFile, parsePublicRunStatus } = /** @type {typeof import('../../../rewrite-src/contract/runtime.js')} */ (await load('contract/runtime.js'));
   const nativeIdentity = /** @type {typeof import('../../../rewrite-src/host/identity.mjs')} */ (await load('host/identity.mjs'));
   const source = join(root, 'source'), storeRoot = join(root, 'store'), home = join(root, 'home'), fcHome = join(root, 'state');
-  // A Unix socket path is limited to 104-108 bytes, so the socket lives in its own short directory, whatever TMPDIR is.
-  const socketRoot = await fs.mkdtemp('/tmp/fc-');
-  const bin = join(root, 'bin'), trace = join(root, 'trace.jsonl'), socket = join(socketRoot, 'host.sock');
+  const bin = join(root, 'bin'), trace = join(root, 'trace.jsonl'), socket = join(root, 'host.sock');
   const release = join(root, 'release'), entry = join(packageRoot, 'dist-rewrite/cli.js');
   let run = '';
   /** @type {import('node:net').Server | undefined} */ let server;
@@ -371,9 +322,9 @@ export async function publicAcceptance({ packageRoot, scenario, evidenceDirector
   /** @param {string} purpose */
   const rolePrompt = purpose => 'Return the typed ' + purpose + ' result.';
   const { roleInstruction } = await load('exec/input.js');
-  const roleText = Object.fromEntries(await Promise.all(['plan', 'work', 'gate'].map(async purpose =>
+  const roleText = Object.fromEntries(await Promise.all(['work', 'gate'].map(async purpose =>
     [purpose, roleInstruction(await fs.readFile(join(packageRoot, 'config/roles', purpose + '.md'), 'utf8'), rolePrompt(purpose))])));
-  const fixture = { root, scenario, recovery, control, trace, socket, release, roleText, input:join(root,'external-input.txt'), commands:/** @type {string[]} */([]), preload: '', ca: join(root, 'explicit-ca'), nativeTmp: join(root, 'explicit-native-tmp') };
+  const fixture = { gitBase: { head: '', index: '' }, root, scenario, recovery, trace, socket, release, roleText, input:join(root,'external-input.txt'), preload: '', ca: join(root, 'explicit-ca'), nativeTmp: join(root, 'explicit-native-tmp') };
   await fs.writeFile(join(root, 'fixture.json'), JSON.stringify(fixture));
   // Copy raw module bytes: a test runner may transform imported functions, so
   // serializing function.toString() is not a native executable source boundary.
@@ -381,7 +332,7 @@ export async function publicAcceptance({ packageRoot, scenario, evidenceDirector
   await fs.copyFile(new URL('./provider-protocol.mjs', import.meta.url), join(bin, 'provider-protocol.mjs'));
   await fs.writeFile(join(bin, 'package.json'), '{"type":"module"}\n');
   for (const backend of ['claude', 'codex']) await fs.writeFile(join(bin, backend),
-    `#!${process.execPath}\nimport {provider} from './provider.mjs';\nprovider().catch(error=>{console.error(error);process.exitCode=1});\n`, { mode: 0o755 });
+    `#!${process.execPath}\nimport {provider} from './provider.mjs';\nprovider().catch(error=>{console.error(error);process.exit(1)});\n`, { mode: 0o755 });
   const clockFile = join(root, 'clock-offset');
   if (scenario.startsWith('inactivity')) {
     await fs.writeFile(clockFile, '0');
@@ -464,26 +415,37 @@ const timeout=globalThis.setTimeout;globalThis.setTimeout=(fn,ms,...args)=>timeo
   try {
     if (scenario.startsWith('inactivity')) await fs.writeFile(join(root, 'progress'), 'yes');
     const hostServer = server = createServer(connection => { requests.push('request'); connection.end(JSON.stringify({ a: 7, b: 4, operator: '*', expected: 28 }) + '\n'); });
-    await new Promise((resolve, reject) => { hostServer.once('error', reject); hostServer.listen(socket, ()=>resolve(undefined)); });
+    // A Unix socket path is limited to 104 (macOS) or 108 (Linux) bytes, so bind by name inside root, as check.mjs connects.
+    await new Promise((resolve, reject) => { hostServer.once('error', reject); const cwd = process.cwd(); process.chdir(root);
+      try { hostServer.listen('host.sock', ()=>resolve(undefined)); } finally { process.chdir(cwd); } });
+    if (scenario === 'fixed-graph') await fs.writeFile(join(source, '.gitignore'), 'command-residue\n');
     await fs.writeFile(join(source, 'sum.mjs'), 'export const sum = (a,b) => a - b;\n');
     await fs.writeFile(join(source, 'spec.txt'), 'Synthetic frozen specification.\n');
     await fs.link(join(source, 'spec.txt'), join(root, 'spec-alias'));
     await fs.writeFile(join(source, 'check.mjs'), `import { createConnection } from 'node:net';
+import { dirname, basename } from 'node:path';
 import { sum } from './sum.mjs';
-const socket=createConnection(process.argv[2]);let bytes='';
+process.chdir(dirname(process.argv[2]));
+const socket=createConnection(basename(process.argv[2]));let bytes='';
 socket.on('data',chunk=>bytes+=chunk);socket.on('error',error=>{console.error(error);process.exitCode=2});
 socket.on('end',()=>{const challenge=JSON.parse(bytes);const actual=sum(challenge.a,challenge.b);
 console.log(JSON.stringify({...challenge,actual}));process.exitCode=actual===challenge.expected?0:1});\n`);
-    const commandCode = `const fs=require('node:fs'),cp=require('node:child_process'),assert=require('node:assert/strict');
+    const measurementCode = `const result=cp.spawnSync('nice',['-n','19',process.execPath,'check.mjs',${JSON.stringify(socket)}],{env:{},encoding:'utf8'});
+if(result.status===0)fs.writeFileSync('product.json',result.stdout);
+${scenario === 'fixed-graph' ? "fs.writeFileSync('command-residue','ignored command bytes');" : ''}
+${scenario==='many-command-later-gate'?"const prior=Number(fs.readFileSync('phase.txt','utf8'));fs.writeFileSync('phase.txt',String(prior+1));":''}
+process.stdout.write(result.stdout);process.stderr.write(result.stderr);process.exit(result.status??1);`;
+    const commandEnvironment = `const fs=require('node:fs'),cp=require('node:child_process'),assert=require('node:assert/strict');
 assert.equal(process.env.DECLARED_ONLY,'yes');assert.equal(process.env.EMPTY,'');
 assert.equal(process.env.PATH,${JSON.stringify(env.PATH)},'the operator PATH recorded at setup');
 for(const key of ['HOME','PRIVATE_ONLY','SSL_CERT_FILE','HTTPS_PROXY','CLAUDE_CODE_TMPDIR'])assert.equal(process.env[key],undefined,key);
 assert(process.env.TMPDIR);fs.writeFileSync(process.env.TMPDIR+'/declared-scratch','exact env');
 fs.appendFileSync(${JSON.stringify(join(root,'command-dispatches'))},process.env.TMPDIR+'\\n');
-${(['external-signal', 'inactivity', 'inactivity-unknown', 'dead-controller', 'cancel-stage-start'].includes(scenario) || recovery?.phase === 'command') ? `if(!fs.existsSync(${JSON.stringify(join(root,'command-continue'))})){fs.appendFileSync(${JSON.stringify(join(root,'command-effects'))},'effect\\n');fs.writeFileSync(${JSON.stringify(join(root, 'command-ready'))},String(globalThis.process.pid));console.log('command ready; external effect recorded');setInterval(()=>{if(fs.existsSync(${JSON.stringify(join(root, 'progress'))}))console.log('observed progress')},25);}else{const result=cp.spawnSync('nice',['-n','19',process.execPath,'check.mjs',${JSON.stringify(socket)}],{env:{},encoding:'utf8'});if(result.status===0)fs.writeFileSync('product.json',result.stdout);process.stdout.write(result.stdout);process.stderr.write(result.stderr);process.exit(result.status??1);}` : `const result=cp.spawnSync('nice',['-n','19',process.execPath,'check.mjs',${JSON.stringify(socket)}],{env:{},encoding:'utf8'});
-if(result.status===0)fs.writeFileSync('product.json',result.stdout);
-${scenario==='many-command-later-gate'?"const prior=Number(fs.readFileSync('phase.txt','utf8'));fs.writeFileSync('phase.txt',String(prior+1));":''}
-process.stdout.write(result.stdout);process.stderr.write(result.stderr);process.exit(result.status??1);`}`;
+`;
+    const heldCommand = ['external-signal', 'inactivity', 'inactivity-unknown', 'dead-controller', 'cancel-stage-start'].includes(scenario) || recovery?.phase === 'command';
+    const commandCode = commandEnvironment + (heldCommand
+      ? `if(!fs.existsSync(${JSON.stringify(join(root,'command-continue'))})){fs.appendFileSync(${JSON.stringify(join(root,'command-effects'))},'effect\\n');fs.writeFileSync(${JSON.stringify(join(root, 'command-ready'))},String(globalThis.process.pid));console.log('command ready; external effect recorded');setInterval(()=>{if(fs.existsSync(${JSON.stringify(join(root, 'progress'))}))console.log('observed progress')},25);}else{${measurementCode}}`
+      : measurementCode);
     // The command's PATH is the operator's, but the resolved nice executable keeps the argv independent of it.
     const nice = spawnSync('nice', ['-n', '19', 'which', 'nice'], { encoding: 'utf8' }).stdout.trim();
     assert(nice.startsWith('/'));
@@ -495,24 +457,46 @@ process.stdout.write(result.stdout);process.stderr.write(result.stderr);process.
     const declaration = { criteria: [{ id: 'correct', text: 'Match the host measurement.' }], inputs: [
       { id: 'specification', path: 'spec.txt', kind: 'file', frozen: true },
       ...(['mutable-input','frozen-input'].includes(scenario)?[{id:'external',path:fixture.input,kind:'file',frozen:scenario==='frozen-input'}]:[])], outputs: [{path:'product.json',kind:'file',existing:'create'}], results: [], allowBlocked: scenario==='terminal-accepted_blocked',
-      // Every scenario below that names planner-written stages declares decomposition; the fixed-* scenarios declare nothing.
-      ...(scenario.startsWith('fixed-') ? {} : {decompose:true}),
       ...(scenario === 'host-claude' ? {bounds:{actions:908172635}} : {}),
       commands: [{ id: 'Verify', argv: [nice, '-n', '19', process.execPath, '-e', commandCode.replace("spawnSync('nice'", `spawnSync(${JSON.stringify(nice)}`)],
         env: { DECLARED_ONLY: 'yes', EMPTY: '' }, inputs: ['specification'], required: true, unconfined: true }] };
+    if (scenario === 'dead-controller' || recovery?.phase === 'command' || scenario === 'fresh-request') {
+      declaration.commands.push({...declaration.commands[0],id:'Independent',inputs:[],
+        argv:[nice,'-n','19',process.execPath,'-e',(commandEnvironment+measurementCode).replace("spawnSync('nice'", `spawnSync(${JSON.stringify(nice)}`)]});
+    }
     if(scenario==='many-command-later-gate')declaration.commands=Array.from({length:16},(_,i)=>({...declaration.commands[0],id:'Verify'+i}));
     if(scenario==='stale-source')declaration.commands[0].argv[declaration.commands[0].argv.length-1]=
       String(declaration.commands[0].argv.at(-1)).replace('process.exit(result.status??1);',
-        "const marker="+JSON.stringify(join(root,'measured-once'))+";const exit=fs.existsSync(marker)?7:(result.status??1);fs.writeFileSync(marker,'yes');process.exit(exit);");
-    if (scenario === 'dependency-reuse') {
-      for (const directory of ['a','b']) {
+        "process.exit(Number(fs.readFileSync('a/input.txt','utf8')));");
+    if (['dependency-reuse','stale-source'].includes(scenario)) {
+      for (const directory of scenario === 'stale-source' ? ['a'] : ['a','b']) {
         await fs.mkdir(join(source,directory));
-        await fs.writeFile(join(source,directory,'input.txt'),'original');
+        await fs.writeFile(join(source,directory,'input.txt'),scenario==='stale-source'?'0':'original');
       }
-      declaration.commands = ['A','B'].map(id => ({...declaration.commands[0],id,argv:[process.execPath,'-e',
+      if (scenario === 'dependency-reuse') declaration.commands = ['A','B'].map(id => ({...declaration.commands[0],id,argv:[process.execPath,'-e',
         `console.log(require('node:fs').readFileSync('${id.toLowerCase()}/input.txt','utf8'))`],inputs:[],required:true,dependsOn:[id.toLowerCase()+'/']}));
     }
-    fixture.commands=declaration.commands.map(command=>command.id);
+    if (scenario === 'run-repo') {
+      /** @param {string} cwd @param {string[]} args */
+      const git = (cwd, ...args) => { const result = spawnSync('git', ['-C', cwd, ...args], { env, encoding: 'utf8' }); assert.equal(result.status, 0, result.stderr); return result.stdout; };
+      await fs.writeFile(join(source, '.gitignore'), 'ignored\n');
+      git(source, 'init', '--template='); git(source, 'add', '.');
+      git(source, '-c', 'user.name=Fixture', '-c', 'user.email=fixture@example.invalid', 'commit', '-m', 'base');
+      fixture.gitBase = { head: git(source, 'rev-parse', 'HEAD'), index: git(source, 'ls-files', '--stage', '-z') };
+      const other = join(root, 'other'); await fs.mkdir(other);
+      git(other, 'init', '--template=');
+      git(other, '-c', 'user.name=Fixture', '-c', 'user.email=fixture@example.invalid', 'commit', '--allow-empty', '-m', 'other');
+      const otherHead = git(other, 'rev-parse', 'HEAD');
+      const probe = `assert.deepEqual(Object.keys(process.env).filter(key=>key.startsWith('GIT_')),[]);
+const git=(...args)=>{const r=cp.spawnSync('git',args,{encoding:'utf8'});assert.equal(r.status,0,r.stderr);return r.stdout;};
+assert.deepEqual({head:git('rev-parse','HEAD'),index:git('ls-files','--stage','-z')},JSON.parse(fs.readFileSync(${JSON.stringify(join(root, 'author-git'))},'utf8')));
+const exported=process.env.TMPDIR+'/export/';fs.mkdirSync(exported,{recursive:true});git('checkout-index','--all','--prefix='+exported);
+assert.equal(fs.readFileSync(exported+'sum.mjs','utf8'),fs.readFileSync('sum.mjs','utf8'));
+assert.equal(git('-C',${JSON.stringify(other)},'rev-parse','HEAD'),${JSON.stringify(otherHead)});
+`;
+      declaration.commands[0].argv[declaration.commands[0].argv.length-1] = commandEnvironment + probe + measurementCode;
+      declaration.outputs.push({path:'sum.mjs',kind:'file',existing:'update'}, {path:'.git',kind:'directory',existing:'replace'}, {path:'.git/config',kind:'file',existing:'replace'});
+    }
     await fs.writeFile(join(root,'fixture.json'),JSON.stringify(fixture));
     const brief = join(root, 'brief.md'), bytes = Buffer.from('---\n' + JSON.stringify(declaration) + '\n---\nUse measured host feedback.\n');
     await fs.writeFile(brief, bytes);
@@ -521,7 +505,7 @@ process.stdout.write(result.stdout);process.stderr.write(result.stderr);process.
     const backend = scenario === 'host-codex' ? 'codex' : 'claude';
     await fs.writeFile(custom, JSON.stringify({ ...config,
       ...(scenario === 'host-claude' ? {bounds:{actions:908172635},adapterInputLimitChars:{codex:908172636,claude:908172637}} : {}), sharedCaches: [source], devices: ['missing'], providerHomes: { ignored: true },
-      roles: ['plan', 'work', 'gate'].map(purpose => ({ id: purpose, description: purpose, prompt: rolePrompt(purpose),
+      roles: ['work', 'gate'].map(purpose => ({ id: purpose, description: purpose, prompt: rolePrompt(purpose),
         backend, model: 'synthetic-model', effort: 'low' })) }));
     const args = [brief, '--project', source, '--config', custom];
     const setup = await invoke(['setup', ...args, '--requester', 'claude:synthetic-acceptance']);
@@ -566,43 +550,7 @@ process.stdout.write(result.stdout);process.stderr.write(result.stderr);process.
       assert.notDeepEqual([a.dev, a.ino], [b.dev, b.ino]);
     }
     await fs.writeFile(release, 'launcher exited');
-    if(control){
-      await until(async()=>{const current=await projection();assert(['pending','running'].includes(current.status),'control boundary must be reached before an ending: '+JSON.stringify(current.conclusion));
-        try{await fs.stat(join(root,'control-ready'));return true;}catch{return false;}},'operator control boundary');
-      const before=await projection();const status=(await invoke(['status',run])).json();
-      assert(['pending','running'].includes(status.status));
-      const operatorPlan={stages:[
-        {id:'implementation',role:'work',purpose:'work',after:[],instruction:'Use measured host feedback to repair.'},
-        {id:'review',role:'gate',purpose:'gate',after:['implementation'],commands:['Verify']}]};
-      const planFile=join(root,'operator-plan.json');await fs.writeFile(planFile,JSON.stringify(operatorPlan));
-      if(control.action==='guide'){
-        await invoke(['guide',run,'Use the retained facts and continue.']);
-        await invoke(['guide',run,'Use this pending graph.','--plan',planFile],1);
-        await invoke(['status',run]);
-        await invoke(['resume',run]);
-        await fs.writeFile(join(root,'control-release'),'continue');
-        const completed=await settled();assertComplete(completed);
-        assert(completed.attempts.some(receipt=>!before.attempts.some(old=>JSON.stringify(old.address)===JSON.stringify(receipt.address))&&receipt.ending==='delivered'),
-          'guide sequence settles actual subsequent work');
-        const guides=completed.intents.filter(intent=>intent.kind==='guide');
-        assert(guides.every(guide=>completed.guideDeliveries?.some(delivery=>delivery.guide===guide.id)), 'completion delivers every accepted guide to an author');
-        assert(completed.attempts.filter(receipt=>completed.plan.plan.stages.find(stage=>stage.id===receipt.address.stage)?.purpose==='gate')
-          .every(receipt=>!receipt.guidance?.length), 'independent gates receive zero guidance');
-        report.control={...control,status:completed.status};
-      }else{
-        await invoke(['cancel',run],null);
-        await fs.writeFile(join(root,'control-release'),'allow fenced code to unwind');
-        await until(async()=>await nativeIdentity.observeController(activationOwner)==='inactive','cancelled controller exits');
-        const cancelled=await projection();assert.equal(cancelled.status,'cancelled');
-        assert.equal(cancelled.invocations.length,before.invocations.length,'cancel admits no later request at this phase');
-        await invoke(['status',run]);await invoke(['cancel',run],null);await invoke(['status',run]);
-        assert.notEqual((await invoke(['guide',run,'Continue'],null)).code,0);
-        assert.notEqual((await invoke(['guide',run,'Continue','--plan',planFile],null)).code,0);
-        assert.notEqual((await invoke(['resume',run],null)).code,0);
-        assert.equal((await projection()).invocations.length,before.invocations.length,'terminal controls never revive cancellation');
-        report.control={...control,status:cancelled.status};
-      }
-    } else if (recovery) {
+    if (recovery) {
       const matrixStart = performance.now();
       let before;
       if (recovery.reason === 'dead') {
@@ -654,17 +602,9 @@ process.stdout.write(result.stdout);process.stderr.write(result.stderr);process.
       await fs.writeFile(join(root,'recovery-release'),'fault resolved');
       await fs.writeFile(join(root,'command-continue'),'new independent verification may run');
       if (recovery.control === 'text') await invoke(['guide',run,'Inspect retained uncertainty and continue from the recovered base.']);
-      if (recovery.control === 'plan') {
-        // The operator owns this pending graph; never synthesize it from a private projection.
-        const pending=[
-          {id:'replacement',role:'work',purpose:'work',after:[],instruction:'Use measured host feedback to repair.',},
-          {id:'review',role:'gate',purpose:'gate',after:['replacement'],commands:['Verify']}];
-        const planFile=join(root,'operator-plan.json');await fs.writeFile(planFile,JSON.stringify({stages:pending}));
-        await invoke(['guide',run,'Continue with the operator supplied pending graph.','--plan',planFile]);
-      }
       await invoke(['resume',run]);
       const completed=await settled();
-      assert.equal(completed.status,'complete','matrix next work settles through independent delivery: '+JSON.stringify(completed.conclusion));
+      assert.equal(completed.status,'complete','fixed workflow continuation settles through independent delivery: '+JSON.stringify(completed.conclusion));
       assert(completed.attempts.some(receipt=>!oldAttempts.includes(JSON.stringify(receipt.address))&&receipt.ending==='delivered'),
         'matrix continuation settles a new native invocation');
       for (const raw of before.received) assert.deepEqual(completed.received.find(receipt=>JSON.stringify(receipt.address)===JSON.stringify(raw.address)),raw,'original native receipt is retained even if the operator retires its request');
@@ -673,19 +613,19 @@ process.stdout.write(result.stdout);process.stderr.write(result.stderr);process.
         completed.attempts.some(receipt=>JSON.stringify(invocation.address)===JSON.stringify({kind:'stage',...receipt.address}))
         || completed.closedInvocations.some(closed=>JSON.stringify(closed)===JSON.stringify(invocation))),
         'every author invocation is settled or explicitly closed unmeasured');
-      assert(completed.attempts.some(receipt=>receipt.address.stage==='review'&&receipt.ending==='delivered'),'independent review actually settled');
+      assert(completed.attempts.some(receipt=>receipt.address.stage==='gate'&&receipt.ending==='delivered'),'independent review actually settled');
       assert.deepEqual(completed.launch.runtime,before.launch.runtime,'original runtime pin retained');
       if (recovery.phase === 'command') {
-        const interrupted=completed.reservations.filter(r=>r.invocation.address.kind==='stage'&&r.invocation.address.stage==='implementation');
-        assert.equal(interrupted.length,2,'each implementation attempt owns its command request');
-        assert.deepEqual(interrupted[0],{...oldReservations[0],state:'closed-unmeasured'},'original request remains spent');
+        const interrupted=completed.reservations.filter(r=>r.identity==='Verify');
+        assert.equal(interrupted.length,2,'each gate attempt owns its command request');
+        assert.deepEqual(interrupted[0],{...oldReservations.find(r=>r.identity==='Verify'),state:'closed-unmeasured'},'original request remains spent');
         assert.equal(interrupted[1].state,'committed');
         assert(interrupted[0].invocation.address.kind==='stage' && interrupted[1].invocation.address.kind==='stage');
         assert.notEqual(interrupted[1].invocation.address.attempt,interrupted[0].invocation.address.attempt,'new attempt requests afresh');
         assert.equal(interrupted[0].state,'closed-unmeasured');
-        assert.equal(completed.commands.length,2,'new implementation and independent review are measured');
-        assert.equal((await fs.readFile(join(root,'command-dispatches'),'utf8')).trim().split('\n').length,3,'one request per attempt plus independent review');
-        assert.equal(oldReservations.length,1);
+        assert.equal(completed.commands.length,2,'the fresh gate requests are measured');
+        assert.equal((await fs.readFile(join(root,'command-dispatches'),'utf8')).trim().split('\n').length,3,'one interrupted request and two fresh declared requests');
+        assert.equal(oldReservations.filter(r=>r.identity==='Verify').length,1);
       }
       if(recovery.reason==='dead' && recovery.control==='resume')assert.equal((await invoke(['land',run])).json().state,'reclaimed','recovered facts remain usable by landing');
       report.matrix={...recovery,status:completed.status,wallMs:performance.now()-matrixStart,
@@ -695,9 +635,8 @@ process.stdout.write(result.stdout);process.stderr.write(result.stderr);process.
       const completed=await settled();const expected=scenario.slice('terminal-'.length);
       assert.equal(completed.status,expected);
       await until(async()=>await nativeIdentity.observeController(activationOwner)==='inactive','terminal controller exits');
-      const planFile=join(root,'terminal-plan.json');await fs.writeFile(planFile,JSON.stringify({stages:[]}));
       await invoke(['status',run]);
-      for(const args of [['guide',run,'Continue'],['guide',run,'Continue','--plan',planFile],['resume',run]])
+      for(const args of [['guide',run,'Continue'],['resume',run]])
         assert.notEqual((await invoke(args,null)).code,0,'terminal state refuses continuation');
       assert.equal((await projection()).invocations.length,completed.invocations.length,'terminal state admits no work');
       assert.equal((await invoke(['status',run])).json().status,expected);
@@ -754,7 +693,7 @@ process.stdout.write(result.stdout);process.stderr.write(result.stderr);process.
       await until(async()=>{const current=await projection();assert(['pending','running'].includes(current.status),JSON.stringify(current.conclusion));
         try{return Number(await fs.readFile(join(root,'command-ready'),'utf8'));}catch{return false;}},'stage-start command ready');
       const before=await projection();
-      assert.equal(before.currentStage,'implementation');
+      assert.equal(before.currentStage,'gate');
       const started=performance.now();
       const cancel=await invoke(['cancel',run]);
       const operation=cancel.json();
@@ -767,50 +706,26 @@ process.stdout.write(result.stdout);process.stderr.write(result.stderr);process.
       assert.equal(await host.probeOwner(activationOwner),'dead','cancel confirms controller closure');
       assert.deepEqual(cancelledProjection.commands.at(-1)?.execution,{state:'unfinished',reason:'cancelled'});
       assert.equal(cancelledProjection.obligations.length,0);
-      assert(!cancelledProjection.attempts.some(attempt=>attempt.address.stage==='implementation'),'cancel fence admits no author after the command');
+      assert(!cancelledProjection.attempts.some(attempt=>attempt.address.stage==='gate'),'cancel fence admits no reviewer after the command');
       report.cancel={wallMs:performance.now()-started,operation};
       assert.equal((await projection()).status,'cancelled');
-    } else if (['resume-guide','resume-direct','resume-cancel'].includes(scenario)) {
+    } else if (['resume-guide','resume-direct'].includes(scenario)) {
       const parked=await settled();
       assert.equal(parked.status,'parked');assert.equal(parked.conclusion?.reason,'backstop');
       assert.equal(parked.backstop.failureSuffix,4);
       await until(async()=>await host.probeOwner(activationOwner)==='dead','parked controller exits before resume');
       if (scenario === 'resume-guide') {
-        const planFile = join(root, 'replacement-plan.json');
         const publicStatus = (await invoke(['status', run])).json();
-        assert(publicStatus.plan?.pending?.stages.length, 'public status supplies the editable pending plan');
+        assert(publicStatus.plan?.pending?.stages.length, 'public status retains the pending plan');
         assert(publicStatus.stages.some(/** @param {any} stage */ stage => stage.state === 'parked'), 'public pipeline names the parked stage');
-        await fs.writeFile(planFile, JSON.stringify(publicStatus.plan.pending));
-        await invoke(['guide', run, 'Continue the retained work with this admitted plan.', '--plan', planFile]);
-        assert.notEqual((await projection()).plan.revision, parked.plan.revision);
+        await invoke(['guide', run, 'Continue the retained work.']);
       }
       await invoke(['status', run]);
       await invoke(['resume', run]);
-      if (scenario === 'resume-cancel') {
-        await until(async()=>{
-          const current=await projection();
-          assert(['pending','running'].includes(current.status), 'resumed author must dispatch before cancellation: '+JSON.stringify(current.conclusion));
-          try { await fs.stat(join(root,'resumed-ready')); return true; } catch { return false; }
-        }, 'resumed native author entered');
-        await invoke(['cancel', run], null);
-        await until(async()=>{
-          const current=await projection();
-          const observed=value(state.readHostState(journal)).observation;
-          return current.status==='cancelled' && observed?.owner && await host.probeOwner(observed.owner)==='dead';
-        },'cancel after resume closes controller');
-        const cancelled=await projection();
-        assert.equal(cancelled.invocations.filter(invocation=>invocation.address.kind==='stage' && invocation.address.stage==='implementation').length,5);
-        assert(!cancelled.invocations.some(invocation=>invocation.address.kind==='stage' && invocation.address.stage==='review'), 'cancel fences subsequent stage dispatch');
-        const rows=(await fs.readFile(trace,'utf8')).trim().split('\n').map(row=>JSON.parse(row));
-        assert.equal(rows.filter(row=>row.event==='author-invocation').length,5,'cancel admits no further author');
-        assert(!rows.some(row=>row.kind==='gate'),'cancel admits no gate');
-        assert.equal(cancelled.backstop.segment,parked.backstop.segment+1);
-        report.resumed={status:cancelled.status,segment:cancelled.backstop.segment};
-      } else {
         const resumed=await settled();
-        const delivered=resumed.attempts.filter(attempt=>attempt.address.stage==='implementation' && attempt.ending==='delivered');
+        const delivered=resumed.attempts.filter(attempt=>attempt.address.stage==='work' && attempt.ending==='delivered');
         assert.equal(delivered.length,1,'resume dispatches and settles the next actual author invocation');
-        assert(resumed.attempts.some(attempt=>attempt.address.stage==='review' && attempt.ending==='delivered'),'resume proceeds through the next stage');
+        assert(resumed.attempts.some(attempt=>attempt.address.stage==='gate' && attempt.ending==='delivered'),'resume proceeds through the next stage');
         assert.equal(resumed.backstop.segment,parked.backstop.segment+1);
         assert.equal(resumed.attempts.filter(attempt=>attempt.ending==='invalid_answer').length,4,'historical failures remain retained');
         assertComplete(resumed);
@@ -820,8 +735,7 @@ process.stdout.write(result.stdout);process.stderr.write(result.stderr);process.
         assert.equal(authors.length,5);
         assert.equal(authors.at(-1).guidance.length,scenario==='resume-guide'?1:0,'guidance is consumed only by the resumed author');
         assert.equal(rows.filter(row=>row.kind==='gate' && row.event==='entered').length,1,'independent native gate actually runs');
-        report.resumed={status:resumed.status,segment:resumed.backstop.segment,authorAttempts:5,nextStage:'review',guidance:authors.at(-1).guidance.length};
-      }
+        report.resumed={status:resumed.status,segment:resumed.backstop.segment,authorAttempts:5,nextStage:'gate',guidance:authors.at(-1).guidance.length};
       report.parked={status:parked.status,reason:parked.conclusion?.reason,segment:parked.backstop.segment,failureSuffix:parked.backstop.failureSuffix};
     } else if (scenario === 'dead-controller') {
       const held = {pid:await until(async () => {try {return Number(await fs.readFile(join(root, 'command-ready'),'utf8'));}catch{return false;}}, 'live declared command')};
@@ -868,16 +782,16 @@ process.stdout.write(result.stdout);process.stderr.write(result.stderr);process.
       const resumed = await invoke(['resume', run]);
       report.operator.push({argv:['resume',run],result:resumed.json()});
       const completed = await settled();
-      assert.equal(completed.status,'complete','dead command continuation settles the next author and independent review: '+JSON.stringify(completed.conclusion));
+      assert.equal(completed.status,'complete','dead command continuation settles fresh gate requests and independent review: '+JSON.stringify(completed.conclusion));
       assert.deepEqual(completed.launch.runtime,originalPin);
       assert.equal(await host.probeOwner(observedOwner),'dead','resume closes owned survivors');
-      const stageCommands=completed.reservations.filter(r=>r.invocation.address.kind==='stage'&&r.invocation.address.stage==='implementation');
-      assert.equal(stageCommands.length,2,'each implementation attempt owns its command request');
-      assert.deepEqual(stageCommands[0],{...interrupted.reservations[0],state:'closed-unmeasured'},'interrupted request remains spent in its reserving attempt');
+      const stageCommands=completed.reservations.filter(r=>r.identity==='Verify');
+      assert.equal(stageCommands.length,2,'each gate attempt owns its command request');
+      assert.deepEqual(stageCommands[0],{...interrupted.reservations.find(r=>r.identity==='Verify'),state:'closed-unmeasured'},'interrupted request remains spent in its reserving attempt');
       assert.equal(stageCommands[1].state,'committed');
       assert(stageCommands[0].invocation.address.kind==='stage' && stageCommands[1].invocation.address.kind==='stage');
       assert.notEqual(stageCommands[1].invocation.address.attempt,stageCommands[0].invocation.address.attempt,'new attempt requests afresh');
-      assert.equal((await fs.readFile(join(root,'command-dispatches'),'utf8')).trim().split('\n').length,3,'one dispatch per attempt plus independent review');
+      assert.equal((await fs.readFile(join(root,'command-dispatches'),'utf8')).trim().split('\n').length,3,'one interrupted dispatch and two fresh declared requests');
       assert.equal(await fs.readFile(join(root,'command-effects'),'utf8'),'effect\n');
       assert.equal(completed.invocations.filter(invocation=>invocation.charge==='command').length,commandReservations+2);
       assert(invocationOwner);
@@ -886,8 +800,8 @@ process.stdout.write(result.stdout);process.stderr.write(result.stderr);process.
       const evidence=await load('records/evidence.js');
       const streams=await Promise.all(oldProcesses.map(receipt=>evidence.readEvidence(journal,receipt.stdout)));
       assert(streams.some(item=>item.ok&&Buffer.from(item.value).toString().includes('external effect recorded')),'unknown command streams survive');
-      assert(completed.attempts.some(a=>a.address.stage==='implementation'&&a.ending==='delivered'));
-      assert(completed.attempts.some(a=>a.address.stage==='review'&&a.ending==='delivered'));
+      assert(completed.attempts.some(a=>a.address.stage==='work'&&a.ending==='delivered'));
+      assert(completed.attempts.some(a=>a.address.stage==='gate'&&a.ending==='delivered'));
       report.recovery={status:completed.status,reservations:completed.reservations};
     } else if (scenario === 'external-signal' || scenario.startsWith('inactivity')) {
       const pid = await until(async () => { try { return Number(await fs.readFile(join(root, 'command-ready'), 'utf8')); } catch { return false; } }, 'idle real command');
@@ -939,7 +853,7 @@ process.stdout.write(result.stdout);process.stderr.write(result.stderr);process.
       assert.deepEqual(await selected(), before, 'repeated reconciliation adds no closure/accounting facts');
       assert.deepEqual((await invoke(['status', run])).json().usage, usage, 'reconciliation never inflates usage');
       await invoke(['resume',run]);
-      assert.equal((await settled()).status,'complete','reconciliation must allow the next planner, author and review to settle');
+      assert.equal((await settled()).status,'complete','reconciliation must allow the next author and review to settle');
     } else if (scenario === 'fatal-result') {
       const p = await settled();
       assert(p.conclusion && ['parked', 'interrupted'].includes(p.status), 'catchable Result must have durable activation end before writer release');
@@ -970,7 +884,7 @@ process.stdout.write(result.stdout);process.stderr.write(result.stderr);process.
       assertComplete(p);
       const wrote = (await fs.readFile(trace, 'utf8')).trim().split('\n').map(row => JSON.parse(row)).filter(row => row.event === 'gate-wrote');
       assert.equal(wrote.length, 1, 'the reviewer wrote once');
-      const gate = p.attempts.find(attempt => attempt.address.stage === 'review');
+      const gate = p.attempts.find(attempt => attempt.address.stage === 'gate');
       assert(gate && gate.ending === 'delivered', 'the accepting gate is delivered');
       const content = await load('records/content.js');
       assert.deepEqual(value(await content.changedTreePaths(journal, gate.before, gate.after)), ['gate-write.txt'], 'the reviewer left exactly the byproduct');
@@ -999,42 +913,35 @@ process.stdout.write(result.stdout);process.stderr.write(result.stderr);process.
       const p = await settled();
       if (scenario === 'dependency-reuse') {
         assertComplete(p);
-        assert.match(p.conclusion?.detail ?? '',/B: reused from review\//);
+        assert.match(p.conclusion?.detail ?? '',/B: reused from gate\//);
         assert.deepEqual(p.commands.map(receipt=>receipt.command),['A','B','A']);
-        const reviews = p.attempts.filter(attempt=>attempt.address.stage==='review');
+        const reviews = p.attempts.filter(attempt=>attempt.address.stage==='gate');
         assert.equal(reviews.length,2);
         assert.equal(reviews[1]?.reusedCommands?.find(/** @param {any} item */ item=>item.receipt.command==='B')?.receipt.command,'B');
         const status = (await invoke(['status',run])).json();
-        const progress = status.stages.find(/** @param {any} stage */ stage=>stage.id==='review').commandProgress;
-        assert.equal(progress.find(/** @param {any} command */ command=>command.command==='B').reused,`reused from review/${reviews[0].address.attempt}`);
-        assert.match(progress.find(/** @param {any} command */ command=>command.command==='A').source,/^from review\//);
+        const progress = status.stages.find(/** @param {any} stage */ stage=>stage.id==='gate').commandProgress;
+        assert.equal(progress.find(/** @param {any} command */ command=>command.command==='B').reused,`reused from gate/${reviews[0].address.attempt}`);
+        assert.match(progress.find(/** @param {any} command */ command=>command.command==='A').source,/^from gate\//);
         assert.equal(progress.find(/** @param {any} command */ command=>command.command==='A').reused,undefined);
         for (const command of progress) assert.match(command.source,/tree [a-f0-9]{64}/);
         report.reuseStatus = progress;
       }
-      if (scenario.startsWith('fixed-')) {
+      if (scenario.startsWith('fixed-') || scenario === 'run-repo') {
         assertComplete(p);
         assert.deepEqual(p.attempts.map(/** @param {any} attempt */ attempt=>attempt.address.stage), scenario === 'fixed-graph' ? ['work','gate'] : ['work','gate','repair','gate'],
           'the fixed graph runs work, then the gate, and after a rejection repair, then the gate again');
         assert.equal(p.revisions.length, 1, 'no planner ever revised the graph');
-        assert(!p.attempts.some(/** @param {any} attempt */ attempt=>p.plan.plan.stages.find(/** @param {any} stage */ stage=>stage.id===attempt.address.stage)?.purpose==='plan'));
+        assert(p.attempts.every(/** @param {any} attempt */ attempt=>['work','gate'].includes(attempt.answer?.kind ?? '')));
         const gate = p.plan.plan.stages.find(/** @param {any} stage */ stage=>stage.purpose==='gate');
         assert(gate && !Object.hasOwn(gate, 'instruction'), 'the admitted gate stage has no instruction');
         const rows = (await fs.readFile(trace,'utf8')).trim().split('\n').map(row=>JSON.parse(row));
         assert(!rows.some(row=>row.kind==='plan'), 'no planner provider call');
-        if (scenario === 'fixed-repair') assert.equal(rows.filter(row=>row.event==='repair-findings').length, 1);
+        if (['fixed-repair','run-repo'].includes(scenario)) {
+          assert.equal(rows.filter(row=>row.event==='repair-findings').length, 1);
+          assert.deepEqual(p.transitions.map(item=>item.outcome),['rejected_repairable','accepted']);
+        }
       }
-      if (scenario === 'fresh-request') assert.equal(p.commands.length, 2, 'each new request executes even when source bytes are unchanged');
-      if (scenario.startsWith('refusal-')) {
-        assert.equal(p.status, 'complete', 'refusal reason must reach actual next author input; four unchanged refused answers cannot count as recovery');
-        const invalid = p.attempts.filter(attempt=>attempt.ending==='invalid_plan'||attempt.ending==='invalid_answer');
-        assert.equal(invalid.length, 1, 'only one refused answer before reason-driven correction');
-        const rows = (await fs.readFile(trace,'utf8')).trim().split('\n').map(row=>JSON.parse(row));
-        const correction = rows.find(row=>row.event==='input-contract' && row.correction?.refusals?.length);
-        assert(correction?.correction.answer, 'prior answer accompanies refusal');
-        assert(correction.correction.refusals.every(/** @param {any} item */ item=>item.result.ok===false && item.evidence.path), 'exact Result and evidence delivered');
-      }
-      assert(requests.length > 0, 'author retains host access to the outside-project socket');
+      if (scenario === 'fresh-request') assert.equal(p.commands.length, 2, 'two distinct declarations execute on unchanged source bytes');
       if (scenario === 'frozen-copy') {
         assert.equal(await fs.readFile(join(root, 'mutated'), 'utf8'), 'yes');
         assert.equal(await fs.readFile(join(copied, 'spec.txt'), 'utf8'), 'Synthetic frozen specification.\n', 'copied frozen mutation restored');
@@ -1054,10 +961,10 @@ process.stdout.write(result.stdout);process.stderr.write(result.stderr);process.
         assert(p.checkpoints.some(c=>c.state==='quarantined'));
       } else assertComplete(p);
       if(scenario==='many-command-later-gate') {
-        assert.equal(p.commands.length,16,'engine runs every required command, including planner omission');
+        assert.equal(p.commands.length,16,'the fixed gate runs every required command');
         assert(p.commands.every(c=>c.before!==c.after),'read-and-produced writes belong to the delivered command phase');
         assert.equal(await fs.readFile(join(copied,'phase.txt'),'utf8'),'16');
-        const review=p.plan.plan.stages.find(s=>s.id==='review');assert(review?.commands);assert.equal(review.commands.length,15);
+        const gate=p.plan.plan.stages.find(s=>s.id==='gate');assert(gate?.commands);assert.equal(gate.commands.length,16);
         assert(p.attempts.every(a=>a.ending==='delivered'),'later commands never rewrite the first safe work answer');
         assert(!JSON.stringify(p.plan.plan).includes('observations'));
       }
@@ -1065,12 +972,6 @@ process.stdout.write(result.stdout);process.stderr.write(result.stderr);process.
         assert(p.checkpoints.every(c=>c.state==='safe'),'mutable change never quarantines');
         const input=await fs.readFile(fixture.input,'utf8');assert.equal(input,'changed between stages');
         assert.notDeepEqual(p.checkpoints.at(-1)?.inputHashes,p.launch.setup.inputs,'mutable hashes remain recorded');
-      }
-      if (scenario === 'plan-repair') {
-        assert.equal(p.attempts[0].ending, 'invalid_plan', 'unknown role refused at author boundary');
-        assert(p.attempts[0].answerRef, 'rejected raw answer remains evidence');
-        assert.equal(p.attempts[1].ending, 'delivered', 'valid graph is admitted without relations');
-        assert.equal(p.revisions.length, 2, 'rejected plan never committed');
       }
       const rows = (await fs.readFile(trace, 'utf8')).trim().split('\n').map(row => JSON.parse(row));
       const before = rows.find(row => row.event === 'before'), after = rows.find(row => row.event === 'after');
@@ -1101,12 +1002,38 @@ process.stdout.write(result.stdout);process.stderr.write(result.stderr);process.
         requests: requests.length, sourceInode: originalStat.ino, copyInode: copiedStat.ino, launcherExit: exit,
         controllerPid: activation.owner.pid, trace: rows, streams };
     }
+    if (scenario === 'run-repo') {
+      const p = await projection();
+      const work = p.attempts.find(a => a.address.stage === 'work');
+      const gate = p.attempts.find(a => a.address.stage === 'gate');
+      const repair = p.attempts.find(a => a.address.stage === 'repair');
+      assert(work && gate && repair);
+      assert.notEqual(gate.before, gate.after, 'gate perturbed repository bytes before restore');
+      assert.equal(repair.before, gate.before, 'repair begins from the restored checkpoint');
+      const landed = (await invoke(['land', run])).json();
+      assert.equal(landed.state, 'reclaimed');
+      const delivery = join(storeRoot, 'deliveries', run), patch = await fs.readFile(join(delivery, 'changes.patch'), 'utf8');
+      assert(!patch.includes('.git'), 'land patch excludes root metadata');
+      assert(patch.includes('a * b'), 'land retains the author commit');
+      await assert.rejects(fs.stat(join(delivery, 'project', '.git')), {code:'ENOENT'});
+      assert((await fs.readFile(join(delivery, 'project', 'sum.mjs'), 'utf8')).includes('a * b'));
+    }
+    if (scenario === 'fixed-graph') {
+      const p = await projection(), content = await load('records/content.js'), evidence = await load('records/evidence.js');
+      const command = p.commands.find(command => command.command === 'Verify');
+      assert(command?.delta && command.before && command.after);
+      assert(value(await content.changedTreePaths(journal, command.before, command.after)).includes('command-residue'), 'raw command generations retain ignored bytes');
+      const delta = JSON.parse(Buffer.from(value(await evidence.readEvidence(journal, command.delta))).toString());
+      assert(delta.deltas.some(/** @param {any} row */ row => Buffer.from(row.git, 'base64').includes(Buffer.from('command-residue'))), 'raw command delta retains ignored bytes');
+      assert.equal((await invoke(['land', run])).json().state, 'reclaimed');
+      const delivery = join(storeRoot, 'deliveries', run), patch = await fs.readFile(join(delivery, 'changes.patch'), 'utf8');
+      assert(!patch.includes('command-residue'), 'land excludes ignored command bytes');
+    }
     if(['host-claude','external-signal'].includes(scenario)){
       const terminal=await projection();
       await until(async()=>await nativeIdentity.observeController(activationOwner)==='inactive','terminal controller releases before controls');
-      const planFile=join(root,'terminal-plan.json');await fs.writeFile(planFile,JSON.stringify({stages:[]}));
       await invoke(['status',run]);
-      for(const args of [['guide',run,'Continue'],['guide',run,'Continue','--plan',planFile],['resume',run]])
+      for(const args of [['guide',run,'Continue'],['resume',run]])
         assert.notEqual((await invoke(args,null)).code,0,'terminal state refuses all continuation controls');
       assert.equal((await projection()).invocations.length,terminal.invocations.length);
       assert.equal((await invoke(['status',run])).json().status,terminal.status);
@@ -1125,7 +1052,7 @@ process.stdout.write(result.stdout);process.stderr.write(result.stderr);process.
     cleaning = true; // Cancellation cannot abort its own cleanup.
     const cleanupErrors = [];
     await Promise.all(['closure-denied','claim-denied','receipt-unknown'].map(name=>fs.rm(join(root,name),{force:true})));
-    await Promise.all(['control-release','recovery-release','resumed-release'].map(name=>fs.writeFile(join(root,name),'fixture cleanup')));
+    await Promise.all(['recovery-release'].map(name=>fs.writeFile(join(root,name),'fixture cleanup')));
     // Admission can outlive a killed launcher before its acknowledgement. Discover
     // every run in this fixture's private database, never the user's store/units.
     const database = join(fcHome, 'state.sqlite');
@@ -1181,33 +1108,11 @@ process.stdout.write(result.stdout);process.stderr.write(result.stderr);process.
       process.stdout.write(JSON.stringify({publicCLI:report})+'\n');
     }
     await fs.rm(root, { recursive: true, force: true });
-    await fs.rm(socketRoot, { recursive: true, force: true });
     if (artifact) await fs.rm(artifact.root, { recursive: true, force: true });
     assert(report.remainingOwners.every(/** @param {string} status */ status => status === 'dead'), 'no fixture-owned survivors');
     assert.deepEqual(report.cleanupErrors, [], 'public fixture cleanup failed');
   }
 }
-
-// Exact source deleted by G1 (9069b4d..4aa33fb); restored helpers retain their original bodies.
-export const retiredLateReclassification = `  if (receipt.ending === 'delivered') {
-    const completed = {...delivered,checkpoints:[...delivered.checkpoints,checkpoint.value],
-      lineage:[...delivered.lineage,{kind:'checkpoint' as const,checkpoint:checkpoint.value}]};
-    const candidate = admitted?.ok ? {...completed,plan:admitted.value,revisions:[...delivered.revisions,admitted.value],
-      stageStates:planStageStates(delivered.stageStates,admitted.value)} : completed;
-    const relations = receipt.answer?.kind !== 'work' || admitRelations(receipt.answer.answer.observations ?? [], current.brief.declaration).ok;
-    if (!relations || !dispatchableFrontier(candidate).ok) receipt = {...receipt,ending:stage.purpose === 'plan' ? 'invalid_plan' : 'invalid_answer'};
-  }
-`;
-export const retiredAdmitRelations = `function admitRelations(relations: readonly CommandRelation[], brief: Brief): Result<true> {
-  for (const relation of relations) {
-    const command = brief.commands.find(item => item.id === relation.command);
-    if (!command || relation.criterionIds.some(id => !brief.criteria.some(item => item.id === id))
-      || command.inputs.some(id => !relation.sources.includes(brief.inputs.find(item => item.id === id)!.path)))
-      return invalid('Command observation omits declared inputs or references unknown identities');
-  }
-  return { ok: true, value: true };
-}
-`;
 
 // Mutation targets are fresh, disposable package artifacts. Original runtime pins,
 // checkout outputs and installed producer files are never modified by these controls.

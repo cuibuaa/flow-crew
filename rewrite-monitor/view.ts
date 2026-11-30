@@ -1,5 +1,4 @@
-import {activityNotices, commandLimit} from '../rewrite-src/contract/status.mjs';
-import type {} from '../rewrite-src/host/activity.js';
+import {activityNotices, commandLimit, consumerDisposition} from '../rewrite-src/contract/status.mjs';
 import type { RunStatusFile, RunStageStatus, StageSegment } from '../rewrite-src/contract/runtime.js';
 
 export const styles = `
@@ -231,13 +230,13 @@ const duration = (ms: number) => {
 const tokens = (value: number) => new Intl.NumberFormat('en',{notation:'compact',maximumFractionDigits:1}).format(value).replace('K','k');
 const inputTokens = (value: number) => `${(value/1e6).toFixed(1)}M`;
 const runStates = new Map<string,[string,string]>([
-  ['pending',['idle','Pending']],['running',['run','Running']],['parked',['wait','Paused']],
+  ['preparing',['idle','Preparing']],['refused',['bad','Refused']],['pending',['idle','Pending']],['running',['run','Running']],['parked',['wait','Paused']],
   ['complete',['ok','Complete']],['accepted_blocked',['dlv','Accepted blocked']],['incomplete',['wait','Incomplete']],
   ['failed',['bad','Failed']],['escalated',['wait','Needs you']],['cancelled',['off','Cancelled']],
   ['interrupted',['wait','Interrupted']],['unknown',['wait','Unknown']],
 ]);
-export const needsYou = (s: RunStatusFile) => ['parked','escalated','interrupted','unknown'].includes(s.status) || activityNotices(s).length > 0 || commandLimit(s) !== null;
-export const ended = (s: RunStatusFile) => ['complete','accepted_blocked','incomplete','failed','cancelled'].includes(s.status);
+export const needsYou = (s: RunStatusFile) => consumerDisposition(s).report && consumerDisposition(s).task !== 'completed' || activityNotices(s).length > 0 || commandLimit(s) !== null;
+export const ended = (s: RunStatusFile) => consumerDisposition(s).task === 'completed';
 const reasons = new Map(Object.entries({
   completed:'The run completed.',accepted_blocked:'The reviewer accepted the declared blockers.',
   gate_irreparable:'The review found work that cannot be repaired.',command_missing:'A required command has no recorded result.',
@@ -248,38 +247,37 @@ const reasons = new Map(Object.entries({
   recovery_unknown:'Controller recovery needs a decision.',closure_unconfirmed:'Process closure is unconfirmed.',
   accounting_unsettled:'Execution accounting remains unsettled.',claim_unreleased:'A resource claim remains held.',
 }));
-const stageName = (st: RunStageStatus) => st.purpose === 'plan' ? 'Plan' : st.id.charAt(0).toUpperCase()+st.id.slice(1).replaceAll('_',' ');
+const stageName = (st: RunStageStatus) => st.id.charAt(0).toUpperCase()+st.id.slice(1).replaceAll('_',' ');
 const hm = (at: string) => `<time data-clock datetime="${escape(at)}">${escape(at)}</time>`;
-const purpose = new Map([['plan','Planner'],['work','Work'],['gate','Review']]);
+const purpose = new Map([['work','Work'],['gate','Review']]);
 const ownerKinds = new Map([['claude','Claude Code'],['codex','Codex']]);
 function owner(s: RunStatusFile) {
   if (s.notification.session !== 'bound') return {label:'No session',icon:'belloff',
-    tip:'No session is bound, so none was woken. Ask any Claude Code or Codex session; it finds the run with flowcrew status.'};
+    tip:'No session is bound; delivery unobserved. Ask any Claude Code or Codex session; it finds the run with flowcrew status.'};
   const requester = s.requester ?? '', separator = requester.indexOf(':');
   const prefix = separator < 0 ? requester : requester.slice(0,separator), session = separator < 0 ? '' : requester.slice(separator+1);
   const kind = ownerKinds.get(prefix) ?? prefix;
   return {label:`${kind} · ${session.slice(0,4)}…`,icon:'bell',
-    tip:`${kind} session ${session} launched this run and is woken on every state change`};
+    tip:`${kind} session ${session} is bound to this run; delivery unobserved`};
 }
-const endingTone = (ending: StageSegment['ending'] | null, purpose: RunStageStatus['purpose']) => !ending ? 'idle'
-  : ending === 'delivered' ? purpose === 'plan' ? 'ok' : 'dlv' : ending === 'cancelled' ? 'off' : ['invalid_answer','invalid_plan'].includes(ending) ? 'wait' : 'bad';
+const endingTone = (ending: StageSegment['ending'] | null) => !ending ? 'idle'
+  : ending === 'delivered' ? 'dlv' : ending === 'cancelled' ? 'off' : ending === 'invalid_answer' ? 'wait' : 'bad';
 function stageTone(st: RunStageStatus): string {
   if (st.state === 'running') return 'run';
   if (['parked','needs-correction','interrupted','unknown'].includes(st.state)) return 'wait';
   if (st.verdict) return ({accepted:'ok',accepted_blocked:'dlv',rejected_repairable:'bad',rejected_irreparable:'bad'} as Record<string,string>)[st.verdict] ?? 'idle';
-  if (st.lastEnding) return endingTone(st.lastEnding,st.purpose);
+  if (st.lastEnding) return endingTone(st.lastEnding);
   return st.state === 'skipped' ? 'off' : 'idle';
 }
 const spanMs = (part: StageSegment, s: RunStatusFile, now: number): number | null => part.elapsedMs ?? (part.startedAt === null ? null : Math.max(0,
   Date.parse(part.endedAt ?? (part.kind === 'pause' || s.status === 'running' ? new Date(now).toISOString() : s.lastActivityAt ?? part.startedAt)) - Date.parse(part.startedAt)));
-const trackStages = (s: RunStatusFile) => s.stages?.filter(st => !st.replacedBy || st.purpose === 'plan') ?? [];
 function recordedTime(parts: readonly StageSegment[], s: RunStatusFile, now: number): string {
   const times = parts.map(part => spanMs(part,s,now)), known = times.filter((time): time is number => time !== null);
   return known.length ? duration(known.reduce((sum,time)=>sum+time,0)) : '—';
 }
 const segmentLabel = (part: StageSegment) => part.kind === 'pause' ? 'Paused' : part.attempt === undefined ? 'Recorded stage interval' : `Attempt ${part.attempt} · invocation ${part.invocation}${part.ending ? ` · ${part.ending}` : ''}`;
-function segment(part: StageSegment, st: RunStageStatus, s: RunStatusFile, now: number): string {
-  const disposition = endingTone(part.ending,st.purpose), failed = part.ending !== undefined && !['delivered','cancelled'].includes(part.ending);
+function segment(part: StageSegment, s: RunStatusFile, now: number): string {
+  const disposition = endingTone(part.ending), failed = part.ending !== undefined && !['delivered','cancelled'].includes(part.ending);
   const live = part.kind === 'attempt' && part.startedAt !== null && part.endedAt === null && !part.ending && s.status === 'running';
   const tone = part.kind === 'pause' ? 'gap' : live ? 's-run' : `s-${disposition}`;
   const text = segmentLabel(part);
@@ -287,9 +285,9 @@ function segment(part: StageSegment, st: RunStageStatus, s: RunStatusFile, now: 
   return `<span class="p ${tone}${live ? ' live' : ''}${failed ? ' x' : ''}" style="flex:${time ?? 0} 1 0" ${tip(`${text} · ${time === null ? 'time unavailable' : `${duration(time)} · ${part.startedAt}–${part.endedAt ?? 'open'}`}`)}>${failed ? icon('bad') : ''}</span>`;
 }
 const futureStage = (st: RunStageStatus) => !st.attempts && !st.segments?.length && st.state === 'pending';
-const current = (s: RunStatusFile) => s.stages?.find(st => !st.replacedBy && st.id === s.focus);
+const current = (s: RunStatusFile) => s.stages?.find(st => st.id === s.focus);
 function track(s: RunStatusFile, now: number, mini = false): string {
-  const stages = trackStages(s);
+  const stages = s.stages ?? [];
   if (!stages.length) return '';
   const cur = current(s);
   return `<div class="bar${mini ? ' mini' : ''}" aria-label="Stage track">${stages.map(st => {
@@ -298,14 +296,14 @@ function track(s: RunStatusFile, now: number, mini = false): string {
     const shape = st.purpose === 'gate' ? ' sq' : '';
     const text = `${stageName(st)} · ${purpose.get(st.purpose) ?? st.purpose} · ${st.role} · ${st.verdict ?? st.lastEnding ?? st.state}`;
     const elapsed = parts.reduce((sum,part)=>sum+(spanMs(part,s,now) ?? 0),0);
-    return `<div class="stg s-${tone}${future ? ' fut' : ''}${cur === st ? ' cur' : ''}${st.purpose === 'plan' ? ' planner' : ''}" data-stage="${escape(st.id)}"${cur === st ? ' aria-current="step"' : ''}${future ? '' : ` style="flex:${elapsed/60000} 1 ${mini ? 6 : 26}px"`}>
-      ${mini ? '' : `<span class="node${shape}" ${tip(text)}>${future ? '' : icon(tone)}</span>`}${future ? '<span class="stub"></span>' : `<span class="parts">${parts.map(part => segment(part,st,s,now)).join('')}</span>`}</div>`;
+    return `<div class="stg s-${tone}${future ? ' fut' : ''}${cur === st ? ' cur' : ''}" data-stage="${escape(st.id)}"${cur === st ? ' aria-current="step"' : ''}${future ? '' : ` style="flex:${elapsed/60000} 1 ${mini ? 6 : 26}px"`}>
+      ${mini ? '' : `<span class="node${shape}" ${tip(text)}>${future ? '' : icon(tone)}</span>`}${future ? '<span class="stub"></span>' : `<span class="parts">${parts.map(part => segment(part,s,now)).join('')}</span>`}</div>`;
   }).join('')}</div>`;
 }
 function under(s: RunStatusFile, now: number): string {
   const st = current(s);
   if (!st) return '';
-  const planned = s.stages?.filter(row => !row.replacedBy && row.purpose !== 'plan') ?? [];
+  const planned = s.stages ?? [];
   const position = planned.indexOf(st), checks = st.state === 'running' && st.purpose === 'gate' ? st.commandProgress : undefined;
   const progress=activityWords(s,st.id,now);
   return `<div class="under" data-key="under"><span class="ul"><span class="curlab s-${stageTone(st)}" ${tip(`${stageName(st)} · ${purpose.get(st.purpose) ?? st.purpose} · ${st.role}`,false)}>${escape(stageName(st))}${position < 0 ? '' : `<b>${position+1}/${planned.length}</b>`}</span>${checks?.length ? `<span class="ckg"><span class="checks">${checks.map(check => `<i class="ck s-${({passed:'ok',running:'run',not_started:'idle',failed:'bad',unfinished:'wait'})[check.state]}" ${tip(`${check.command} · ${check.state}`)}></i>`).join('')}</span><span class="ckn">${checks.filter(check=>['passed','running'].includes(check.state)).length}/${checks.length}</span></span>` : ''}</span>${progress ? `<div>${escape(progress)}</div>` : ''}</div>`;
@@ -322,11 +320,11 @@ function details(s: RunStatusFile, now: number): string {
     const parts = st.segments?.filter(part=>part.kind === 'attempt'), pauses = st.segments?.filter(part=>part.kind === 'pause');
     const time = st.segments?.length ? recordedTime(parts ?? [],s,now) + (st.state === 'running' ? ' so far' : '')
       + (pauses?.length ? ` + ${recordedTime(pauses,s,now)} paused` : '') : '—';
-    const tries = futureStage(st) ? '—' : parts ? parts.map(part=>`<span ${tip(segmentLabel(part))}>${icon(part.ending ? endingTone(part.ending,st.purpose) : s.status === 'running' ? 'run' : 'wait')}</span>`).join('') : escape(st.attempts);
-    return `<tr class="s-${stageTone(st)}" ${tip(`${st.id} · ${st.role}${st.replacedBy ? ` · replaced by ${st.replacedBy}` : ''}`,false)}><td class="nm"><span class="in"><span class="node${st.purpose === 'gate' ? ' sq' : ''}">${icon(stageTone(st))}</span><span><b>${escape(stageName(st))}</b><small>${escape(purpose.get(st.purpose) ?? st.purpose)}</small></span></span></td><td><span class="tally" aria-label="${st.attempts} ${st.attempts === 1 ? 'attempt' : 'attempts'}">${tries}</span></td><td>${time}</td><td class="res">${escape(activityWords(s,st.id,now) || st.summary || (st.state === 'pending' ? 'Not started.' : ''))}</td></tr>`;
+    const tries = futureStage(st) ? '—' : parts ? parts.map(part=>`<span ${tip(segmentLabel(part))}>${icon(part.ending ? endingTone(part.ending) : s.status === 'running' ? 'run' : 'wait')}</span>`).join('') : escape(st.attempts);
+    return `<tr class="s-${stageTone(st)}" ${tip(`${st.id} · ${st.role}`,false)}><td class="nm"><span class="in"><span class="node${st.purpose === 'gate' ? ' sq' : ''}">${icon(stageTone(st))}</span><span><b>${escape(stageName(st))}</b><small>${escape(purpose.get(st.purpose) ?? st.purpose)}</small></span></span></td><td><span class="tally" aria-label="${st.attempts} ${st.attempts === 1 ? 'attempt' : 'attempts'}">${tries}</span></td><td>${time}</td><td class="res">${escape(activityWords(s,st.id,now) || st.summary || (st.state === 'pending' ? 'Not started.' : ''))}</td></tr>`;
   }).join('');
   const why = s.stopReason ? `<li>${icon('hand')}<span>${escape(reasons.get(s.stopReason) ?? s.stopReason)}</span></li>` : '';
-  const message = s.attention?.detail ? `<li>${icon('hand')}<span>${escape(s.attention.detail)}</span></li>` : '';
+  const message = [s.preparationReason,s.attention?.detail].map(detail => detail ? `<li>${icon('hand')}<span>${escape(detail)}</span></li>` : '').join('');
   const checkpoints = s.checkpoints ? `<li>${icon('shield')}<span>${s.checkpoints.count ? `Work is safe: ${s.checkpoints.count} checkpoint${s.checkpoints.count === 1 ? '' : 's'} saved${s.checkpoints.latestAt ? `, the latest at ${hm(s.checkpoints.latestAt)}` : ''}` : 'No checkpoint saved yet'}.</span></li>` : '';
   const u = s.usage;
   const tokenParts = u.input !== undefined && u.cached !== undefined ? `<div class="ubar" role="img" aria-label="Input tokens"><i class="c" style="width:${u.input ? u.cached/u.input*100 : 0}%" ${tip(`Cached input · ${inputTokens(u.cached)}`)}></i><i class="f" style="width:${u.input ? (u.input-u.cached)/u.input*100 : 0}%" ${tip(`New input · ${inputTokens(u.input-u.cached)}`)}></i></div>` : '';
@@ -336,16 +334,16 @@ function details(s: RunStatusFile, now: number): string {
   return `<div class="tbl"><table><thead><tr><th>Stage</th><th>Tries</th><th>Time</th><th>Result</th></tr></thead><tbody>${rows}</tbody></table></div><ul class="why">${why}${message}<li>${icon(o.icon)}<span>${escape(o.tip)}</span></li>${checkpoints}</ul><div class="cols">${usage}${safety}</div>`;
 }
 const more = (key: string) => `<button type="button" class="iconbtn more-btn" data-key="more" aria-expanded="false" aria-controls="m-${escape(key)}" aria-label="Details" data-tip="Details">${icon('chev')}</button>`;
-export function runCard(run: string, s: RunStatusFile | null, now: number, key: string): string {
+export function runCard(run: string, s: RunStatusFile | string | null, now: number, key: string): string {
   const shortId = run.slice(0,16);
-  if (!s) return `<article class="glass row unavailable s-idle" data-key="${escape(key)}" data-status="unavailable"><div class="r1"><span class="badge" ${tip('Snapshot missing, unreadable or unsupported.')}>${icon('idle')}</span><h3 ${tip(run,false)}>${escape(shortId)}</h3><span class="unknown-state">No status</span></div></article>`;
+  if (!s || typeof s === 'string') return `<article class="glass row unavailable s-idle" data-key="${escape(key)}" data-status="unavailable"><div class="r1"><span class="badge" ${tip(s || 'Snapshot missing, unreadable or unsupported.')}>${icon('idle')}</span><h3 ${tip(run,false)}>${escape(shortId)}</h3><span class="unknown-state">${escape(s || 'No status')}</span></div></article>`;
   const [tone,label] = runStates.get(s.status) ?? ['idle',s.status], o = owner(s), isEnded = ended(s);
   const stateLabel = s.interruption?.detail ?? label;
   const fresh = s.lastActivityAt ? `<span class="fresh" ${tip(`Last activity ${s.lastActivityAt}`)}>${icon('pulse')}<time datetime="${s.lastActivityAt}" data-age>${duration(now-Date.parse(s.lastActivityAt))}</time></span>` : '';
-  const parts = trackStages(s).flatMap(st=>st.segments ?? []), partial = parts.some(part=>spanMs(part,s,now) === null);
+  const parts = (s.stages ?? []).flatMap(st=>st.segments ?? []), partial = parts.some(part=>spanMs(part,s,now) === null);
   const elapsed = parts.length ? `<span class="total" ${tip(`Recorded track time${partial ? '; some try times unavailable' : ''}`)}>${recordedTime(parts,s,now)}</span>` : '';
   /* status decides who holds bytes: it publishes heldBytes only for an unlanded final run */
-  const held = s.heldBytes !== undefined ? `<span class="fresh" ${tip(`Space this ended run still holds; flowcrew land ${run} keeps the deliveries and frees it`)}>${bytes(s.heldBytes)} held</span>` : '';
+  const held = s.heldBytes !== undefined ? `<span class="fresh" ${tip(`Space this ended run still holds; flowcrew land ${run} keeps the deliveries and frees it`)}>${bytes(s.heldBytes)} held</span>` : s.heldSpacePending ? `<span class="fresh" ${tip(Object.entries(s.retainedPaths ?? {}).map(([kind,path])=>`${kind}: ${path}`).join('\n'))}>held · unmeasured</span>` : '';
   const endedAge = s.endedAt ? `<span class="fresh" ${tip(`Ended ${s.endedAt}`)}>ended <time datetime="${s.endedAt}" data-age>${duration(now-Date.parse(s.endedAt))}</time> ago</span>` : '';
   const runLabel = s.title ?? shortId;
   const title = `<span class="badge" ${tip(stateLabel)}>${icon(tone)}</span><${isEnded ? 'h3' : 'h2'} ${tip(run,false)}>${escape(runLabel)}</${isEnded ? 'h3' : 'h2'}>`;
@@ -361,10 +359,10 @@ export function summary(statuses: readonly RunStatusFile[], now: number, unavail
   const measured = statuses.filter(s=>s.heldBytes !== undefined);
   const total = measured.reduce((sum,s)=>sum+s.heldBytes!,0);
   const incomplete = unavailable || statuses.some(s=>s.heldSpacePending);
-  const text = `Space held by ${measured.length} ended run${measured.length === 1 ? '' : 's'} not yet landed: ${bytes(total)}${incomplete ? '; incomplete: some runs are unavailable or unmeasured' : ''}`;
-  return chips + (measured.length || incomplete ? `<a class="s-idle" href="#runs" ${tip(text,false)} data-held="${total}"><span class="ic">${icon('idle')}</span><b>${bytes(total)}</b><span class="lb">${incomplete ? 'held · incomplete' : 'held, not landed'}</span></a>` : '');
+  const text = `Space held by ${measured.length} ended run${measured.length === 1 ? '' : 's'} not yet landed: ${measured.length ? bytes(total) : 'unmeasured'}${incomplete ? '; incomplete: some runs are unavailable or unmeasured' : ''}`;
+  return chips + (measured.length || incomplete ? `<a class="s-idle" href="#runs" ${tip(text,false)} data-held="${measured.length ? total : 'unmeasured'}"><span class="ic">${icon('idle')}</span><b>${measured.length ? bytes(total) : 'unmeasured'}</b><span class="lb">${incomplete ? 'held · incomplete' : 'held, not landed'}</span></a>` : '');
 }
-export const legend = `<h3>Legend</h3><div class="lg">${[['ok','Passed (plan accepted or review passed)'],['dlv','Delivered by the author, not reviewed yet'],['run','Running'],['wait','Needs you'],['bad','Refused or failed'],['off','Cancelled'],['idle','Not started']].map(([tone,text])=>`<span class="sw s-${tone}"><span class="node">${icon(tone)}</span></span><span>${text}</span>`).join('')}<span class="sw"><span class="node sq"></span></span><span>Square node: a review stage</span><span class="sw">${icon('bell')}</span><span>A session owns this run and is woken on changes</span><span class="sw">${icon('belloff')}</span><span>No session owns this run</span><span class="sw"><span class="p gap" style="width:24px;height:10px"></span></span><span>Paused or parked</span><span class="sw"><span class="stub"></span></span><span>Stage not started (fixed length)</span></div><p>Timed segments show recorded time; untimed tries show outcomes only. Hover or tap anything for details. Read-only: act in your Claude Code or Codex session.</p>`;
+export const legend = `<h3>Legend</h3><div class="lg">${[['ok','Review passed'],['dlv','Delivered by the author, not reviewed yet'],['run','Running'],['wait','Needs you'],['bad','Refused or failed'],['off','Cancelled'],['idle','Not started']].map(([tone,text])=>`<span class="sw s-${tone}"><span class="node">${icon(tone)}</span></span><span>${text}</span>`).join('')}<span class="sw"><span class="node sq"></span></span><span>Square node: a review stage</span><span class="sw">${icon('bell')}</span><span>A session is bound to this run; delivery unobserved</span><span class="sw">${icon('belloff')}</span><span>No session is bound to this run</span><span class="sw"><span class="p gap" style="width:24px;height:10px"></span></span><span>Paused or parked</span><span class="sw"><span class="stub"></span></span><span>Stage not started (fixed length)</span></div><p>Timed segments show recorded time; untimed tries show outcomes only. Hover or tap anything for details. Read-only: act in your Claude Code or Codex session.</p>`;
 
 export const script = `
 const icon = name => '<svg class="i" aria-hidden="true"><use href="#i-' + name + '"/></svg>';

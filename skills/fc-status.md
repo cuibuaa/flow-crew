@@ -2,7 +2,7 @@
 name: fc-status
 description: Show FlowCrew run status from the selected store, inspect an explicit run id, or open the read-only dashboard.
 ---
-<!-- flowcrew-skill-revision: 7 -->
+<!-- flowcrew-skill-revision: 8 -->
 
 # Show run status
 
@@ -17,12 +17,9 @@ for all run directories in the selected store, including other projects; it does
 select the latest project run. An explicit id returns one status object. There are no
 `--project` or `--all` status selectors. Use the user's selected storage environment.
 
-The view includes the brief digest and source project, lifecycle, stage, stop reason, attention, C2 counters, elapsed step
-time, usage completeness and optional landing (`reclaimed`), held-space (`heldBytes`, set for an ended run that has not been landed) and interruption facts. Unknown usage
-is not zero. Inspection exits zero even for a failed or cancelled run; read the status.
+See [status output](../guide/cli.md#status-output) for recorded fields and [runtime pin and restart](../guide/operations.md#runtime-pin-and-restart) for upgrade compatibility.
 Use `flowcrew status <run-id> --brief` to read the stored brief before land removes it.
 An interrupted run shows the exact manual resume command. See
-[status fields](../guide/cli.md#status-output) and
 [storage defaults](../guide/configuration.md#storage-and-runtime).
 
 ## Open the dashboard

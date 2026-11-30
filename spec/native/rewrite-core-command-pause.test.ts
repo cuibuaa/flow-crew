@@ -9,8 +9,8 @@ import { workflowFixture } from '../fixtures/rewrite-workflow.js';
 // 'Measure' is declared with a dependency so its receipt stays valid while the tree is not touched; 'Late' has none.
 const commands = [{ id: 'Measure', argv: ['fixture'], env: {}, inputs: [], required: false, dependsOn: ['src'] },
   { id: 'Late', argv: ['fixture'], env: {}, inputs: [], required: false }];
-// Both commands run before a gate that is not the last one: the reuse rule must hold for a stage that is neither final nor required.
-const graph = () => ({ stages: [stage('work'), { ...stage('progress', 'gate', ['work']), commands: ['Measure', 'Late'] }, stage('gate', 'gate', ['progress'])] });
+// Optional command receipts survive a pause before the fixed gate.
+const graph = () => ({ stages: [stage('work'), { ...stage('gate', 'gate', ['work']), commands: ['Measure', 'Late'], repair: {stage:'repair',returnsTo:'gate'} }, stage('repair')] });
 /** A command phase in which `Late` ends in the way `ended` says; every other command passes. */
 function drive(ended: (command: string) => Partial<CommandReceipt> | undefined) {
   const { ports, seen } = workflowFixture(f), ran: string[] = [];

@@ -11,12 +11,12 @@ export interface MonitorConfig {
   readonly host?: string;
   readonly port: number;
 }
-async function readStatus(directory: string, run: string): Promise<RunStatusFile | null> {
+async function readStatus(directory: string, run: string): Promise<RunStatusFile | string | null> {
   try {
     const file = join(directory,run,RUN_STATUS_LAYOUT.fileName);
     if (!lstatSync(file).isFile()) return null;
     const parsed = parseRunStatusFile(JSON.parse(readFileSync(file,'utf8')));
-    return parsed.ok && parsed.value.run === run ? await observeStatus(parsed.value) : null;
+    return parsed.ok ? parsed.value.run === run ? await observeStatus(parsed.value) : null : parsed.kind === 'unavailable' ? parsed.detail : null;
   } catch { return null; }
 }
 async function page(roots: readonly string[]): Promise<string> {
@@ -28,13 +28,13 @@ async function page(roots: readonly string[]): Promise<string> {
       const directory = join(root,RUN_STATUS_LAYOUT.runsDirectory);
       const snapshots = await Promise.all(readdirSync(directory,{withFileTypes:true}).filter(entry=>entry.isDirectory())
         .map(async entry=>({run:entry.name,status:await readStatus(directory,entry.name)})));
-      for (const item of snapshots) if (item.status) statuses.push(item.status);
-      unavailable ||= snapshots.some(item=>!item.status);
-      const rank = (s: RunStatusFile | null) => !s ? 3 : ended(s) ? 2 : needsYou(s) ? 0 : 1;
+      for (const item of snapshots) if (item.status && typeof item.status !== 'string') statuses.push(item.status);
+      unavailable ||= snapshots.some(item=>!item.status || typeof item.status === 'string');
+      const rank = (s: RunStatusFile | string | null) => !s || typeof s === 'string' ? 3 : ended(s) ? 2 : needsYou(s) ? 0 : 1;
       snapshots.sort((a,b)=>rank(a.status)-rank(b.status) || a.run.localeCompare(b.run));
       let inEnded = false;
       content = snapshots.length ? snapshots.map(({run,status})=>{
-        const heading = (!status || ended(status)) && !inEnded;
+        const heading = (!status || typeof status === 'string' || ended(status)) && !inEnded;
         inEnded ||= heading;
         return (heading ? '<p class="label" data-key="ended">Ended</p>' : '') + runCard(run,status,now,index+'-'+run);
       }).join('')
@@ -46,10 +46,12 @@ async function page(roots: readonly string[]): Promise<string> {
   return `<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover"><title>${need ? '('+need+') ' : ''}FlowCrew</title><style>${styles}</style></head><body>${symbols}<div class="backdrop" aria-hidden="true"></div><div class="wrap"><header class="top"><div class="brand"><div class="logo" aria-hidden="true"><svg class="i"><use href="#i-logo"/></svg></div><h1>FlowCrew</h1></div><nav class="sum" id="sum" aria-label="Runs by state">${summary(statuses,now,unavailable)}</nav><div class="tools"><span class="live" id="poll-health" data-tip="Live · refreshes every 5 s" aria-label="Poll health" tabindex="0" role="img"></span><button type="button" class="iconbtn" id="help" aria-label="Legend" aria-expanded="false" data-tip="Legend"><svg class="i"><use href="#i-help"/></svg></button><button type="button" class="iconbtn" id="theme" aria-label="Light theme" data-tip="Light theme"><svg class="i"><use href="#i-sun"/></svg></button></div><div class="glass legend" id="legend" hidden>${legend}</div></header><main id="runs" style="display:grid;gap:14px;grid-template-columns:minmax(0,1fr)">${stores}</main></div><div class="tip" id="tip" role="tooltip" hidden></div><script>${script}</script></body></html>`;
 }
 
+export const validMonitorPort = (port: number) => Number.isInteger(port) && port >= 0 && port <= 65535;
+
 /** Start the independent snapshot reader. The caller owns closing the returned server. */
 export async function startMonitor(config: MonitorConfig): Promise<Server> {
   if (!config.storeRoots.length || config.storeRoots.some(root => !root.trim())) throw new Error('Supply at least one store root');
-  if (!Number.isInteger(config.port) || config.port < 0 || config.port > 65535) throw new Error('Invalid port');
+  if (!validMonitorPort(config.port)) throw new Error('Invalid port');
   const host = config.host ?? '127.0.0.1';
   if (!host.trim()) throw new Error('Invalid host');
   const roots = [...new Set(config.storeRoots.map(root => resolve(root)))];

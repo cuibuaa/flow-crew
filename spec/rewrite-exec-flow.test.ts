@@ -1,5 +1,4 @@
 import { providerSettings, commandContext as policyContext } from '../dist-rewrite/exec/policy.js';
-import { baseConclusion } from '../dist-rewrite/core/decisions.js';
 import { fixtureAuthority } from './fixtures/rewrite-authority.js';
 import { createHash } from 'node:crypto';
 import { mkdtemp, mkdir, writeFile, rm, readFile } from 'node:fs/promises';
@@ -8,11 +7,11 @@ import { tmpdir } from 'node:os';
 import { beforeEach, afterEach, describe, it, expect, vi } from 'vitest';
 import type { AdmittedBrief, Ref, Result } from '../dist-rewrite/contract/brief.js';
 import { answerSchema } from '../dist-rewrite/contract/answers.js';
-import { gateReview, commandBasis, type AttemptRequest, type BackendReply, type JournalEvent, type Reservation, type Writer, type ProcessReceipt, type CommandReceipt } from '../dist-rewrite/contract/runtime.js';
-import { captureGeneration, contentDelta, captureTree, hashInputs, readCheckpoint, changeSince, materializeProject,
+import { gateReview, type AttemptRequest, type BackendReply, type JournalEvent, type Reservation, type Writer, type ProcessReceipt, type CommandReceipt } from '../dist-rewrite/contract/runtime.js';
+import { captureGeneration, contentDelta, captureTree, hashInputs, readCheckpoint, changeSince,
  type ContentScope } from '../dist-rewrite/records/content.js';
-import { readProjection, readEvents } from '../dist-rewrite/records/state.js';
-import { putEvidence, readEvidence } from '../dist-rewrite/records/evidence.js';
+import { readProjection, readExecution } from '../dist-rewrite/records/state.js';
+import { putEvidence, readEvidence, decodeRefusal } from '../dist-rewrite/records/evidence.js';
 import { readCommand, commitCommand } from '../dist-rewrite/records/state.js';
 import { validateRecordRef } from '../dist-rewrite/records/evidence.js';
 import { launchInvocation, type ProcessPorts } from '../dist-rewrite/host/process.js';
@@ -20,24 +19,17 @@ import { composeInput } from '../dist-rewrite/exec/input.js';
 import { runAttempt, type ExecutionContext } from '../dist-rewrite/exec/attempt.js';
 import { identifyCommand, runDeclaredCommand, type CommandRequest, type CommandContext } from '../dist-rewrite/exec/command.js';
 vi.mock('../dist-rewrite/records/content.js', async () => ({ ...await vi.importActual('../dist-rewrite/records/content.js'),
- captureGeneration: vi.fn(), contentDelta: vi.fn(), captureTree: vi.fn(), hashInputs: vi.fn(), readCheckpoint: vi.fn(), changeSince: vi.fn(), materializeProject: vi.fn() }));
+ captureGeneration: vi.fn(), contentDelta: vi.fn(), captureTree: vi.fn(), hashInputs: vi.fn(), readCheckpoint: vi.fn(), changeSince: vi.fn() }));
 vi.mock('../dist-rewrite/records/state.js', async (original) => ({ ...await original<typeof import('../dist-rewrite/records/state.js')>(),
  putEvidence: async (journal: any, bytes: Uint8Array) => (await import('../dist-rewrite/records/evidence.js')).putEvidence(journal, bytes),
- readProjection: vi.fn(), readEvents: vi.fn(), readCommand: vi.fn(), commitCommand: vi.fn() }));
-// The base run's copy is removed through this rm; a test sets `removal.fail` to make that removal fail.
-const removal = vi.hoisted(() => ({ fail: undefined as Error | undefined }));
-vi.mock('node:fs/promises', async (original) => {
-  const actual = await original<typeof import('node:fs/promises')>();
-  return { ...actual, rm: (path: Parameters<typeof actual.rm>[0], options?: Parameters<typeof actual.rm>[1]) =>
-    removal.fail && String(path).endsWith('.tree') ? Promise.reject(removal.fail) : actual.rm(path, options) };
-});
+ readProjection: vi.fn(), readExecution: vi.fn(), readCommand: vi.fn(), commitCommand: vi.fn() }));
 vi.mock('../dist-rewrite/host/process.js', async (original) => ({
   ...await original<typeof import('../dist-rewrite/host/process.js')>(), launchInvocation: vi.fn(),
 }));
-const encoder = new TextEncoder(), decoder = new TextDecoder();
-const h = (v: string) => createHash('sha256').update(v).digest('hex');
 const get = <T>(result: Result<T>): T => { if (!result.ok)
   throw new Error(result.detail); return result.value; };
+const encoder = new TextEncoder(), decoder = new TextDecoder();
+const h = (text: string) => createHash('sha256').update(text).digest('hex');
 let root: string, scope: ContentScope, request: AttemptRequest, context: ExecutionContext, events: JournalEvent[];
 let blobs: Map<string, Uint8Array>, writer: Writer, ports: ProcessPorts, tree: string, inputRefs: Ref[];
 let reservation: Reservation | null, processReceipt: ProcessReceipt;
@@ -77,12 +69,16 @@ beforeEach(async () => {
     return { ok: true, value: { patch, stat: ' file.txt | 2 +-\n 1 file changed, 1 insertion(+), 1 deletion(-)', otherRoots: [], unpatched: 0,
       baseCommand: `git archive BASE | tar -x -C ${baseDirectory}` } };
   });
-  vi.mocked(readEvents).mockImplementation(async (_, after) => ({ ok: true, value: events.filter(event => event.seq > after) }));
+  // Admission policy is held by the real reader in rewrite-records-journal.test.ts.
+  vi.mocked(readExecution).mockImplementation(() => ({ ok: true, value: {
+    launch: events.findLast(event => event.payload.type === 'admitted')?.payload.launch,
+    plan: events.findLast(event => event.payload.type === 'plan_committed')?.payload.plan,
+    guidance: [],
+  } }));
   vi.mocked(captureTree).mockImplementation(async () => ({ ok: true, value: tree }));
   vi.mocked(captureGeneration).mockImplementation(async () => ({ ok: true, value: { path: 'evidence/' + tree, sha256: tree } }));
   vi.mocked(contentDelta).mockImplementation(async () => ({ ok: true, value: scope.brief.bytes }));
   vi.mocked(hashInputs).mockImplementation(async () => ({ ok: true, value: inputRefs }));
-  vi.mocked(materializeProject).mockResolvedValue({ ok: true, value: true });
   vi.mocked(readCommand).mockImplementation(async () => ({ ok: true, value: reservation }));
   vi.mocked(commitCommand).mockImplementation(async (_writer, _cursor, reserved, receipt) => {
     reservation = { ...reserved, state: 'committed', receipt };
@@ -115,7 +111,7 @@ beforeEach(async () => {
   context = { scope, process: ports, adapter: { invoke: vi.fn() }, configRoot: join(root, 'runtime', 'config'), privateEnvironment: {
    PATH: '/explicit/tools', PRIVATE_MARKER: 'synthetic' }, abort: new AbortController().signal };
   await mkdir(join(context.configRoot, 'roles'), { recursive: true });
-  for (const purpose of ['plan', 'work', 'gate'])
+  for (const purpose of ['work', 'gate'])
     await writeFile(join(context.configRoot, 'roles', `${purpose}.md`), `Exact ${purpose} purpose prompt\n`);
   await mkdir(scope.layout.project);
   event({ type: 'admitted', launch: { plan: undefined, run: 'run', project: scope.layout.project, brief: scope.brief, roles: [request.role],
@@ -137,7 +133,7 @@ beforeEach(async () => {
   vi.mocked(launchInvocation).mockImplementation(async () => ({ ok: true, value: processReceipt }));
 });
 afterEach(async () => { await rm(root, { recursive: true, force: true }); });
-function purpose(kind: 'work' | 'plan' | 'gate', backend: 'codex' | 'claude' = 'codex') {
+function purpose(kind: 'work' | 'gate', backend: 'codex' | 'claude' = 'codex') {
   const stage = kind === 'gate' ? { ...request.stage, purpose: kind, commands: [] } : { ...request.stage, purpose: kind };
   request = { ...request, stage, role: { ...request.role, backend }, plan: { ...request.plan, plan: { stages: [stage] } },
     context: { ...request.context, purpose: kind, final: kind === 'gate' } };
@@ -178,7 +174,7 @@ describe('input composition', () => {
     command, key: { tree, declaration: h(command), inputHashes: [], context: h('context'), execution: { id: 'execution-' + command,
       scratch: 'scratch/' + command, env: { SYNTHETIC_CONFIG: 'x'.repeat(200) } } }, execution, stdout: await put(out), stderr: await put(err),
     before: tree, after: tree, delta: await put('delta'), spent: { durationMs: 1 } });
-  it.each(['work', 'gate', 'plan'] as const)('gives the %s role text as the instruction and the task as Markdown, not JSON', async (kind) => {
+  it.each(['work', 'gate'] as const)('gives the %s role text as the instruction and the task as Markdown, not JSON', async (kind) => {
     purpose(kind);
     project();
     const schema = answerSchema(request.context);
@@ -195,12 +191,12 @@ describe('input composition', () => {
     expect(result.workspace).toBe(baseDirectory());
     expect(result.schema).toBe(schema);
   });
-  it.each(['work', 'gate', 'plan'] as const)('does not copy the answer schema or machine records into the %s message', async (kind) => {
+  it.each(['work', 'gate'] as const)('does not copy the answer schema or machine records into the %s message', async (kind) => {
     purpose(kind);
     project();
     const text = await read((await compose()).input);
     for (const copied of ['"properties"', '"additionalProperties"', '"oneOf"', '"anyOf"', 'remainingWork', 'baseRevision', 'sha256', 'evidenceRoot',
-      'checkpoint', tree, scope.journal.root]) expect(text).not.toContain(copied);
+      '"checkpoint"', tree, scope.journal.root]) expect(text).not.toContain(copied);
   });
   it('names the working copy and the read-only source, and maps source paths onto the copy', async () => {
     project();
@@ -220,7 +216,7 @@ describe('input composition', () => {
     expect(text).toContain('1 file changed, 1 insertion(+), 1 deletion(-)');
     expect(text).toContain('git archive BASE | tar -x -C');
   });
-  it.each(['work', 'plan'] as const)('does not build a change file for %s', async (kind) => {
+  it.each(['work'] as const)('does not build a change file for %s', async (kind) => {
     purpose(kind);
     project();
     const text = await read((await compose()).input);
@@ -265,22 +261,6 @@ describe('input composition', () => {
     const text = await read((await compose()).input);
     expect(text).not.toContain('also lists');
     expect(text).not.toContain('outside the working copy');
-  });
-  it('shows a planner the current plan and the roles once other stages exist, and a bootstrap planner neither', async () => {
-    purpose('plan');
-    const roles = [{ ...request.role, description: 'writes the code' }];
-    project({ launch: { setup: { project: sourceCopy(), tree: h('base-tree') }, roles } });
-    const bootstrap = await read((await compose()).input);
-    expect(bootstrap).not.toContain('## Current plan');
-    expect(bootstrap).not.toContain('## Roles');
-    nextInvocation();
-    const review = { id: 'review', purpose: 'gate', role: 'role', instruction: '', after: ['stage'], repair: { stage: 'fix', returnsTo: 'review' } };
-    const work = { id: 'fix', purpose: 'work', role: 'role', instruction: 'x', after: [] };
-    request = { ...request, plan: { ...request.plan, plan: { stages: [request.stage, review, work] as any } },
-      context: { ...request.context, settledStageIds: ['review'] } as any };
-    const text = await read((await compose()).input);
-    expect(text).toContain('## Current plan\n\n- stage: plan by role\n- review: gate by role, after stage, settled, a repairable rejection runs fix\n- fix: work by role\n');
-    expect(text).toContain('## Roles\n\n- role: writes the code');
   });
   it('lists the results, declared inputs, outputs and commands the task names', async () => {
     const { body, ...metadata } = scope.brief.declaration;
@@ -350,17 +330,6 @@ describe('input composition', () => {
     expect(text).toContain('- regression in src/parse.py: Trailing input is dropped. (criteria: criterion)');
     expect(text).toContain('- criterion: Ran parse("1 MB x"): returned 1048576');
   });
-  it('quotes the exact refusal of the stage\'s own earlier answer so it can be corrected', async () => {
-    const rejected = await put('{"kind":"work"}');
-    const refusal = await put(JSON.stringify({ refusal: { ok: false, kind: 'invalid', detail: 'Unknown dependency ghost in stage review' } }));
-    const earlier = { address: { ...request.address, attempt: 'earlier' }, ending: 'invalid_answer', answerRef: rejected, evidence: [refusal] };
-    request = { ...request, evidence: [refusal] };
-    project({ attempts: [earlier] });
-    const text = await read((await compose()).input);
-    expect(text).toContain('Unknown dependency ghost in stage review');
-    expect(text).toContain('{"kind":"work"}');
-    expect(text).toContain('Return a corrected answer.');
-  });
   it('gives guidance verbatim, never to a gate', async () => {
     const content = await put('Exact guidance {unchanged}');
     const originalAddress = request.address;
@@ -391,20 +360,7 @@ describe('input composition', () => {
   });
 });
 describe('one attempt', () => {
-  it.each(['before','after','cancel-before'] as const)('binds an attempt fence to its reservation: %s', async boundary => {
-    const fact: JournalEvent['payload'] = boundary === 'cancel-before'
-      ? {type:'control_intent',intent:{kind:'cancel',id:'cancel',run:'run',expectedCursor:0,unit:{run:'run',authority:'synthetic-run',runtime:scope.brief.bytes}}}
-      : {type:'lifecycle',conclusion:{status:'parked',reason:'recovery_unknown',detail:'Prior interrupted activation'}};
-    if(boundary==='after') event(fact);
-    else {
-      events.splice(2,0,{run:'run',seq:0,at:'2026-01-01T00:00:00Z',payload:fact});
-      events = events.map((event, index) => ({...event,seq:index+1}));
-    }
-    const result = await runAttempt(request,context);
-    expect(result).toMatchObject(boundary==='before'?{ok:true,value:{ending:'delivered'}}:{ok:false,kind:'conflict'});
-    expect(context.adapter.invoke).toHaveBeenCalledTimes(boundary==='before'?1:0);
-  });
-  it.each(['work', 'plan', 'gate'] as const)('runs one identified %s call for both backends with exact invocation context', async (kind) => {
+  it.each(['work', 'gate'] as const)('runs one identified %s call for both backends with exact invocation context', async (kind) => {
     for (const backend of ['codex', 'claude'] as const) {
       if (backend === 'claude')
         nextInvocation();
@@ -428,7 +384,6 @@ describe('one attempt', () => {
   });
   it.each(['delivered', 'blocked', 'environment_gap'])('valid work status %s stays typed rather than prose-classified', async (status) => {
     await backendReply({}, workAnswer(status));
-    if (request.guidance) { const guide = events.pop()!; events.splice(events.length - 1, 0, guide); }
     const receipt = get(await runAttempt(request, context));
     expect(receipt.ending).toBe('delivered');
     expect(receipt.answer).toEqual(workAnswer(status));
@@ -442,70 +397,67 @@ describe('one attempt', () => {
     expect(result.evidence).toHaveLength(2);
     expect(context.adapter.invoke).toHaveBeenCalledTimes(1);
   });
-  it.each(['unpaid', 'wrong-address', 'stale-plan', 'wrong-role', 'settled', 'cancelled', 'terminal',
-   'stale-context'] as const)('refuses %s before invocation', async (problem) => {
-    if (problem === 'unpaid')
-      events.pop();
+  it.each(['wrong-address', 'stale-plan', 'wrong-role', 'stale-context'] as const)('refuses %s before invocation', async (problem) => {
     if (problem === 'wrong-address')
       request = { ...request, address: { ...request.address, invocation: 2 } };
     if (problem === 'stale-plan')
       request = { ...request, plan: { ...request.plan, revision: 'stale' } };
     if (problem === 'wrong-role')
       request = { ...request, role: { ...request.role, model: 'substitute' } };
-    if (problem === 'settled')
-      event({ type: 'attempt_settled', receipt: { address: request.address, ending: 'technical_failure', before: tree, after: tree,
-          audit: scope.brief.bytes, closure: 'dead', usage: { state: 'unknown', raw: [] }, evidence: [], inputChars: null } });
-    if (problem === 'cancelled')
-      event({ type: 'control_intent', intent: { kind: 'cancel', id: 'cancel', run: 'run', expectedCursor: 3,
-          unit: { run: 'run', authority: 'synthetic-run', runtime: scope.brief.bytes } } });
-    if (problem === 'terminal')
-      event({ type: 'lifecycle', conclusion: { status: 'complete', reason: 'completed', detail: '' } });
     if (problem === 'stale-context')
       request = { ...request, context: { ...request.context, criterionIds: ['other'] } };
     expect(await runAttempt(request, context)).toMatchObject({ ok: false, kind: 'conflict' });
     expect(context.adapter.invoke).not.toHaveBeenCalled();
   });
-  it('admits a fresh reservation after resumed parks while retaining all history', async () => {
-    const paid = events.pop()!;
-    for (const status of ['parked', 'parked'] as const) {
-      event({ type: 'lifecycle', conclusion: { status, reason: 'backstop', detail: 'Retained park' } });
-      event({ type: 'control_intent', intent: { kind: 'resume', id: `resume_${events.length}`, run: 'run', expectedCursor: events.length,
-        unit: { run: 'run', authority: 'synthetic-run', runtime: scope.brief.bytes } } });
-    }
-    event(paid.payload);
-    expect(get(await runAttempt(request, context)).ending).toBe('delivered');
-    expect(context.adapter.invoke).toHaveBeenCalledTimes(1);
-    expect(events.filter(event => event.payload.type === 'lifecycle')).toHaveLength(2);
-  });
-  it.each(['cancel', 'lifecycle'] as const)('a current %s still fences at dispatch even with a later resume', async (kind) => {
-    // The second read is after input construction: a reservation's fence cannot be
-    // undone by a later resume, which must pay for a new invocation.
+  it('honors an admission failure arriving during prompt preparation', async () => {
     vi.mocked(captureTree).mockImplementationOnce(async () => {
-      if (kind === 'cancel') event({ type: 'control_intent', intent: { kind, id: 'cancel', run: 'run', expectedCursor: events.length,
-        unit: { run: 'run', authority: 'synthetic-run', runtime: scope.brief.bytes } } });
-      else {
-        event({ type: 'lifecycle', conclusion: { status: 'parked', reason: 'backstop', detail: 'Current park' } });
-        event({ type: 'control_intent', intent: { kind: 'resume', id: 'resume', run: 'run', expectedCursor: events.length,
-          unit: { run: 'run', authority: 'synthetic-run', runtime: scope.brief.bytes } } });
-      }
+      vi.mocked(readExecution).mockReturnValue({ ok: false, kind: 'conflict', detail: 'Dispatch refused' });
       return { ok: true, value: tree };
     });
     expect(await runAttempt(request, context)).toEqual({ ok: false, kind: 'conflict', detail: 'Attempt fenced before dispatch' });
     expect(context.adapter.invoke).not.toHaveBeenCalled();
-    expect(vi.mocked(readEvents).mock.calls.at(-1)?.[1]).toBe(0);
   });
   it('rejects invalid engine-owned schema context before spending a call', async () => {
     request = { ...request, context: { ...request.context, criterionIds: [] } };
     await expect(runAttempt(request, context)).rejects.toThrow('Missing criterion');
     expect(context.adapter.invoke).not.toHaveBeenCalled();
   });
-  it('returns invalid-plan or invalid-answer for malformed answers with no inner correction', async () => {
+  it('corrects an invalid answer after the next backend input includes the refusal, answer and correction instruction', async () => {
+    await backendReply({}, '{broken');
+    const author = vi.mocked(context.adapter.invoke).getMockImplementation()!;
+    let reason: string | undefined;
+    vi.mocked(context.adapter.invoke).mockImplementation(async backend => {
+      const input = await read(backend.input);
+      if (reason) {
+        expect(input).toContain('{broken');
+        expect(input).toContain('Return a corrected answer.');
+      }
+      if (reason && input.includes(reason)) return author(backend).then(async result => {
+        if (!result.ok) return result;
+        const answerBytes = await put(JSON.stringify(workAnswer()));
+        const raw = JSON.parse(await read(result.value.raw));
+        return {ok:true,value:{...result.value,answerBytes,raw:await put(JSON.stringify({...raw,answerBytes}))}};
+      });
+      return author(backend);
+    });
+    const refused = get(await runAttempt(request, context));
+    expect(refused.ending).toBe('invalid_answer');
+    expect(await read(refused.answerRef!)).toBe('{broken');
+    for (const ref of refused.evidence) { const refusal=decodeRefusal(blobs.get(ref.path)!);if(refusal)reason=refusal.detail; }
+    expect(reason).toContain('Answer must be valid JSON:');
+    const state=get(await readProjection(scope.journal));
+    vi.mocked(readProjection).mockResolvedValue({ok:true,value:{...state,attempts:[refused]}});
+    request={...request,evidence:refused.evidence};
+    nextInvocation();
+    const corrected=get(await runAttempt(request,context));
+    expect(corrected.ending).toBe('delivered');
+    expect(corrected.answer).toEqual(workAnswer());
+    expect(context.adapter.invoke).toHaveBeenCalledTimes(2);
+  });
+  it('returns invalid-answer for malformed answers with no inner correction', async () => {
     await backendReply({}, '{broken');
     expect(get(await runAttempt(request, context)).ending).toBe('invalid_answer');
-    purpose('plan');
-    nextInvocation();
-    expect(get(await runAttempt(request, context)).ending).toBe('invalid_plan');
-    expect(context.adapter.invoke).toHaveBeenCalledTimes(2);
+    expect(context.adapter.invoke).toHaveBeenCalledTimes(1);
   });
   it('authenticates answer reference and request/schema binding', async () => {
     await backendReply({ answerBytes: { path: 'missing', sha256: h('missing') } });
@@ -515,8 +467,13 @@ describe('one attempt', () => {
     expect(await runAttempt(request, context)).toMatchObject({ ok: false, kind: 'conflict' });
     nextInvocation();
     await backendReply({});
-    vi.mocked(validateRecordRef).mockResolvedValueOnce({ ok: false, kind: 'invalid', detail: 'Unauthenticated native carrier' });
-    expect(await runAttempt(request, context)).toMatchObject({ ok: false, kind: 'invalid' });
+    const invoke=vi.mocked(context.adapter.invoke).getMockImplementation()!;
+    vi.mocked(context.adapter.invoke).mockImplementation(async backend=>{
+      const reply=await invoke(backend);
+      if(reply.ok)blobs.set(reply.value.raw.path,encoder.encode('substituted native carrier'));
+      return reply;
+    });
+    expect(await runAttempt(request, context)).toMatchObject({ ok: false, kind: 'unavailable' });
   });
   it('records changed gate trees for settlement and preserves unknown descendant closure', async () => {
     purpose('gate');
@@ -529,22 +486,18 @@ describe('one attempt', () => {
     await backendReply({ closure: 'unknown' });
     expect(get(await runAttempt(request, context)).ending).toBe('closure_unknown');
   });
-  it('requires committed unconsumed guidance and records its intent id', async () => {
+  it('binds supplied guidance to admission and records its intent id', async () => {
     const intervention = { kind: 'guide' as const, address: request.address, content: await put('guidance') };
-    event({ type: 'attempt_settled', receipt: { address: request.address, ending: 'duration', before: tree, after: tree,
-        audit: scope.brief.bytes, closure: 'dead', usage: { state: 'unknown', raw: [] }, evidence: [], inputChars: null } });
-    nextInvocation();
     request = { ...request, invocation: { ...request.invocation, charge: 'continuation', address: { kind: 'stage',
      ...request.address } }, guidance: [{ intent: 'intent', cursor: 3, intervention }] };
-    events[events.length - 1] = { ...events[events.length - 1], payload: { type: 'invocation_reserved', invocation: request.invocation } };
     expect(await runAttempt(request, context)).toMatchObject({ ok: false, kind: 'conflict' });
-    event({ type: 'control_intent', intent: { kind: 'guide', id: 'intent', run: 'run', expectedCursor: 3, intervention,
-        unit: { run: 'run', authority: 'synthetic-run', runtime: scope.brief.bytes } } });
-    if (request.guidance) { const guide = events.pop()!; events.splice(events.length - 1, 0, guide); }
+    const admitted = get(readExecution(scope.journal, request.invocation));
+    vi.mocked(readExecution).mockReturnValue({ ok: true, value: { ...admitted, guidance: [
+      { kind: 'guide', id: 'intent', run: 'run', expectedCursor: 3, intervention,
+        unit: { run: 'run', authority: 'synthetic-run', runtime: scope.brief.bytes } },
+    ] } });
     const receipt = get(await runAttempt(request, context));
     expect(receipt.guidance).toEqual(['intent']);
-    event({ type: 'attempt_settled', receipt });
-    expect(await runAttempt(request, context)).toMatchObject({ ok: false, kind: 'conflict' });
     expect(context.adapter.invoke).toHaveBeenCalledTimes(1);
   });
 });
@@ -579,40 +532,9 @@ describe('commands', () => {
     expect(get(await identifyCommand(command, scope))).not.toEqual(original);
     expect(launchInvocation).not.toHaveBeenCalled();
   });
-  it.each(['before','after','cancel-before'] as const)('binds a command fence to its exact reservation: %s', async boundary => {
-    const fact: JournalEvent['payload'] = boundary === 'cancel-before'
-      ? {type:'control_intent',intent:{kind:'cancel',id:'cancel',run:'run',expectedCursor:0,unit:{run:'run',authority:'synthetic-run',runtime:scope.brief.bytes}}}
-      : {type:'lifecycle',conclusion:{status:'parked',reason:'recovery_unknown',detail:'Prior interrupted activation'}};
-    if(boundary!=='after') event(fact);
-    const req = await reserve();
-    if(boundary==='after') event(fact);
-    const result=await runDeclaredCommand(req,commandContext());
-    expect(result).toMatchObject(boundary==='before'?{ok:true,value:{execution:{state:'complete',exit:0}}}:{ok:false,kind:'conflict'});
-    expect(launchInvocation).toHaveBeenCalledTimes(boundary==='before'?1:0);
-  });
-  it('executes a fresh command reservation after a historical park and resume', async () => {
-    event({ type: 'lifecycle', conclusion: { status: 'parked', reason: 'backstop', detail: 'Retained park' } });
-    event({ type: 'control_intent', intent: { kind: 'resume', id: 'resume', run: 'run', expectedCursor: events.length,
-      unit: { run: 'run', authority: 'synthetic-run', runtime: scope.brief.bytes } } });
-    const result = get(await runDeclaredCommand(await reserve(), commandContext()));
-    expect(result.execution).toEqual({ state: 'complete', exit: 0 });
-    expect(launchInvocation).toHaveBeenCalledTimes(1);
-  });
-  it.each(['cancel', 'lifecycle'] as const)('a %s after payment fences the command even if resumed', async (kind) => {
-    const paid = await reserve();
-    if (kind === 'cancel') event({ type: 'control_intent', intent: { kind, id: 'cancel', run: 'run', expectedCursor: events.length,
-      unit: { run: 'run', authority: 'synthetic-run', runtime: scope.brief.bytes } } });
-    else {
-      event({ type: 'lifecycle', conclusion: { status: 'parked', reason: 'backstop', detail: 'Current park' } });
-      event({ type: 'control_intent', intent: { kind: 'resume', id: 'resume', run: 'run', expectedCursor: events.length,
-        unit: { run: 'run', authority: 'synthetic-run', runtime: scope.brief.bytes } } });
-    }
-    expect(await runDeclaredCommand(paid, commandContext())).toEqual({ ok: false, kind: 'conflict', detail: 'Command execution fenced' });
-    expect(launchInvocation).not.toHaveBeenCalled();
-  });
   it('runs declared commands with exactly the authority environment', async () => {
     get(await runDeclaredCommand(await reserve(), commandContext()));
-    expect(vi.mocked(launchInvocation).mock.calls[0][1].env).toEqual({ ...request.brief.declaration.commands[0].env,
+    expect(vi.mocked(launchInvocation).mock.calls[0][0].env).toEqual({ ...request.brief.declaration.commands[0].env,
      TMPDIR: expect.stringMatching(/commands\/check\/exec_[^/]+$/) });
   });
   it('canonicalizes declaration environment key ordering', async () => {
@@ -629,117 +551,17 @@ describe('commands', () => {
     expect(result.stdout).toEqual(processReceipt.stdout);
     expect(result.stderr).toEqual(processReceipt.stderr);
     expect(result.spent).toEqual({ durationMs: 7 });
-    expect(vi.mocked(launchInvocation).mock.calls[0][1]).toMatchObject({ argv: req.command.argv, env: req.command.env, durationMs: 500 });
-    expect(vi.mocked(commitCommand).mock.calls[0][1]).toBe(events.length);
+    expect(vi.mocked(launchInvocation).mock.calls[0][0]).toMatchObject({ argv: req.command.argv, env: req.command.env, durationMs: 500 });
+    expect(vi.mocked(commitCommand).mock.calls[0][1]).toBeNull();
   });
-  // A failing required command is measured once more on the base, only when the caller asks (the final gate command phase);
-  // reusing its committed receipt launches nothing, base included.
-  it.each([[0, 1, true], [7, 2, true], [7, 1, false]])('reuses committed exit %s without charging/rerunning: %s launches in all (againstBase %s)', async (exit, launches, againstBase) => {
+  it.each([0, 7])('reuses committed exit %s after one launch, with no base run', async exit => {
     processReceipt = { ...processReceipt, exit };
-    const req = { ...(await reserve()), ...(againstBase ? { againstBase } : {}) };
+    const req = await reserve();
     const original = get(await runDeclaredCommand(req, commandContext()));
-    const reused = get(await runDeclaredCommand(req, commandContext()));
-    expect(reused).toEqual(original);
-    expect(launchInvocation).toHaveBeenCalledTimes(launches);
-    expect(original.base !== undefined).toBe(exit !== 0 && againstBase);
-  });
-  // A normal base result is stored with the main receipt. Operational failures from measure stay run-level on either run.
-  const unconfirmed = { ok: false, kind: 'unknown', detail: 'Not confirmed closed: group 1', closure: { state: 'not_confirmed_closed',
-    owner: undefined, observation: 'live', members: [] } } as const;
-  const afterMain = (second: Result<ProcessReceipt>) => vi.mocked(launchInvocation).mockResolvedValueOnce({ ok: true, value: { ...processReceipt, exit: 7 } })
-    .mockResolvedValueOnce(second);
-  const notStarted = { state: 'not_started', reason: 'preparation_failed' };
-  const failed = (kind: string, detail: string) => ({ tree: expect.any(String), ok: false, kind, detail });
-  const conclusion = (kind: string, detail: string) => `base run did not complete: ${kind}: ${detail}`;
-  it.each([
-    ['(a) its program exits 0', () => afterMain({ ok: true, value: { ...processReceipt, exit: 0 } }),
-      { ok: true, execution: { state: 'complete', exit: 0 } }, 'passes on the base tree', 'introduced'],
-    ['(a) its launch is refused', () => afterMain({ ok: false, kind: 'unavailable', detail: 'unsupported' }),
-      { ok: true, execution: notStarted, refusal: { kind: 'unavailable', detail: 'unsupported' } },
-      'base run did not complete: not_started: preparation_failed: unavailable: unsupported', 'introduced'],
-    ['(c) its copy cannot be placed', () => vi.mocked(materializeProject).mockResolvedValue({ ok: false, kind: 'unknown', detail: 'copy uncertain' }),
-      failed('not_placed', 'unknown: copy uncertain'), conclusion('not_placed', 'unknown: copy uncertain'), 'introduced'],
-    ['(c) placing its copy throws', () => vi.mocked(materializeProject).mockRejectedValue(new TypeError('no path')),
-      failed('threw', 'TypeError: no path'), conclusion('threw', 'TypeError: no path'), 'introduced'],
-    ['(c) its launch throws', () => vi.mocked(launchInvocation).mockResolvedValueOnce({ ok: true, value: { ...processReceipt, exit: 7 } })
-      .mockRejectedValueOnce(new Error('EMFILE: evidence file')),
-      failed('threw', 'Error: EMFILE: evidence file'), conclusion('threw', 'Error: EMFILE: evidence file'), 'introduced'],
-  ])('a base run whose %s is stored as it happened; the main receipt is committed with it', async (_title, arrange, stored, text, basis) => {
-    processReceipt = { ...processReceipt, exit: 7 };
-    arrange();
-    const req = { ...(await reserve()), againstBase: true };
-    const result = await runDeclaredCommand(req, commandContext());
-    const receipt = get(result);
-    expect(commitCommand).toHaveBeenCalledTimes(1);
-    expect(vi.mocked(commitCommand).mock.calls[0][3]).toEqual(receipt);
-    expect(receipt.execution).toEqual({ state: 'complete', exit: 7 });
-    expect(receipt.base).toMatchObject(stored);
-    if (stored.ok === false) expect(receipt.base).toEqual(stored);
-    expect(baseConclusion(receipt.base!)).toBe(text);
-    expect(commandBasis(receipt)).toBe(basis);
-  });
-  it.each([
-    ['unconfirmed closure', () => afterMain(unconfirmed as any), 'unknown', 'Not confirmed closed: group 1'],
-    ['conflicting launch', () => afterMain({ ok: false, kind: 'conflict', detail: 'claimed' }), 'conflict', 'claimed'],
-    ['unrecordable refusal', () => { afterMain({ ok: false, kind: 'unavailable', detail: 'unsupported' });
-      ports = { ...ports, putEvidence: async () => ({ ok: false, kind: 'unavailable', detail: 'evidence store full' }) }; },
-      'unavailable', 'evidence store full; launch refused: unavailable: unsupported'],
-  ] as const)('a base run with %s fails the run without a command receipt', async (_label, arrange, kind, detail) => {
-    arrange();
-    expect(await runDeclaredCommand({ ...(await reserve()), againstBase: true }, commandContext())).toMatchObject({ ok: false, kind, detail });
-    expect(commitCommand).not.toHaveBeenCalled();
-  });
-  // The base run is launched with the main run's argv, duration and declared environment; what differs is only what the launcher is
-  // asked for as the run's own scratch, from the same owner (the command context) that built the main run's.
-  it('launches the base run with the main run\'s program and the environment its own command context declares', async () => {
-    processReceipt = { ...processReceipt, exit: 7 };
-    const req = { ...(await reserve()), againstBase: true };
-    get(await runDeclaredCommand(req, commandContext()));
-    const [main, base] = vi.mocked(launchInvocation).mock.calls.map(call => call[1]);
-    const baseContext = policyContext(scope.authority, req.command, `${req.key.execution!.id}_base`);
-    expect(main).toMatchObject({ argv: req.command.argv, durationMs: req.command.durationMs, cwd: scope.layout.project });
-    expect(main.env).toEqual(req.key.execution!.env);
-    expect(base).toMatchObject({ argv: main.argv, durationMs: main.durationMs, cwd: `${baseContext.scratch}.tree` });
-    expect(base.env).toEqual(baseContext.env);
-  });
-  // A copy that cannot be removed does not cost the receipt, and is not silent: the base run records it.
-  it.each([[true, 'EACCES: copy is locked'], [false, undefined]])('a base copy whose removal fails (%s) is recorded on the base run', async (fails, text) => {
-    processReceipt = { ...processReceipt, exit: 7 };
-    removal.fail = fails ? new Error(text) : undefined;
-    try {
-      const req = { ...(await reserve()), againstBase: true };
-      const receipt = get(await runDeclaredCommand(req, commandContext()));
-      expect(receipt.base).toMatchObject({ execution: { state: 'complete', exit: 7 } });
-      if (fails) expect(receipt.base!.detail).toBe(`copy not removed: Error: ${text}`);
-      else expect(receipt.base).not.toHaveProperty('detail');
-      expect(commandBasis(receipt)).toBe('pre-existing');
-    } finally { removal.fail = undefined; }
-  });
-  // A launch that throws leaves a record too, and the copy is still removed: a failed removal is appended to what the base run says.
-  it('a base launch that throws is recorded with a failed copy removal appended, and the main receipt is committed', async () => {
-    processReceipt = { ...processReceipt, exit: 7 };
-    vi.mocked(launchInvocation).mockResolvedValueOnce({ ok: true, value: processReceipt }).mockRejectedValueOnce(new Error('EMFILE: evidence file'));
-    removal.fail = new Error('EACCES: copy is locked');
-    try {
-      const req = { ...(await reserve()), againstBase: true };
-      const receipt = get(await runDeclaredCommand(req, commandContext()));
-      expect(commitCommand).toHaveBeenCalledTimes(1);
-      expect(receipt.base).toEqual({ tree: expect.any(String), ok: false, kind: 'threw',
-        detail: 'Error: EMFILE: evidence file; copy not removed: Error: EACCES: copy is locked' });
-      expect(commandBasis(receipt)).toBe('introduced');
-    } finally { removal.fail = undefined; }
-  });
-  // The main command's tree and receipt facts are captured before the base run starts; what the base run writes is not its.
-  it('a base run that changes the working tree does not change what the main receipt records', async () => {
-    processReceipt = { ...processReceipt, exit: 7 };
-    const req = { ...(await reserve()), againstBase: true };
-    const settled = tree;
-    vi.mocked(launchInvocation).mockResolvedValueOnce({ ok: true, value: processReceipt })
-      .mockImplementationOnce(async () => { tree = h('written by the base run'); return { ok: true, value: { ...processReceipt, exit: 7 } }; });
-    const receipt = get(await runDeclaredCommand(req, commandContext()));
-    expect(tree).not.toBe(settled);
-    expect(receipt.after).toBe(settled);
-    expect(receipt.base).toMatchObject({ execution: { state: 'complete', exit: 7 } });
+    expect(original.execution).toEqual({ state: 'complete', exit });
+    expect(get(await runDeclaredCommand(req, commandContext()))).toEqual(original);
+    expect(launchInvocation).toHaveBeenCalledTimes(1);
+    expect(original).not.toHaveProperty('base');
   });
   it('reuses a committed unfinished receipt and refuses uncertain/mismatched reservations', async () => {
     processReceipt = { ...processReceipt, state: 'closure_unknown', exit: null };
@@ -795,7 +617,7 @@ describe('commands', () => {
     const record = vi.spyOn(context.process, 'recordProcess').mockResolvedValue({ ok: true, value: 7 });
     const req = await reserve();
     await runDeclaredCommand(req, context);
-    const io = vi.mocked(launchInvocation).mock.calls[0][4];
+    const io = vi.mocked(launchInvocation).mock.calls[0][3];
     expect(await io!.onLimit!()).toEqual({ ok: true, value: 7 });
     expect(await io!.onLimit!()).toEqual({ ok: true, value: 7 });
     expect(record).toHaveBeenCalledExactlyOnceWith({ type: 'command_limit', key: req.key });
@@ -839,31 +661,18 @@ describe('commands', () => {
     expect(launchInvocation).toHaveBeenCalledTimes(1);
   });
 });
-it('does not replay an invocation with unresolved process evidence or a later invocation', async () => {
-  event({ type: 'ownership', owner: writer.owner, state: 'dead' });
-  expect(await runAttempt(request, context)).toMatchObject({ ok: false, kind: 'conflict' });
-  events.pop();
-  event({ type: 'invocation_reserved', invocation: { ...request.invocation, address: { kind: 'stage', ...request.address, invocation: 2 } } });
-  expect(await runAttempt(request, context)).toMatchObject({ ok: false, kind: 'conflict' });
-  expect(context.adapter.invoke).not.toHaveBeenCalled();
-});
-it('rechecks cancellation arriving during prompt preparation before model dispatch', async () => {
-  vi.mocked(captureTree).mockImplementation(async () => {
-    event({ type: 'control_intent', intent: { id: 'cancel', kind: 'cancel', run: 'run', expectedCursor: events.length,
-        unit: { run: 'run', authority: 'synthetic-run', runtime: scope.brief.bytes } } });
-    return { ok: true, value: tree };
-  });
-  expect(await runAttempt(request, context)).toMatchObject({ ok: false, kind: 'conflict' });
-  expect(context.adapter.invoke).not.toHaveBeenCalled();
-});
-it('does not execute a reservation with unresolved process evidence', async () => {
+it.each(['conflict', 'unknown', 'unavailable'] as const)('honors reader %s before an attempt or command launch', async kind => {
+  const failure = { ok: false as const, kind, detail: 'Admission refused' };
+  vi.mocked(readExecution).mockReturnValue(failure);
+  expect(await runAttempt(request, context)).toEqual(kind === 'unavailable' ? failure
+    : { ok: false, kind: 'conflict', detail: 'Unpaid, stale, settled or fenced attempt' });
   const command = scope.brief.declaration.commands[0], key = get(await identifyCommand(command, scope));
   reservation = { state: 'reserved', identity: 'reservation', key,
     invocation: { charge: 'command', address: { kind: 'setup', run: 'run' } } };
-  event({ type: 'command_reserved', reservation });
-  event({ type: 'process', receipt: processReceipt });
-  expect(await runDeclaredCommand({ command, key, reservation }, { scope, writer, process: ports, abort: context.abort })).toMatchObject({
-   ok: false, kind: 'unknown' });
+  expect(await runDeclaredCommand({ command, key, reservation }, { scope, writer, process: ports, abort: context.abort }))
+    .toEqual(kind === 'conflict' ? { ...failure, detail: 'Command execution fenced' } : failure);
+  expect(readExecution).toHaveBeenLastCalledWith(scope.journal, reservation.invocation);
+  expect(context.adapter.invoke).not.toHaveBeenCalled();
   expect(launchInvocation).not.toHaveBeenCalled();
 });
 it('does not treat unknown evidence persistence as an attempt receipt', async () => {
@@ -945,9 +754,8 @@ it('refuses a noncanonical reservation identity before claiming its workspace', 
    ok: false, kind: 'invalid' });
   expect(launchInvocation).not.toHaveBeenCalled();
 });
-it.each(['work', 'plan', 'gate'] as const)('retains %s private Git and scratch invocation context', async kind => {
+it.each(['work', 'gate'] as const)('retains %s scratch invocation context', async kind => {
   purpose(kind);
-  scope = {...scope,git:{worktree:scope.layout.project,commonDir:join(root,'protected-git'),privateDir:join(root,'unused'),baseCommit:null}};
   context = {...context,scope};
   const scratch = join(scope.layout.location.storeRoot,'work',request.address.run,'stages',request.address.stage,
     request.address.attempt,String(request.address.invocation));
@@ -956,21 +764,16 @@ it.each(['work', 'plan', 'gate'] as const)('retains %s private Git and scratch i
   get(await runAttempt(request,context));
   const backend = vi.mocked(context.adapter.invoke).mock.calls[0][0];
   expect(backend.scratch).toBe(scratch);
-  expect(backend.git).toEqual({...scope.git,privateDir:join(scratch,'git')});
 });
 it('gives each declared command private TMPDIR without ambient environment', async () => {
-  scope = { ...scope, git: { worktree: scope.layout.project, commonDir: join(root, 'protected-git'),
-   privateDir: join(root, 'unused'), baseCommit: null } };
   const command = scope.brief.declaration.commands[0], key = get(await identifyCommand(command, scope));
   reservation = { state: 'reserved', identity: 'scratch-command', key, invocation: { charge: 'command', address: { kind: 'final', run: 'run' } } };
   event({ type: 'command_reserved', reservation });
   get(await runDeclaredCommand({ command, key, reservation }, { scope, writer, process: ports, abort: context.abort }));
-  const invocation = vi.mocked(launchInvocation).mock.calls[0][0];
-  const program = vi.mocked(launchInvocation).mock.calls[0][1];
+  const program = vi.mocked(launchInvocation).mock.calls[0][0];
   const scratch = program.env.TMPDIR;
   expect(dirname(scratch)).toBe(join(scope.layout.location.storeRoot, 'work', 'run', 'commands', 'check'));
   expect(program.env).toEqual({ ...command.env, TMPDIR: scratch });
-  expect(invocation).toEqual({});
 });
 it('runs distinct tree keys with independent default TMPDIR and separate invocation claims', async () => {
   const command = scope.brief.declaration.commands[0];
@@ -985,7 +788,7 @@ it('runs distinct tree keys with independent default TMPDIR and separate invocat
   expect((await run()).execution).toEqual({ state: 'complete', exit: 0 });
   const calls = vi.mocked(launchInvocation).mock.calls;
   expect(calls).toHaveLength(2);
-  expect(calls[0][1].env.TMPDIR).not.toBe(calls[1][1].env.TMPDIR);
+  expect(calls[0][0].env.TMPDIR).not.toBe(calls[1][0].env.TMPDIR);
 });
 vi.mock('../dist-rewrite/records/evidence.js', async () => ({ ...await vi.importActual('../dist-rewrite/records/evidence.js'),
  putEvidence: vi.fn(), readEvidence: vi.fn(), validateRecordRef: vi.fn() }));

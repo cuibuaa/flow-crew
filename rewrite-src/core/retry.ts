@@ -1,3 +1,4 @@
+import type { SettledFacts } from './settlement.js';
 import { isDeepStrictEqual } from 'node:util';
 import { appendEvents, readEvents, intervalOpen, reservationOpen, nextLifecycle, attemptOpen } from '../records/state.js';
 import { readCommand, reserveCommand } from '../records/state.js';
@@ -25,6 +26,7 @@ export type InvocationDecision =
 export interface RetryRequest {
   readonly projection: RunProjection;
   readonly receipt: AttemptReceipt;
+  readonly settlement?: Result<SettledFacts>;
 }
 
 /** Retry/park/stop from typed outcomes; never alters model/effort. Unknowns stay parked until explicit continuation; historical resetAt remains evidence. Value only. */
@@ -69,16 +71,21 @@ export async function reserveInvocation(request: InvocationRequest, projection: 
 
 /** Typed native/settlement endings own retry policy. Unknowns retain evidence until
  * explicit, closure-reconciled continuation; admission already normalizes refusals
- * into invalid_plan/invalid_answer before this boundary. */
+ * into invalid_answer before this boundary. */
 export function decideRetry(request: RetryRequest): RetryDecision {
   const { projection, receipt } = request;
-  if (projection.status === 'cancelled' || receipt.ending === 'cancelled' || projection.intents.some(intent => intent.kind === 'cancel'))
+  if (projection.status === 'cancelled' || projection.intents.some(intent => intent.kind === 'cancel'))
     return { kind: 'stop', conclusion: conclusion('cancelled', 'cancelled') };
+  if (request.settlement && !request.settlement.ok)
+    return { kind: 'park', conclusion: {status:'parked',reason:'recovery_unknown',detail:`${request.settlement.kind}: ${request.settlement.detail}`} };
+  if (request.settlement?.ok && request.settlement.value.frozen.state === 'quarantined')
+    return { kind: 'stop', conclusion: {status:'failed',reason:'isolation_refused',detail:'Frozen restoration not proven'} };
+  if (receipt.ending === 'cancelled') return { kind: 'stop', conclusion: conclusion('cancelled', 'cancelled') };
   if (attemptOpen(projection, receipt)) return { kind: 'park', conclusion: conclusion('parked', 'recovery_unknown') };
   // Only native/settlement-produced endings select a live retry policy. Retired
   // provider categories still decode, but have no verified native classification.
   const policy: Partial<Record<AttemptReceipt['ending'], 'settled' | 'correction' | 'isolation'>> = {
-    delivered: 'settled', invalid_answer: 'correction', invalid_plan: 'correction', isolation_failure: 'isolation',
+    delivered: 'settled', invalid_answer: 'correction', isolation_failure: 'isolation',
   };
   const action = policy[receipt.ending];
   if (action === 'settled') return { kind: 'settled' };
@@ -120,7 +127,7 @@ export function outcomeFacts(projection: RunProjection, receipt: AttemptReceipt,
       detail: backstop.gateSuffix >= 3 ? 'C2 gate suffix reached 3' : 'C2 failure suffix reached 4' } }] : [])];
 }
 
-const failedEndings: readonly AttemptReceipt['ending'][] = ['technical_failure', 'invalid_answer', 'invalid_plan', 'work_failed', 'isolation_failure'];
+const failedEndings: readonly AttemptReceipt['ending'][] = ['technical_failure', 'invalid_answer', 'work_failed', 'isolation_failure'];
 
 // A partial answer in an unknown/quota/context ending remains evidence, not an effective verdict.
 function effectiveGate(receipt: AttemptReceipt) {
@@ -149,7 +156,7 @@ export async function reconstructBackstop(writer: Writer): Promise<Result<number
       if(!receipt || receipt.closure!=='dead' || typeof fact.obligation!=='string' || typeof fact.completed!=='boolean')return {ok:false,kind:'unknown',detail:'Admitted outcome identity cannot be reconstructed'};
       const gate=effectiveGate(receipt);
       if(gate && (!criteria || !isDeepStrictEqual(Object.keys(gate.criteria).sort(),criteria)
-        || Object.values(gate.criteria).some(item=>!item||!['pass','fail','not_assessed'].includes(item.status))))return {ok:false,kind:'unknown',detail:'Admitted criterion map cannot be reconstructed'};
+        || Object.values(gate.criteria).some(item=>!item||!['pass','fail'].includes(item.status))))return {ok:false,kind:'unknown',detail:'Admitted criterion map cannot be reconstructed'};
       backstop=reduceOutcome(backstop,describeOutcome(receipt,fact.obligation,fact.completed,gate));found=true;
     }
     if(fact.type==='control_intent' && fact.intent.kind==='resume' && parked){backstop={...initialBackstop(),segment:backstop.segment+1};parked=false;}

@@ -38,7 +38,7 @@ it.each([
 it.each([['active','pending'],['inactive','interrupted'],['unknown','unknown']] as const)(
   'pending activation observes %s before the first invocation', (state,expected) => {
     const base=wireStatus('Run','pending');
-    const snapshot={...base,version:3 as const,host:{interpretation:base.host.interpretation,boot:'boot',activation:{state,checkedAt:null,
+    const snapshot={...base,version:4 as const,host:{interpretation:base.host.interpretation,boot:'boot',activation:{state,checkedAt:null,
       owner:{pid:42,group:42,start:'birth',boot:'boot',authority:'bound'}}}};
     const observed=currentStatus(snapshot);
     expect(observed.status).toBe(expected);expect(observed.journalStatus).toBe('pending');

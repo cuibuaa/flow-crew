@@ -129,7 +129,7 @@ it('an interrupted accounting obligation leaves work admissible and reconciles w
   } finally {if(held)get(await release(held));vi.restoreAllMocks();await f.close();}
 });
 
-it.each([false,true])('a real live interval owner is reconciled with stop=%s before any claim release', async stop => {
+it('a real live interval owner is stopped before any claim release', async () => {
   const f = await stateFixture();
   try {
     await f.admit();
@@ -146,16 +146,10 @@ it.each([false,true])('a real live interval owner is reconciled with stop=%s bef
     const observation = {unit:f.launch.unit,state:'inactive' as const,owner:null,evidence:[],detail:'Stopped unit'};
     vi.mocked(host.observeRun).mockResolvedValue({ok:true,value:observation});
     vi.mocked(host.stopRun).mockResolvedValue({ok:true,value:observation});
-    const result = await reconcileRun(f.control,runServices(f).process(f.control),f.unitContext,held,stop);
-    if (stop) {
+    const result = await reconcileRun(f.control,runServices(f).process(f.control),f.unitContext,held,true);
       expect(result).toEqual({ok:true,value:observation});
       expect(await host.probeOwner(f.owner)).toBe('dead');
       expect((await f.projection()).intervals).toContainEqual(expect.objectContaining({id:'Live',closed:'unmeasured'}));
-    } else {
-      expect(result).toMatchObject({ok:false,kind:'conflict',detail:'Run owner is live'});
-      expect(await host.probeOwner(f.owner)).toBe('live');
-      expect((await f.projection()).intervals[0].closed).toBeUndefined();
-    }
     const check = new DatabaseSync(f.database);
     try { expect(check.prepare('SELECT count(*) AS n FROM resources WHERE owner IS NOT NULL').get()?.n).toBe(3); }
     finally { check.close(); }

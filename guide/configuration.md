@@ -10,10 +10,7 @@ do not select configuration.
 |---|---|
 | `roles` | Required nonempty list of `{id, description, backend, model, effort, prompt?}` |
 
-Role IDs must be unique. Backend is `codex` or `claude`. Model and effort are nonempty
-strings; `description` is a string; `prompt` is optional (default empty) and is appended to
-the shipped instruction for the stage purpose in `config/roles/<purpose>.md` (`plan`, `work`
-or `gate`). Unrelated unknown configuration and role fields are refused.
+Role IDs must be unique. Backend is `codex` or `claude`; model and effort are nonempty strings. New runs require roles with ids `work` and `gate`. Work and repair use `roles/work.md`; review uses `roles/gate.md`. A role's optional `prompt` is appended to the shipped instruction. Unrelated unknown configuration and role fields are refused.
 
 The retired runtime keys `sharedCaches`, `devices` and `providerHomes` are accepted and
 ignored; omit them. Setup prints an advisory on stderr. Retired brief keys are listed in
@@ -34,11 +31,7 @@ All programs retain the OS account's ordinary filesystem permissions.
 The old configuration keys `bounds` and `adapterInputLimitChars` are also accepted and
 ignored, with an advisory; omit them.
 
-The only run backstop is the [C2 holding pattern](operations.md#inspect-guide-and-stop): three consecutive gate
-rejections (counting the one that last set the best pass count), or four failures without a
-completion, pause and ask while retaining work. Provider context
-exhaustion is reported by the provider. A command's optional `durationMs` belongs to that
-command's declaration.
+For pauses and recovery see [operations](operations.md#inspect-guide-and-stop); command timing belongs to the [brief contract](brief-contract.md#inputs-outputs-and-validation).
 
 ## Storage and runtime
 
@@ -51,16 +44,5 @@ new runs; it does not redirect existing pins.
 
 Under the store, `runs/<run-id>/` holds raw evidence and `status.json`,
 `pins/<run-id>/` holds the runtime copy, and `work/<run-id>/` holds isolated work.
-`flowcrew land <run-id>` copies the declared outputs to `deliveries/<run-id>/` and then deletes
-`pins/<run-id>/`, `work/<run-id>/` and the raw evidence in `runs/<run-id>/`; `status.json`
-and the controller lock with its SQLite sidecars remain.
-Relative outputs are under `project/<path>`, absolute outputs under `external/<n>` listed
-in `manifest.json`, which lists every output, and `changes.patch` is always at the delivery root
-for admitted runs (empty without relative outputs, explicit comment if the base is unknown). External outputs also stay
-in place. SQLite history/status remain. Landing is manual; use repeatable
-`--accept-unmet 'C3=reason'` to record human acceptance of unmet criteria in the delivery
-manifest. See [operations](operations.md#preserve-and-reclaim).
-Until cleanup completes, status reports a retained measurement as `heldBytes` or
-`heldSpacePending: true` when unmeasured; the dashboard marks the held total incomplete.
-Status reads never measure or rewrite the published file. Cancel and land use a fixed
-30,758-ms controller observation window and retain work on refusal; it is not configurable.
+For delivery layout and reclaim behavior, see [preservation](operations.md#preserve-and-reclaim).
+For retention reporting see [held space](operations.md#held-space-of-ended-runs); maintenance waits are documented in [runtime pin and restart](operations.md#runtime-pin-and-restart).

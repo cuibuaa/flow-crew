@@ -1,12 +1,11 @@
 import { putEvidence } from '../records/state.js';
-import { resolve } from 'node:path';
 import { isDeepStrictEqual } from 'node:util';
 import type { Result } from '../contract/brief.js';
 import { answerSchema } from '../contract/answers.js';
 import type { Adapter, AttemptReceipt, AttemptRequest, BackendRequest } from '../contract/runtime.js';
 import { type ProcessPorts } from '../host/process.js';
 import { captureTree, type ContentScope } from '../records/content.js';
-import { executionFenced, readEvents } from '../records/state.js';
+import { readExecution } from '../records/state.js';
 import { readEvidence } from '../records/evidence.js';
 import { validateRecordRef } from '../records/evidence.js';
 import { composeInput } from './input.js';
@@ -28,15 +27,11 @@ export async function runAttempt(request: AttemptRequest, context: ExecutionCont
   const { scope } = context;
   // Bad engine-owned schema contexts are programming errors, before any invocation.
   const schema = answerSchema(request.context);
-  const events = await readEvents(scope.journal, 0);
-  if (!events.ok) return events;
-  const facts = events.value.map(event => event.payload);
-  const launches = facts.filter(value => value.type === 'admitted');
-  const launch = launches.at(-1)?.launch;
-  const plans = facts.filter(value => value.type === 'plan_committed');
-  const currentPlan = plans.at(-1)?.plan;
   const invocation = request.invocation;
-  const paidIndex = facts.map(value => value.type === 'invocation_reserved' && same(value.invocation, invocation)).lastIndexOf(true);
+  const admitted = readExecution(scope.journal, invocation);
+  if (!admitted.ok) return admitted.kind === 'conflict' || admitted.kind === 'unknown'
+    ? {ok:false,kind:'conflict',detail:'Unpaid, stale, settled or fenced attempt'} : admitted;
+  const { launch, plan: currentPlan } = admitted.value;
   const ids = (values: readonly string[]) => [...values].sort();
   if (!launch || !currentPlan || !same(currentPlan, request.plan)
     || launch.run !== request.address.run || request.address.run !== scope.layout.location.run
@@ -46,18 +41,11 @@ export async function runAttempt(request: AttemptRequest, context: ExecutionCont
     || !same(ids(request.context.criterionIds), ids(request.brief.declaration.criteria.map(value => value.id)))
     || !same(ids(request.context.resultIds), ids(request.brief.declaration.results.map(value => value.id)))
     || request.context.allowBlocked !== request.brief.declaration.allowBlocked
-    || invocation.charge === 'command' || !same(invocation.address, { kind: 'stage', ...request.address })
-    || facts.filter(value => value.type === 'invocation_reserved' && same(value.invocation, invocation)).length !== 1
-    || !same(facts.filter(value => value.type === 'invocation_reserved').at(-1)?.invocation, invocation)
-    || facts.slice(paidIndex + 1).some(value => value.type === 'ownership' || value.type === 'process')
-    || facts.some(value => value.type === 'attempt_settled' && same(value.receipt.address, request.address))
-    || executionFenced(events.value, paidIndex))
+    || invocation.charge === 'command' || !same(invocation.address, { kind: 'stage', ...request.address }))
     return { ok: false, kind: 'conflict', detail: 'Unpaid, stale, settled or fenced attempt' };
   if (request.guidance?.length && (request.stage.purpose === 'gate' || request.guidance.some(guide =>
-    !facts.slice(0, paidIndex).some(value => value.type === 'control_intent' && value.intent.kind === 'guide'
-      && value.intent.id === guide.intent && value.intent.expectedCursor === guide.cursor
-      && same(value.intent.intervention, guide.intervention))
-    || facts.some(value => value.type === 'attempt_settled' && value.receipt.guidance?.includes(guide.intent)))))
+    !admitted.value.guidance.some(value => value.kind === 'guide' && value.id === guide.intent
+      && value.expectedCursor === guide.cursor && same(value.intervention, guide.intervention)))))
     return { ok: false, kind: 'conflict', detail: 'Uncommitted or consumed guidance' };
   const before = request.before ? { ok: true as const, value: request.before } : await captureTree(scope);
   if (!before.ok) return before;
@@ -69,12 +57,12 @@ export async function runAttempt(request: AttemptRequest, context: ExecutionCont
   const backend: BackendRequest = {
     preferences: preferences.settings, attempt: request.address, role: request.role, input: input.value.input, instruction: input.value.instruction,
     schema: schema.json, project: scope.layout.project, scratch,
-    ...(scope.git ? { git: { ...scope.git, privateDir: resolve(scratch, 'git') } } : {}),
     abort: context.abort, live: request.live
   };
-  const dispatch = await readEvents(scope.journal, 0);
-  if (!dispatch.ok) return dispatch;
-  if (context.abort.aborted || executionFenced(dispatch.value, paidIndex))
+  const dispatch = readExecution(scope.journal, invocation);
+  if (!dispatch.ok) return dispatch.kind === 'conflict' || dispatch.kind === 'unknown'
+    ? {ok:false,kind:'conflict',detail:'Attempt fenced before dispatch'} : dispatch;
+  if (context.abort.aborted)
     return { ok: false, kind: 'conflict', detail: 'Attempt fenced before dispatch' };
   const invoked = await context.adapter.invoke(backend);
   if (!invoked.ok) return invoked;
@@ -84,9 +72,7 @@ export async function runAttempt(request: AttemptRequest, context: ExecutionCont
     const authenticated = await validateRecordRef(scope.journal, ref);
     if (!authenticated.ok) return authenticated;
   }
-  const raw = await validateRecordRef(scope.journal, reply.raw);
-  if (!raw.ok) return raw;
-  const rawBytes = await readEvidence(scope.journal, raw.value);
+  const rawBytes = await readEvidence(scope.journal, reply.raw);
   if (!rawBytes.ok) return rawBytes;
   let envelope: Record<string, unknown>;
   try { envelope = object(JSON.parse(new TextDecoder('utf-8', { fatal: true }).decode(rawBytes.value))); }
@@ -111,9 +97,7 @@ export async function runAttempt(request: AttemptRequest, context: ExecutionCont
   let answer: AttemptReceipt['answer'];
   let ending = reply.ending;
   if (reply.answerBytes !== undefined) {
-    const carrier = await validateRecordRef(scope.journal, reply.answerBytes);
-    if (!carrier.ok) return carrier;
-    const bytes = await readEvidence(scope.journal, carrier.value);
+    const bytes = await readEvidence(scope.journal, reply.answerBytes);
     if (!bytes.ok) return bytes;
     try {
       const parsed = schema.parse(JSON.parse(new TextDecoder('utf-8', { fatal: true }).decode(bytes.value)));
@@ -126,14 +110,14 @@ export async function runAttempt(request: AttemptRequest, context: ExecutionCont
   }
   if (ending === 'delivered' && answer === undefined) {
     if (!reply.answerBytes) { const saved = await refuse({ ok: false, kind: 'invalid', detail: 'Delivered answer requires native answer bytes' }); if (!saved.ok) return saved; }
-    ending = request.stage.purpose === 'plan' ? 'invalid_plan' : 'invalid_answer';
+    ending = 'invalid_answer';
   }
   if (reply.closure !== 'dead' && reply.closure !== 'reused') ending = 'closure_unknown';
   const after = await captureTree(scope);
   if (!after.ok) return after;
   const audit = await putEvidence(scope.journal, new TextEncoder().encode(JSON.stringify({
     address: request.address,
-    invocation, before: before.value, after: after.value, input: input.value.input, ...(input.value.review ? { review: input.value.review } : {}), raw: raw.value,
+    invocation, before: before.value, after: after.value, input: input.value.input, ...(input.value.review ? { review: input.value.review } : {}), raw: reply.raw,
     closure: reply.closure
   })));
   if (!audit.ok) return audit;
@@ -142,7 +126,7 @@ export async function runAttempt(request: AttemptRequest, context: ExecutionCont
       ...(input.value.reusedCommands.length ? {reusedCommands:input.value.reusedCommands} : {}),
       address: request.address, ending, answer, answerRef: reply.answerBytes,
       before: before.value, after: after.value, audit: audit.value, closure: reply.closure, usage: reply.usage,
-      evidence: [input.value.input, raw.value, ...reply.nativeCommands, ...refusals], inputChars: input.value.chars,
+      evidence: [input.value.input, reply.raw, ...reply.nativeCommands, ...refusals], inputChars: input.value.chars,
       ...(reply.resetAt !== undefined ? { resetAt: reply.resetAt } : {}),
       ...(request.guidance ? { guidance: request.guidance.map(guide => guide.intent) } : {})
     }

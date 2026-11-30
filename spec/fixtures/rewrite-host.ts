@@ -47,9 +47,8 @@ export async function fixture(workName = 'work') {
     recordProcess: async (payload: any) => { const events = known(await state.readEvents(journal, 0)); return state.appendEvents(writer,
      events.at(-1)?.seq ?? 0, [payload]); },
   };
-  const invocation = {};
   const launch = async (code: string, options: any = {}) => {
-    const result = await host.launchInvocation(options.context ?? invocation, { argv: [process.execPath, '-e', code, ...(options.args ?? [])], cwd: work,
+    const result = await host.launchInvocation({ argv: [process.execPath, '-e', code, ...(options.args ?? [])], cwd: work,
       env: { PATH: process.env.PATH!, HOME: home, TMPDIR: scratch, ...options.env },
        ...options.program }, ports, options.abort ?? new AbortController().signal, options.io);
     if (!result.ok)
@@ -66,7 +65,7 @@ export async function fixture(workName = 'work') {
   const close = async () => { process.chdir(originalCwd);
    known(await state.reclaimRecordOperations(journal)); known(await state.release(claim)); await rm(base, { recursive: true,
    force: true }); };
-  return { base, work, records, scratch, outside, home, location, journal, writer, ports, invocation, launch, text, evidence, close };
+  return { base, work, records, scratch, outside, home, location, journal, writer, ports, launch, text, evidence, close };
 }
 export const hash = (bytes: Uint8Array) => createHash('sha256').update(bytes).digest('hex');
 

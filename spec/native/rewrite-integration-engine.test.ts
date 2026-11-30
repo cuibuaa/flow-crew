@@ -31,13 +31,7 @@ it.each(['valid', 'candidate-edit'] as const)('P6 fresh final receipts and indep
     ");");
   const commands = [{ id: 'Evaluate', argv: [process.execPath, '-e', evaluate], env: {}, inputs: [], required: true }, { id: 'Unit',
    argv: [process.execPath, '-e', "require('node:fs').writeFileSync('unit.json','verified')"], env: {}, inputs: [], required: true }];
-  const node = (id: string, after: string[] = [], selected: string[] = []) => ({ id, role: 'author', purpose: 'work' as const, after,
-   commands: selected, instruction: 'Explicit finite work',  });
-  const graph = { stages: [node('candidate'), node('report', ['candidate'], ['Evaluate',
-   'Unit']), { id: 'gate', role: 'author',
-   purpose: 'gate' as const, after: ['report'], commands: [],
-    }] };
-  const f = await stateFixture({ commands, results: [{ id: 'delivered', text: 'Delivered' }, { id: 'alternate', text: 'Alternate' }] }, graph);
+  const f = await stateFixture({ commands, results: [{ id: 'delivered', text: 'Delivered' }, { id: 'alternate', text: 'Alternate' }] });
   await f.admit();
   const { ports, seen } = workflowFixture(f);
   const factory = runProcessFactory(f);
@@ -52,13 +46,13 @@ it.each(['valid', 'candidate-edit'] as const)('P6 fresh final receipts and indep
   ports.attempt = async (request) => {
     seen.push(request);
     const before = await f.tree();
-    if (request.stage.id === 'candidate') {
+    if (request.stage.id === 'work') {
       await writeFile(join(f.project, 'candidate.txt'), 'Chosen candidate');
       await writeFile(join(f.project, 'dependency.txt'), 'Measured prerequisite');
       await writeFile(join(f.project, 'tests.txt'), 'Meaningful assertions');
       return { ok: true, value: await receipt(request, before, author) };
     }
-    if (request.stage.id === 'report') {
+    if (request.stage.id === 'repair') {
       const p = await f.projection();
       const measured = JSON.parse(await readFile(join(f.project, 'final.json'), 'utf8'));
       const executions = p.commands.map(c => ({ command: c.command, context: c.key.context, stdout: c.stdout, execution: c.execution }));
@@ -68,6 +62,13 @@ it.each(['valid', 'candidate-edit'] as const)('P6 fresh final receipts and indep
       if (fault === 'candidate-edit')
         await writeFile(join(f.project, 'candidate.txt'), 'Changed after evaluation');
       return { ok: true, value: await receipt(request, before, author) };
+    }
+    if (!reportSnapshots.length) {
+      const answer: StageAnswer = { kind: 'gate', answer: { outcome: 'rejected_repairable', reason: 'Report missing',
+        criteria: { correct: { status: 'fail', evidence: 'REPORT.md is absent', briefQuote: f.brief.declaration.criteria[0].text } },
+        findings: [{ id: 'report', paths: ['REPORT.md'], reason: 'Write a report from the measured receipts',
+          criterionIds: ['correct'], class: 'criterion_unmet', briefQuote: f.brief.declaration.criteria[0].text }], remainingWork: ['Write report'] } };
+      return { ok: true, value: await receipt(request, before, answer) };
     }
     // The doubled independent reviewer owns semantic meaning, using actual stdout/product/report and source bytes.
     const p = await f.projection(), last = p.commands.findLast(c => c.command === 'Evaluate')!;
@@ -97,7 +98,7 @@ it.each(['valid', 'candidate-edit'] as const)('P6 fresh final receipts and indep
     expect(reportSnapshots).toHaveLength(1);
     expect(p.intervals.every(i => i.spentMs !== null)).toBe(true);
     if (fault === 'valid')
-      expect(seen.map(r => r.stage.id)).toEqual(['candidate', 'report', 'gate']);
+      expect(seen.map(r => r.stage.id)).toEqual(['work', 'gate', 'repair', 'gate']);
     if (fault === 'candidate-edit')
       expect(result).toMatchObject({status:'failed',reason:'gate_irreparable'});
   }

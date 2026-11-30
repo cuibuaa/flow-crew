@@ -9,19 +9,13 @@ const emit = event => {
   // Exercise a UTF-8 split as well as JSON-line boundaries on the real host stream.
   process.stdout.write(bytes.subarray(0, 11)); process.stdout.write(bytes.subarray(11));
 };
-let first = true, steered = false;
-lines.on('line', text => {
+lines.on('line', () => {
   if (backend !== 'claude') return;
-  const message = JSON.parse(text);
-  // Like `--replay-user-messages`: the message is echoed once the provider takes it.
-  emit({ type: 'user', message: message.message, parent_tool_use_id: null, isReplay: true });
-  if (!first) { steered = message.message.content === 'Use steered answer'; return; }
-  first = false;
   emit({ type: 'assistant', message: { content: [{ type: 'tool_use', id: 'tool', name: 'Bash', input: { command: 'synthetic secret' } }] } });
   setTimeout(() => {
     emit({ type: 'user', message: { content: [{ type: 'tool_result', tool_use_id: 'tool', content: 'synthetic secret' }] } });
     emit({ type: 'assistant', message: { content: [{ type: 'text', text: '你好 synthetic secret' }] } });
-    emit({ type: 'result', subtype: 'success', is_error: false, structured_output: { answer: steered ? 'steered' : 'initial' } });
+    emit({ type: 'result', subtype: 'success', is_error: false, structured_output: { answer: 'initial' } });
     if (process.env.FINAL_WITHOUT_NEWLINE) finish();
   }, 200);
 });

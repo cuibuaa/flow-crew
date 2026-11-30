@@ -1,3 +1,4 @@
+import { activityRecorder } from '../../dist-rewrite/ops/ports.js';
 import { f, answerReceipt, resetFixture, stage } from './fixtures/rewrite-core.js';
 import { expect, it, vi } from 'vitest';
 import { runWorkflow } from '../../dist-rewrite/core/loop.js';
@@ -5,7 +6,10 @@ import { join } from 'node:path';
 import { endOperation, type Claim } from '../../dist-rewrite/host/process.js';
 import { appendEvents, claim, openWriter, release, putEvidence, readEvents, readAdvisoryActivity } from '../../dist-rewrite/records/state.js';
 import { get } from '../fixtures/rewrite-state.js';
-import { workflowFixture } from '../fixtures/rewrite-workflow.js';
+import { workflowFixture as authoredWorkflow } from '../fixtures/rewrite-workflow.js';
+function workflowFixture(f: Parameters<typeof authoredWorkflow>[0]) {
+  const fixture=authoredWorkflow(f);fixture.ports.recordActivity=activityRecorder(f.journal);return fixture;
+}
 
 it('drives real SQL/content through work, independent review and final publication', async () => {
   const { ports, seen } = workflowFixture(f);
@@ -21,23 +25,6 @@ it('drives real SQL/content through work, independent review and final publicati
   expect(p.intervals.every(i => i.spentMs !== null)).toBe(true);
   expect(p).not.toHaveProperty('activity');
   expect(get(await readEvents(f.journal,0)).some(event=>['command_activity','execution_activity'].includes(event.payload.type))).toBe(false);
-});
-it('returns retained rejection to its repair stage and then the same gate', async () => {
-  const { ports, seen } = workflowFixture(f), native = ports.attempt;
-  let first = true;
-  ports.attempt = async (request) => {
-    const r = get(await native(request));
-    if (request.stage.purpose !== 'gate' || !first)
-      return { ok: true, value: r };
-    first = false;
-    const answer = { kind: 'gate' as const, answer: { outcome: 'rejected_repairable' as const, reason: 'Repair the delivery',
-     criteria: { correct: { status: 'fail' as const, evidence: 'Needs repair', briefQuote: 'Deliver reviewed work' } }, findings: [{ id: 'finding', paths: [], reason: 'Correctness',
-     criterionIds: ['correct'], class: 'criterion_unmet' as const, briefQuote: 'Deliver reviewed work' }], remainingWork: ['Repair'] } };
-    return { ok: true, value: { ...r, answer, answerRef: get(await putEvidence(f.journal, Buffer.from(JSON.stringify(answer)))) } };
-  };
-  expect(get(await runWorkflow({ writer: f.execution, scope: f.scope, ports, abort: new AbortController().signal })).status).toBe('complete');
-  expect(seen.map(r => r.stage.id)).toEqual(['work', 'gate', 'repair', 'gate']);
-  expect((await f.projection()).transitions.map(t => t.outcome)).toEqual(['rejected_repairable', 'accepted']);
 });
 it('retains late raw answer after real cancel without releasing dependencies', async () => {
   const { ports } = workflowFixture(f), native = ports.attempt;
@@ -88,15 +75,17 @@ it('does not dispatch through an actual unresolved command reservation', async (
    ok: false, kind: 'unknown' });
   expect(seen).toEqual([]);
 });
-it('runs required commands omitted by the planner inside the delivery gate phase', async () => {
+it('runs required commands required by the brief inside the delivery gate phase', async () => {
   await resetFixture({ commands: [{ id: 'Check', argv: ['fixture'], env: {}, inputs: [], required: true }] });
   const { ports, seen } = workflowFixture(f);
+  const command=ports.command;
+  ports.command=request=>{expect(request).not.toHaveProperty('againstBase');return command(request);};
   expect(get(await runWorkflow({ writer: f.execution, scope: f.scope, ports, abort: new AbortController().signal }))).toMatchObject({
    status: 'complete', reason: 'completed' });
   const p = await f.projection();
   expect(p.commands.map(receipt => receipt.command)).toEqual(['Check']);
   expect(p.reservations[0]).toMatchObject({state:'committed',invocation:{address:{kind:'stage',...p.attempts.at(-1)!.address}}});
-  expect(p.plan.plan.stages.find(stage => stage.id === p.attempts.at(-1)!.address.stage)?.commands).toEqual([]);
+  expect(p.plan.plan.stages.find(stage => stage.id === p.attempts.at(-1)!.address.stage)?.commands).toEqual(['Check']);
   expect(seen.filter(r => r.stage.purpose === 'gate')).toHaveLength(1);
   expect(p.backstop.failureSuffix).toBe(0);
 });
@@ -122,78 +111,33 @@ async function observed(probe:()=>Promise<boolean>, fact='live consumer') {
   for(let i=0;i<2000;i++) {if(await probe()) return;await new Promise(resolve=>setTimeout(resolve,1));}
   throw new Error(`Observation did not reach ${fact}`);
 }
-it('steers an accepted guide into the running author and publishes tool progress before exit',async()=>{
+it('queues guides accepted during an author until its next invocation, pending until its receipt',async()=>{
   vi.useFakeTimers({toFake:['setInterval','clearInterval']});
   try {
     const {ports,seen}=workflowFixture(f),native=ports.attempt;
-    let correction='';
+    let first=true;
     ports.attempt=async request=>{
-      if(request.stage.purpose !== 'gate') {
-        request.live!.onLive!({steer:async text=>{correction+=(correction ? '; ' : '')+text;return 'delivered';}});
+      expect(request.live?.onLive).toBeUndefined();
+      if(first) {
+        first=false;
         request.live!.onActivity!({kind:'tool-start',at:ports.now().at,tool:'Bash',summary:'npm test'});
         await acceptGuide();await acceptGuide('NextGuide','Keep the exact API');
         await vi.advanceTimersByTimeAsync(5000);
-        await observed(async()=>correction === 'Answer with the operator correction; Keep the exact API','native guide delivery');
-        expect((await f.projection()).guideDeliveries).toEqual([]);
+        expect(get(await ports.publishStatus(ports.now(),0)).guidance).toEqual([
+          {guide:'Guide',state:'pending'},{guide:'NextGuide',state:'pending'}]);
+        expect(request.guidance).toBeUndefined();
         await observed(async()=>!!get(await ports.publishStatus(ports.now(),0)).activity?.some(item=>item.state === 'current' && item.summary === 'npm test'),'activity before author exit');
-        expect(correction).toBe('Answer with the operator correction; Keep the exact API');
-      }
-      const receipt=get(await native(request));
-      return {ok:true,value:request.stage.purpose === 'gate' ? receipt : await answerReceipt(receipt,{kind:'work',answer:{
-        status:'delivered',summary:correction,caveats:[],remainingWork:[],blocks:null}})};
-    };
-    expect(get(await runWorkflow({writer:f.execution,scope:f.scope,ports,abort:new AbortController().signal})).status).toBe('complete');
-    expect(seen.map(r=>r.stage.id)).toEqual(['work','gate']);
-    const p=await f.projection();
-    expect(p.attempts[0].answer).toMatchObject({answer:{summary:'Answer with the operator correction; Keep the exact API'}});
-    expect(p.attempts[0].guidance).toEqual(['Guide','NextGuide']);
-    expect(get(await readEvents(f.journal,0)).some(event=>event.payload.type === 'guide_delivered')).toBe(false);
-    expect(p.guideDeliveries).toEqual([{guide:'Guide',invocation:p.attempts[0].address},{guide:'NextGuide',invocation:p.attempts[0].address}]);
-    expect(get(await ports.publishStatus(ports.now(),0)).guidance).toMatchObject([{guide:'Guide',state:'delivered',invocation:p.attempts[0].address},{guide:'NextGuide',state:'delivered',invocation:p.attempts[0].address}]);
-    expect(seen.filter(r=>r.stage.purpose === 'gate').every(r=>!r.guidance?.length)).toBe(true);
-  } finally {vi.useRealTimers();}
-});
-it.each(['refused','ended'] as const)('keeps %s steering pending for the author continuation input',async outcome=>{
-  vi.useFakeTimers({toFake:['setInterval','clearInterval']});
-  try {
-    const {ports,seen}=workflowFixture(f),native=ports.attempt;let offered=0;
-    ports.attempt=async request=>{
-      if(request.stage.id === 'work' && !offered) {
-        request.live!.onLive!({steer:async()=>{offered++;return offered === 1 ? 'delivered' : outcome;}});
-        await acceptGuide('LiveGuide');
-        await acceptGuide();await vi.advanceTimersByTimeAsync(5000);await observed(async()=>offered === 2);
-        expect((await f.projection()).guideDeliveries).toEqual([]);
       }
       return native(request);
     };
     expect(get(await runWorkflow({writer:f.execution,scope:f.scope,ports,abort:new AbortController().signal})).status).toBe('complete');
     expect(seen.map(r=>r.stage.id)).toEqual(['work','work','gate']);
-    expect(seen[1].guidance?.map(g=>g.intent)).toEqual(['Guide']);
-    expect((await f.projection()).guideDeliveries).toEqual([{guide:'LiveGuide',invocation:seen[0].address},{guide:'Guide',invocation:seen[1].address}]);
-  } finally {vi.useRealTimers();}
-});
-it('retains the returned receipt and acknowledged guidance when a later live steer throws',async()=>{
-  vi.useFakeTimers({toFake:['setInterval','clearInterval']});
-  try {
-    const {ports,seen}=workflowFixture(f),native=ports.attempt;let offers=0;
-    ports.attempt=async request=>{
-      request.live!.onLive!({steer:async()=>{
-        if(++offers === 1) return 'delivered';
-        throw Error('Authored native steer failure');
-      }});
-      await acceptGuide('Delivered');await acceptGuide('Pending');
-      await vi.advanceTimersByTimeAsync(5000);await observed(async()=>offers === 2);
-      return native(request);
-    };
-    expect(await runWorkflow({writer:f.execution,scope:f.scope,ports,abort:new AbortController().signal}))
-      .toMatchObject({ok:false,kind:'unknown',detail:'Authored native steer failure'});
-    expect(seen).toHaveLength(1);
+    expect(seen[1].guidance?.map(g=>g.intent)).toEqual(['Guide','NextGuide']);
     const p=await f.projection();
-    expect(p.attempts).toHaveLength(1);
-    expect(p.attempts[0].guidance).toEqual(['Delivered']);
-    expect(get(await ports.publishStatus(ports.now(),0)).guidance).toEqual([
-      {guide:'Delivered',state:'delivered',invocation:p.attempts[0].address},
-      {guide:'Pending',state:'pending'}]);
+    expect(p.guideDeliveries).toEqual([{guide:'Guide',invocation:seen[1].address},{guide:'NextGuide',invocation:seen[1].address}]);
+    expect(get(await ports.publishStatus(ports.now(),0)).guidance).toMatchObject([
+      {guide:'Guide',state:'delivered',invocation:seen[1].address},{guide:'NextGuide',state:'delivered',invocation:seen[1].address}]);
+    expect(seen.filter(r=>r.stage.purpose === 'gate').every(r=>!r.guidance?.length)).toBe(true);
   } finally {vi.useRealTimers();}
 });
 
@@ -315,16 +259,14 @@ it('publication returns a stale writer epoch conflict without retrying or publis
   expect((await f.projection()).conclusion).toBeUndefined();
 });
 
-it('re-delivers a steered guide after its invocation dies before returning a receipt',async()=>{
+it('retains a queued guide after its invocation dies before returning a receipt',async()=>{
   let successor:Claim|undefined;
   vi.useFakeTimers({toFake:['setInterval','clearInterval']});
   try {
-    const first=workflowFixture(f);let offers=0;
+    const first=workflowFixture(f);
     first.ports.attempt=async request=>{
-      request.live!.onLive!({steer:async()=>{offers++;return 'delivered';}});
       await acceptGuide();
       await vi.advanceTimersByTimeAsync(5000);
-      await observed(async()=>offers === 1);
       expect((await f.projection()).guideDeliveries).toEqual([]);
       return {ok:false,kind:'unavailable',detail:'Invocation died before returning its receipt'};
     };

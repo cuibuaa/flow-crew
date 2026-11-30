@@ -53,7 +53,7 @@ try {
     { entry: 'skills', mustContain: ['skills/install.sh', 'skills/ship.md'] },
     { entry: 'examples', mustContain: ['examples/research-instrument.brief.md'] },
     { entry: 'guide', mustContain: ['guide/cli.md'] },
-    { entry: 'config', mustContain: ['config/defaults.yaml', 'config/runtime.json'] },
+    { entry: 'config', mustContain: ['config/runtime.json'] },
     { entry: 'dist-rewrite', mustContain: ['dist-rewrite/flowcrew-session.mjs'] },
     { entry: 'dist-monitor', mustContain: ['dist-monitor/rewrite-monitor/server.js'] },
     { entry: 'README.md', mustContain: ['README.md'] },

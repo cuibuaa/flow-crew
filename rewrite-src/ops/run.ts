@@ -1,23 +1,23 @@
 import { putEvidence } from '../records/state.js';
 import { reconcileRun, attendRun } from './reconcile.js';
 import { protectedStatePaths } from '../records/state.js';
-import { claim, release, workAdmission, nextLifecycle, isFinal, acceptsGuidance, pendingReceipts, reservationOpen } from '../records/state.js';
-import { gitAuthority } from '../records/content.js';
+import { claim, release, workAdmission, nextLifecycle, isFinal, acceptsGuidance, pendingReceipts, attemptOpen, readRunAuthority, readIntent } from '../records/state.js';
 import { resolve, join, dirname } from 'node:path';
 import { isDeepStrictEqual } from 'node:util';
-import type { JournalPayload, RunProjection, OwnedProgram } from '../contract/runtime.js';
+import type { RunProjection, OwnedProgram } from '../contract/runtime.js';
 import { idSchema } from '../contract/brief.js';
 import { observeRun, startRun, isUnconfirmedClosure, type Claim } from '../host/process.js';
-import { openJournal, openWriter, readEvents, appendEvents } from '../records/state.js';
-import { readProjection, recordHeldBytes } from '../records/state.js';
+import { openJournal, openWriter, appendEvents } from '../records/state.js';
+import { readProjection } from '../records/state.js';
 import { validateRecordRef } from '../records/evidence.js';
 import { validateRecordLayout } from '../records/content.js';
 import { frozenInputsMatch, hashInputs, readCheckpoint, materializeCheckpoint, captureTree } from '../records/content.js';
-import { randomUUID } from 'node:crypto';
-import { parsePlan, type AdmittedPlan } from '../contract/plan.js';
-import { admitLaunch, admitPlan } from '../core/admission.js';
+import { type AdmittedPlan } from '../contract/plan.js';
+import { admitLaunch } from '../core/admission.js';
 import { reconstructBackstop } from '../core/retry.js';
 import { runWorkflow } from '../core/loop.js';
+import { settle } from '../core/settlement.js';
+import { commitDecision } from '../core/commit.js';
 import { publishRunStatus } from './status.js';
 import type { Result } from '../contract/brief.js';
 import { parseControlIntent, parseOperation, parseRunObservation, type Conclusion, type ControlIntent, type Launch, type Operation,
@@ -53,42 +53,39 @@ export async function operateRun(request: RunOperationRequest, services: RunServ
   if (location.run !== intent.run || !idSchema.safeParse(location.run).success) return refusal('invalid', 'Run address mismatch');
   return underControl(location, intent.unit, async ({ journal, writer, claims }) => {
     const process = services.process(writer);
-    const events = await readEvents(journal, 0);
-    if (!events.ok) return events;
-    const existing = events.value.find(event => event.payload.type === 'control_intent' && event.payload.intent.id === intent.id);
-    if (existing?.payload.type === 'control_intent' && !isDeepStrictEqual(existing.payload.intent, intent))
-      return refusal('conflict', 'Intent id reused with different fields');
-    if (existing?.payload.type === 'control_intent' && intent.kind !== 'cancel') {
-      const settled = [...events.value].reverse().find(event => event.payload.type === 'control_settled' &&
-        event.payload.operation.intent.id === intent.id);
-      const published = await refresh(location, writer);
-      void published;
-      if (settled?.payload.type === 'control_settled') return { ok: true, value: settled.payload.operation };
+    const current = await readProjection(journal);
+    if (!current.ok) return current;
+    let projection = current.value;
+    const recordedIntent = readIntent(journal, intent.id); if (!recordedIntent.ok) return recordedIntent;
+    const existing = recordedIntent.value.intent;
+    const intentSeq = recordedIntent.value.seq!;
+    if (existing && !isDeepStrictEqual(existing, intent)) return refusal('conflict', 'Intent id reused with different fields');
+    if (existing && intent.kind !== 'cancel') {
+      const settled = projection.operations.findLast(operation => operation.intent.id === intent.id);
+      publishRunStatus(location, new Date().toISOString(), null);
+      if (settled) return { ok: true, value: settled };
       const observed = await observeRun(intent.unit, services.unitContext);
       const reconciled = intent.kind === 'status' || intent.kind === 'guide'
         || ((intent.kind === 'start' || intent.kind === 'resume') && observed.ok && observed.value.state === 'active');
       if (reconciled) {
         const operation = parseOperation({
-          intent, state: 'acknowledged', cursor: existing.seq, observation: observed.ok ? observed.value : null,
+          intent, state: 'acknowledged', cursor: intentSeq, observation: observed.ok ? observed.value : null,
           evidence: observed.ok ? observed.value.evidence : [], detail: 'Reconciled committed intent without repeating unit side effects'
         });
         if (!operation.ok) return operation;
-        const recorded = await appendFresh(writer, [{ type: 'control_settled', operation: operation.value }]);
+        const recorded = await appendEvents(writer, null, [{ type: 'control_settled', operation: operation.value }]);
         if (!recorded.ok) return recorded;
-        const refreshed = await refresh(location, writer);
+        const refreshed = publishRunStatus(location, new Date().toISOString(), null);
         return refreshed.ok ? operation : refreshed;
       }
       return parseOperation({
-        intent, state: 'unknown', cursor: existing.seq, observation: observed.ok ? observed.value : null,
+        intent, state: 'unknown', cursor: intentSeq, observation: observed.ok ? observed.value : null,
         evidence: [], detail: 'Intent committed; side effects require reconciliation'
       });
     }
     // A run is started once: a later start is a conflict, the control for a started run is resume.
-    if (intent.kind === 'start' && events.value.some(event => event.payload.type === 'control_intent' && event.payload.intent.kind === 'start'))
+    if (intent.kind === 'start' && projection.intents.some(item => item.kind === 'start'))
       return refusal('conflict', 'Run already started; use status, resume or cancel');
-    const current = await readProjection(journal);
-    if (!current.ok) return current;
-    let projection = current.value;
     if (!isDeepStrictEqual(projection.launch.unit, intent.unit)) return refusal('conflict', 'Pinned unit mismatch');
     const ended = isFinal(projection.status);
     // The one way a recorded run is launched: `start` is a run's first launch, `resume` a later one, and both answer to the same rules.
@@ -101,16 +98,10 @@ export async function operateRun(request: RunOperationRequest, services: RunServ
         return refusal('conflict', 'The prior activation is still closing; wait for it to finish before resuming');
       if (running.value.state === 'active') return parseOperation({ intent, state: 'acknowledged', cursor: projection.cursor,
         observation: running.value, evidence: running.value.evidence, detail: 'Already running' });
-      const scope = await claimScope(location, projection.launch, { writer, claims }, services);
-      if (!scope.ok) return scope;
-      const inputs = await hashInputs(scope.value);
-      if (!inputs.ok) return inputs;
-      if (!await frozenInputsMatch(journal, projection.brief, inputs.value, projection.launch.setup.inputs)) return refusal('conflict', 'Frozen input identity changed');
       const closed = await reconcileRun(writer, process, services.unitContext, claims, false);
       if (!closed.ok) return closed;
       const reconciled = await readProjection(journal); if (!reconciled.ok) return reconciled;
       projection = reconciled.value;
-      if (projection.checkpoints.at(-1)?.state === 'quarantined') return refusal('conflict', 'Quarantined recovery base');
       const observation = await observeRun(intent.unit, services.unitContext);
       if (!observation.ok) return observation;
       const observationParsed = parseRunObservation(observation.value);
@@ -118,7 +109,6 @@ export async function operateRun(request: RunOperationRequest, services: RunServ
       if (!isDeepStrictEqual(observation.value.unit, intent.unit)) return refusal('conflict', 'Observed unit mismatch');
       if (observation.value.state === 'unknown') return refusal('unknown', 'Unit state unknown');
     }
-    let replacement: AdmittedPlan | undefined;
     if (intent.kind === 'guide') {
       if (!acceptsGuidance(projection.status, projection.intents.some(item => item.kind === 'cancel')))
         return refusal('conflict', 'Terminal or cancelled runs cannot receive guidance');
@@ -133,40 +123,15 @@ export async function operateRun(request: RunOperationRequest, services: RunServ
         projection = fresh.value;
       }
     }
-    if (intent.kind === 'guide' && intent.intervention.replacement) {
-      if (projection.reservations.some(reservationOpen) || projection.invocations.some(item => item.charge !== 'command' && item.address.kind === 'stage'
-        && !projection.closedInvocations.some(closed => isDeepStrictEqual(closed, item)) && !projection.attempts.some(receipt =>
-          isDeepStrictEqual({ kind: 'stage', ...receipt.address }, item.address)))) return refusal('conflict',
-            'Wait for the current step to finish or for the run to park');
-      const proposed = parsePlan(intent.intervention.replacement.plan, {
-        roleIds: projection.launch.roles.map(item => item.id),
-        commandIds: projection.brief.declaration.commands.map(item => item.id),
-          checkpointIds: projection.checkpoints.filter(item => item.state === 'safe').map(item => item.id),
-        settledStageIds: projection.stageStates.filter(item => item.state === 'settled').map(item => item.stage)
-      });
-      if (!proposed.ok) return proposed;
-      const admitted = await admitPlan(writer.journal, proposed.value, 'revision_' + randomUUID(), projection, undefined, intent);
-      if (!admitted.ok) return admitted;
-      replacement = admitted.value;
-    }
-    // The original pre-admission boundary stays in the intent; CAS uses refreshed journal facts.
-    const appended = existing ? { ok: true as const, value: existing.seq } : await appendEvents(writer, replacement ? projection.cursor : null, [{ type: 'control_intent', intent }, ...(replacement ? [{ type: 'plan_committed' as const,
-      plan: replacement }] : [])]);
+    // The original pre-admission boundary stays in the intent.
+    const appended = existing ? { ok: true as const, value: intentSeq } : await appendEvents(writer, null, [{ type: 'control_intent', intent }]);
     if (!appended.ok) return appended;
-    const firstRefresh = await refresh(location, writer);
-    void firstRefresh;
+    publishRunStatus(location, new Date().toISOString(), null);
     let observation: Operation['observation'] = null;
     let state: Operation['state'] = 'acknowledged';
     let detail = 'Intent committed';
     let hostFailure: unknown;
     if (intent.kind === 'start' || intent.kind === 'resume' || intent.kind === 'cancel') {
-      if (intent.kind === 'start' || intent.kind === 'resume') {
-        for (let index = claims.length - 1; index >= 0; index--) if (claims[index].resource === resolve(projection.launch.project)) {
-          const handed = await release(claims[index]);
-          if (!handed.ok) return handed;
-          claims.splice(index, 1);
-        }
-      }
       // Stopping authorizes no new execution; an open active interval must not prevent cancellation.
       const host = intent.kind === 'cancel'
         ? await reconcileRun(writer, process, services.unitContext, claims, true)
@@ -189,11 +154,10 @@ export async function operateRun(request: RunOperationRequest, services: RunServ
     const operation = parseOperation({ intent, state, cursor: appended.value, observation, evidence: observation?.evidence ?? [], detail });
     if (!operation.ok) return operation;
     const attended = await attendRun(writer, hostFailure); if (!attended.ok) return attended;
-    const settled = await appendFresh(writer, [...(observation ? [{ type: 'run_observed' as const, observation }] : []), {
+    const settled = await appendEvents(writer, null, [...(observation ? [{ type: 'run_observed' as const, observation }] : []), {
       type: 'control_settled', operation: operation.value }]);
     if (!settled.ok) return settled;
-    const published = await refresh(location, writer);
-    void published;
+    publishRunStatus(location, new Date().toISOString(), null);
     return operation;
   });
 }
@@ -254,8 +218,7 @@ export async function runUnitEntry(location: RunLocation, unit: RunRef, services
     if (!current.ok) return current;
     const projection = current.value;
     if (!isDeepStrictEqual(unit, projection.launch.unit)) return refusal('conflict', 'Entry pin mismatch');
-    const initial = await publishRunStatus(location, new Date().toISOString(), null);
-    void initial;
+    publishRunStatus(location, new Date().toISOString(), null);
     const admission = workAdmission(projection);
     if (!admission.ok) return admission;
     if (admission.value !== null) return { ok: true, value: admission.value };
@@ -281,23 +244,39 @@ export async function runUnitEntry(location: RunLocation, unit: RunRef, services
     const prepare = async (): Promise<Result<WorkflowRequest>> => {
       const scope = await scopeFor(location, refreshed.value.launch, writer, project.value, services);
       if (!scope.ok) return scope;
-      const checkpoint = refreshed.value.restoring
-        ? refreshed.value.checkpoints.find(item => item.id === refreshed.value.restoring)
-        : refreshed.value.checkpoints.at(-1);
-      const pendingSettlement = pendingReceipts(refreshed.value).length > 0;
-      if (checkpoint && (!pendingSettlement || refreshed.value.restoring)) {
+      let recovery = refreshed.value;
+      const restore = async (): Promise<Result<true>> => {
+        const checkpoint = recovery.restoring ? recovery.checkpoints.find(item => item.id === recovery.restoring) : recovery.checkpoints.at(-1);
+        if (!checkpoint) return { ok: true, value: true };
         if (checkpoint.state !== 'safe') return refusal('conflict', 'Quarantined checkpoint cannot execute');
-        const stored = await readCheckpoint(journal.value, checkpoint.id);
-        if (!stored.ok) return stored;
-        const tree = await captureTree(scope.value);
-        if (!tree.ok) return tree;
-        if (refreshed.value.restoring || tree.value !== stored.value.tree) {
-          const materialized = await materializeCheckpoint(scope.value, writer, stored.value);
-          if (!materialized.ok) return materialized;
-          const published = await refresh(location, writer);
-          void published;
+        const stored = await readCheckpoint(journal.value, checkpoint.id); if (!stored.ok) return stored;
+        const tree = await captureTree(scope.value); if (!tree.ok) return tree;
+        if (recovery.restoring || tree.value !== stored.value.tree) {
+          const materialized = await materializeCheckpoint(scope.value, writer, stored.value); if (!materialized.ok) return materialized;
+          publishRunStatus(location, new Date().toISOString(), null);
+        }
+        return { ok: true, value: true };
+      };
+      if (recovery.restoring) { const restored = await restore(); if (!restored.ok) return restored;
+        const current = await readProjection(journal.value); if (!current.ok) return current; recovery = current.value; }
+      for (const raw of pendingReceipts(recovery)) {
+        if (raw.closure !== 'dead' && !attemptOpen(recovery, raw)) {
+          const retained = await commitDecision(writer, () => ({ ok: true, value: { value: null, records: [{ type: 'attempt_settled', receipt: raw }] } }));
+          if (!retained.ok) return retained;
+          recovery = retained.value.projection;
+        } else {
+          const resumed = await settle(recovery, raw, writer, scope.value); if (!resumed.ok) return resumed;
+          recovery = resumed.value.projection;
         }
       }
+      if (!refreshed.value.restoring || recovery.checkpoints.at(-1)?.id !== refreshed.value.checkpoints.at(-1)?.id) {
+        const restored = await restore(); if (!restored.ok) return restored;
+      }
+      const inputs = await hashInputs(scope.value); if (!inputs.ok) return inputs;
+      const frozen = await frozenInputsMatch(journal.value, recovery.brief, inputs.value, recovery.launch.setup.inputs);
+      if (!frozen.ok) return frozen;
+      if (!frozen.value)
+        return refusal('conflict', 'Frozen input identity changed');
       const ports = services.workflowPorts(scope.value, writer, process, abort);
       return {ok:true,value:{writer,scope:scope.value,ports,abort}};
     };
@@ -336,7 +315,6 @@ async function withClaims<T>(execute: () => Promise<Result<T>>, claims: Claim[],
     const recorded = await attendRun(authority, result, claim); if (!recorded.ok) result = recorded;
   };
   await attend();
-  if (authority?.kind === 'execution') await recordHeldBytes(authority);
   // Keep the journal writer until all other releases can report an unconfirmed closure.
   const ordered = claims.reverse().sort((a, b) => Number(a.owner.authority === authority?.owner.authority)
     - Number(b.owner.authority === authority?.owner.authority));
@@ -348,13 +326,6 @@ async function withClaims<T>(execute: () => Promise<Result<T>>, claims: Claim[],
     storeRoot: dirname(dirname(authority.journal.root)), run: authority.journal.root.split('/').at(-1)! }, new Date().toISOString(), null);
   return result;
 }
-async function appendFresh(writer: Writer, payloads: readonly JournalPayload[]): Promise<Result<number>> {
-  return appendEvents(writer, null, payloads);
-}
-async function refresh(location: RunLocation, writer: Writer): Promise<Result<unknown>> {
-  const projection = await readProjection(writer.journal);
-  return projection.ok ? publishRunStatus(location, new Date().toISOString(), null) : projection;
-}
 async function scopeFor(location: RunLocation, launch: Launch, writer: Writer, projectClaim: Claim,
   services: RunServices): Promise<Result<ContentScope>> {
   const runtimeRoot = dirname(join(resolve(location.storeRoot), launch.runtime.path));
@@ -363,15 +334,12 @@ async function scopeFor(location: RunLocation, launch: Launch, writer: Writer, p
   const layout = await validateRecordLayout({ location, project: launch.project, protectedRoots: [writer.journal.root, runtimeRoot,
     ...protectedStatePaths(location.database)] });
   if (!layout.ok) return layout;
-  const events = await readEvents(writer.journal, 0);
-  if (!events.ok) return events;
-  const authority = events.value.find(event => event.payload.type === 'run_authority')?.payload;
-  if (authority?.type !== 'run_authority') return refusal('invalid', 'Missing prepared run authority');
+  const authority = readRunAuthority(writer.journal); if (!authority.ok) return authority;
   return {
     ok: true, value: {
       journal: writer.journal, layout: layout.value, brief: launch.brief,
-      inputBaseline: launch.setup.inputs, outputBaseline: launch.setup.outputs, projectClaim, git: gitAuthority(location, launch.project),
-        authority: authority.authority
+      inputBaseline: launch.setup.inputs, outputBaseline: launch.setup.outputs, projectClaim,
+        authority: authority.value
     }
   };
 }

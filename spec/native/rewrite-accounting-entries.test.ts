@@ -8,26 +8,20 @@ vi.mock('../../dist-rewrite/host/process.js', async original => ({
   ...await original<typeof import('../../dist-rewrite/host/process.js')>(), observeRun:vi.fn(),
 }));
 
-it.each(['dead','live'] as const)('native unit entry distinguishes a %s predecessor while its own unit is active', async activation => {
+it('native unit entry closes a dead predecessor while its own unit is active', async () => {
   const f = await stateFixture(), worker = get(await host.beginOperation());
   try {
     await f.admit();
     await f.append(f.execution,[{type:'active_time_opened',interval:{id:'Prior',owner:worker.owner,
       openedAt:new Date().toISOString(),spentMs:null}},{type:'stage_settled',stage:'work',state:'running',evidence:[]}]);
-    if (activation === 'dead') get(await host.endOperation(worker.owner));
+    get(await host.endOperation(worker.owner));
     await f.releaseClaims();
     vi.mocked(host.observeRun).mockResolvedValue({ok:true,value:{unit:f.launch.unit,state:'active',owner:null,evidence:[],detail:'New unit activation'}});
     const result = await runUnitEntry(f.location,f.launch.unit,runServices(f),new AbortController().signal);
-    if (activation === 'dead') {
       expect(result,JSON.stringify(result)).toMatchObject({ok:true,value:{status:'complete'}});
       expect((await f.projection()).intervals.find(i => i.id === 'Prior')).toMatchObject({closed:'unmeasured',spentMs:null});
       expect((await f.projection()).obligations).toEqual([]);
-    } else {
-      expect(result).toMatchObject({ok:false,kind:'conflict',detail:'Run owner is live'});
-      expect(host.groupState(worker.owner)).toBe('live');
-      expect((await f.projection()).status).toBe('running');
-      expect((await f.projection()).intervals).toEqual([expect.objectContaining({id:'Prior',spentMs:null})]);
-    }
+
   } finally { get(await host.endOperation(worker.owner)); await f.close(); }
 });
 
@@ -42,8 +36,7 @@ it('public CLI resume re-requests an interrupted required command in the next ga
   const { dirname } = await import('node:path');
   const command = {id:'Check',argv:['nice','-n','19',process.execPath,'-e',
     "require('node:fs').writeFileSync('checked','fresh required execution')"],env:{},inputs:[],required:true};
-  const graph = {stages:[{id:'gate',role:'author',purpose:'gate' as const,after:[],commands:[]}]};
-  const f = await stateFixture({commands:[command]},graph);
+  const f = await stateFixture({commands:[command]});
   try {
     // Real source-built public CLI, immutable run pin and detached supervisor.
     // Its adapter executable is a test-owned protocol fixture, with no provider.
@@ -60,6 +53,7 @@ console.log(JSON.stringify({type:'item.completed',item:{type:'agent_message',tex
 console.log(JSON.stringify({type:'turn.completed'}));
 `,{mode:0o755});
     await f.admit();
+    await f.append(f.execution,[{type:'stage_settled',stage:'work',state:'settled',evidence:[]}]);
     await f.releaseClaims();
     vi.mocked(host.observeRun).mockResolvedValue({ok:true,value:{unit:f.launch.unit,state:'inactive',owner:null,evidence:[],detail:'Closed predecessor'}});
     const services=runServices(f);
@@ -134,17 +128,13 @@ it.each([['unchanged source','nothing',1],['an author change in between','author
   'a newly scheduled command with a passing receipt is not run again on %s',async (_title,between,runs) => {
   const {runWorkflow} = await import('../../dist-rewrite/core/loop.js');
   const {workflowFixture} = await import('../fixtures/rewrite-workflow.js');
-  const {writeFile} = await import('node:fs/promises');
+  const {writeFile,readFile} = await import('node:fs/promises');
+  const {putEvidence} = await import('../../dist-rewrite/records/state.js');
   const {readEvidence} = await import('../../dist-rewrite/records/evidence.js');
   const {runDeclaredCommand} = await import('../../dist-rewrite/exec/command.js');
   const command = {id:'Check',argv:[process.execPath,'-e',
     "process.stdout.write(require('fs').readFileSync(process.argv[1]))",'../host-state'],env:{},inputs:[],required:false};
-  // The synthetic work stage writes a file into the project: that is the author change.
-  const gates = [{id:'progress',role:'author',purpose:'gate' as const,after:between === 'author change' ? ['work'] : [],commands:['Check']},
-    {id:'gate',role:'author',purpose:'gate' as const,after:between === 'author change' ? ['later'] : ['progress'],commands:['Check']}];
-  const graph = {stages:between === 'author change' ? [{id:'work',role:'author',purpose:'work' as const,after:[],instruction:'Work'},gates[0],
-    {id:'later',role:'author',purpose:'work' as const,after:['progress'],instruction:'Later'},gates[1]] : gates};
-  const f = await stateFixture({commands:[command]},graph);
+  const f = await stateFixture({commands:[{...command,required:true}]});
   try {
     await f.admit();
     const {ports} = workflowFixture(f), native = ports.attempt, requests: any[] = [];
@@ -152,9 +142,19 @@ it.each([['unchanged source','nothing',1],['an author change in between','author
     await writeFile(marker,'first host observation');
     ports.command = async request => {requests.push(request);return runDeclaredCommand(request,{
       scope:f.scope,writer:f.execution,process:runServices(f).process(f.execution),abort:new AbortController().signal});};
+    let reviews = 0;
     ports.attempt = async request => {
-      if (request.stage.id === 'later') await writeFile(marker,'second host observation');
-      return native(request);
+      const before = await f.tree();
+      const previous = request.stage.id === 'repair' ? await readFile(join(f.project,'delivery')) : null;
+      const receipt = get(await native(request));
+      if (request.stage.id === 'repair') {
+        if (between === 'nothing') await writeFile(join(f.project,'delivery'),previous!);
+        else await writeFile(marker,'second host observation');
+        return {ok:true,value:{...receipt,before,after:await f.tree()}};
+      }
+      if (request.stage.purpose !== 'gate' || reviews++ !== 0) return {ok:true,value:receipt};
+      const answer={kind:'gate' as const,answer:{outcome:'rejected_repairable' as const,reason:'Exercise the fixed repair return',criteria:{correct:{status:'fail' as const,evidence:'Needs another author visit',briefQuote:'Deliver reviewed work'}},findings:[],remainingWork:['Repair']}};
+      return {ok:true,value:{...receipt,answer,answerRef:get(await putEvidence(f.journal,Buffer.from(JSON.stringify(answer))))}};
     };
     expect(get(await runWorkflow({writer:f.execution,scope:f.scope,ports,abort:new AbortController().signal}))).toMatchObject({status:'complete'});
     expect(requests).toHaveLength(runs);

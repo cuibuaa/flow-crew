@@ -1,15 +1,15 @@
 import { putEvidence } from './state.js';
 import type { RunAuthority, RunLocation } from '../contract/runtime.js';
 import type { AdmittedBrief, Hash, Ref, Result } from '../contract/brief.js';
-import { type GitContext, type AttemptAddress, type Checkpoint, type CheckpointId, type Journal, type OutputReceipt, type Writer } from '../contract/runtime.js';
-import { probeOwner, nativeTool, nativeSpawn, publishNoReplace, type Claim } from '../host/process.js';
+import { type AttemptAddress, type Checkpoint, type CheckpointId, type Journal, type OutputReceipt, type Writer } from '../contract/runtime.js';
+import { inOperation, probeOwner, nativeTool, nativeSpawn, nativeOutput, sourceGit, publishNoReplace, type Claim } from '../host/process.js';
 import { createHash, randomUUID } from 'node:crypto';
 import { lstat, realpath, rm, readdir, readlink, open, appendFile } from 'node:fs/promises';
 import { constants, createReadStream, type PathLike } from 'node:fs';
-import { basename, dirname, isAbsolute, join, resolve, sep } from 'node:path';
+import { basename, dirname, isAbsolute, join, resolve, relative, sep } from 'node:path';
 import { idSchema } from '../contract/brief.js';
-import { recordOperation, readEvents, readProjection, readClosure, appendEvents } from './state.js';
-import { readEvidence, validateRecordRef, evidenceRepository, publishObject, git, syncPath } from './evidence.js';
+import { recordOperation, committedCheckpoint, readProjection, readClosure, appendEvents } from './state.js';
+import { readEvidence, validateRecordRef, evidenceRepository, publishObject, evidenceOid, git, syncPath } from './evidence.js';
 /** Raw file bytes, shared by declared input hashes and import identity. */
 export async function fileHash(path: PathLike): Promise<string> {
   const hash = createHash('sha256');
@@ -47,28 +47,36 @@ export interface ContentScope {
   readonly inputBaseline: readonly Ref[];
   readonly outputBaseline: readonly Ref[];
   readonly projectClaim: Claim;
-  readonly git?: GitContext;
   readonly authority: RunAuthority;
 }
 
 /** The baseline manifest authenticates the declaration path as part of its content identity. */
-async function inputIdentities(journal: Journal, refs: readonly Ref[]): Promise<Map<string, Ref>> {
-  const byPath = new Map<string, Ref>();
+async function baselineManifest(journal: Journal, ref: Ref) {
+  const manifest = decodeJSON(known(await readEvidence(journal, ref))) as { format: string; path: string; snapshot: Snapshot };
+  if (manifest?.format !== 'flowcrew-baseline-v2' || typeof manifest.path !== 'string') fail('invalid', 'Baseline manifest identity mismatch');
+  return { path: manifest.path, snapshot: checkedSnapshot(manifest.snapshot) };
+}
+async function inputIdentities(journal: Journal, refs: readonly Ref[]) {
+  const byPath = new Map<string, { ref: Ref; snapshot: Snapshot }>();
   for (const ref of refs) {
-    const read = await readEvidence(journal, ref);
-    if (!read.ok) continue;
-    let manifest: { format: string; path: string };
-    try { manifest = JSON.parse(Buffer.from(read.value).toString('utf8')); } catch { continue; }
-    if (manifest?.format === 'flowcrew-baseline-v2' && typeof manifest.path === 'string') byPath.set(manifest.path, ref);
+    const manifest = await baselineManifest(journal, ref);
+    byPath.set(manifest.path, { ref, snapshot: manifest.snapshot });
   }
   return byPath;
 }
+function originalInput<T>(byPath: Map<string, T>, path: string): T {
+  const original = byPath.get(path);
+  if (!original) return fail('invalid', 'Missing input baseline for declared path: ' + path);
+  return original;
+}
 /** Compare frozen identities using authenticated paths, independent of either list's order. */
-export async function frozenInputsMatch(journal: Journal, brief: AdmittedBrief, observed: readonly Ref[], baseline: readonly Ref[]): Promise<boolean> {
-  if (!brief.declaration.inputs.some(input => input.frozen)) return true;
-  const current = await inputIdentities(journal, observed), original = await inputIdentities(journal, baseline);
-  return brief.declaration.inputs.every(input => !input.frozen
-    || (original.has(input.path) && current.get(input.path)?.sha256 === original.get(input.path)!.sha256));
+export function frozenInputsMatch(journal: Journal, brief: AdmittedBrief, observed: readonly Ref[], baseline: readonly Ref[]): Promise<Result<boolean>> {
+  return result(async () => {
+    if (!brief.declaration.inputs.some(input => input.frozen)) return true;
+    const current = await inputIdentities(journal, observed), original = await inputIdentities(journal, baseline);
+    return brief.declaration.inputs.every(input => !input.frozen
+      || originalInput(current, input.path).ref.sha256 === originalInput(original, input.path).ref.sha256);
+  });
 }
 
 /**  Narrow frozen-byte audit, including proven restoration. */
@@ -181,15 +189,25 @@ async function canonicalDirectory(path: string): Promise<string> {
   return path;
 }
 
-/** Engine Git metadata has a separate destination; each worker uses independent scratch metadata. */
-export function gitAuthority(location: RunLocation, project: string): GitContext {
-  return {
-    worktree: project, commonDir: evidenceRepository({ root: join(resolve(location.storeRoot), 'runs', location.run), database: location.database }),
-    privateDir: join(resolve(location.storeRoot), 'work', location.run, 'git'), baseCommit: null
-  };
+/** The source's index entries, read once through the single source-read owner; Git's own read-time housekeeping applies. */
+export async function sourceIndex(source: string): Promise<Buffer> {
+  return nativeOutput(await sourceGit(source, ['ls-files', '--stage', '-z'])).catch(error => fail('invalid', String(error)));
 }
+
 /** The native observer's exit codes: 75, content changed while it was read; 76, a declared output among the changed paths. */
-async function nativeContent(journal: Journal, action: 'capture' | 'restore' | 'append' | 'changed' | 'decoded' | 'outputs', root: string, value?: unknown): Promise<Buffer> {
+async function nativeContent(journal: Journal, action: 'capture' | 'restore' | 'append' | 'changed' | 'decoded' | 'membership' | 'products', root: string, value?: unknown): Promise<Buffer> {
+  if (action === 'membership') {
+    try {
+      if ((await nativeOutput(await sourceGit(root, ['rev-parse', '--is-inside-work-tree']))).toString().trim() !== 'true')
+        throw Error('Source is not a work tree');
+    }
+    catch (error) {
+      if (await lstat(join(root, '.git')).then(() => true, () => false)) fail('invalid', String(error));
+      return bytes(null);
+    }
+    const entries = (await sourceIndex(root)).toString('latin1').split('\0').filter(Boolean);
+    return bytes(entries.map(entry => Buffer.from(entry.slice(entry.indexOf('\t') + 1), 'latin1').toString('hex')));
+  }
   const { child, done: closed } = await nativeSpawn([await nativeTool('python3'), '-I', '-S', '-B', '-c', gitContentPython,
   evidenceRepository(journal), action, root, await nativeTool('git')], { env: {} });
   const chunks: Buffer[] = []; let error = '';
@@ -233,9 +251,9 @@ async function input(scope: ContentScope, index: number): Promise<Ref> {
   return known(await putEvidence(scope.journal, bytes({ format: 'flowcrew-baseline-v2', path: declaration.path, snapshot: captured })));
 }
 async function baselineSnapshot(scope: ContentScope, ref: Ref, path: string): Promise<Snapshot> {
-  const parsed = decodeJSON(known(await readEvidence(scope.journal, ref))) as { format: string; path: string; snapshot: unknown };
-  if (parsed?.format !== 'flowcrew-baseline-v2' || parsed.path !== path) fail('invalid', 'Baseline manifest identity mismatch');
-  return checkedSnapshot(parsed.snapshot);
+  const manifest = await baselineManifest(scope.journal, ref);
+  if (manifest.path !== path) fail('invalid', 'Baseline manifest identity mismatch');
+  return manifest.snapshot;
 }
 async function tree(scope: ContentScope): Promise<Tree> {
   known(await validateRecordLayout(scope.layout));
@@ -312,6 +330,42 @@ export { verifyRuntime } from './pin.js';
 
 async function recordedTree(journal: Journal, sha256: Hash): Promise<Tree> {
   return decodeTree(journal, { sha256, path: 'git/objects/' + (await git(journal, ['rev-parse', 'refs/evidence/' + sha256])).toString().trim() });
+}
+
+/** Freeze source-index membership separately from complete observations, using the existing durable Git ref owner. */
+export function captureProductBase(scope: ContentScope, source: string, base: Hash): Promise<Result<true>> {
+  return result(async () => {
+    const tracked = await nativeContent(scope.journal, 'membership', source);
+    const ref = known(await putEvidence(scope.journal, tracked));
+    await publishObject(scope.journal, evidenceOid(ref), 'products/' + base);
+    return true as const;
+  });
+}
+
+/** One product projection. Exact declarations override ignores; raw snapshots and output refs never change meaning. */
+export function selectProducts(journal: Journal, base: Hash | undefined, snapshots: readonly Snapshot[], declared: readonly string[], prefix = '', context?: Snapshot): Promise<Result<Snapshot[]>> {
+  if (!inOperation && !(base === undefined && declared.includes(''))) return recordOperation(journal, 'construct', { module: import.meta.url,
+    method: 'selectProducts', args: [journal, base, snapshots, declared, prefix, context] });
+  return result(async () => {
+    if (base === undefined && declared.includes('')) return [...snapshots];
+    if (!base) return fail('invalid', 'Product selection needs a setup base');
+    const original = projectRoot(await recordedTree(journal, base)).snapshot;
+    const ref = (await git(journal, ['for-each-ref', '--format=%(objectname)', 'refs/products/' + base])).toString().trim();
+    const tracked = ref ? decodeJSON(await git(journal, ['cat-file', 'blob', ref])) : null;
+    // Both sides use current membership, so ignore edits cannot manufacture file changes.
+    const selected = decodeJSON(await nativeContent(journal, 'products', journal.root, { original, snapshots, tracked, declared, prefix, context: context ?? snapshots.at(-1) }));
+    if (!Array.isArray(selected) || selected.length !== snapshots.length) fail('invalid', 'Invalid product selection');
+    const products = (selected as unknown[]).map(checkedSnapshot);
+    for (const snapshot of products) await publishObject(journal, snapshot.tree, 'content/' + snapshot.tree);
+    return products;
+  });
+}
+async function projectProducts(journal: Journal, base: Hash, snapshots: readonly Snapshot[], prefix = '', context?: Snapshot): Promise<Snapshot[]> {
+  const state = known(await readProjection(journal));
+  const project = state.launch.project;
+  const declared = state.launch.brief.declaration.outputs.map(output => resolve(project, output.path))
+    .filter(path => inside(project, path)).map(path => relative(project, path));
+  return known(await selectProducts(journal, base, snapshots, declared, prefix, context));
 }
 
 type Root = Tree['roots'][number];
@@ -397,7 +451,9 @@ export function changeSince(journal: Journal, base: Hash, current: Hash, patchPa
     const { pairs, gone } = pairedRoots(prior, next), project = { root: projectRoot(prior), following: projectRoot(next) };
     const others = pairs.filter(({ root }) => root.path !== PROJECT);
     const diff = ['-c', 'core.quotepath=off', 'diff', '--no-color', '--no-ext-diff'];
-    const trees = [project.root.snapshot.tree, project.following.snapshot.tree];
+    const selected = await projectProducts(journal, base, [project.root.snapshot, project.following.snapshot]);
+    project.root = { ...project.root, snapshot: selected[0] }; project.following = { ...project.following, snapshot: selected[1] };
+    const trees = selected.map(snapshot => snapshot.tree);
     await git(journal, [...diff, '--binary', '--output=' + patchPath, ...trees]);
     const stat = (await git(journal, [...diff, '--stat', ...trees])).toString().trimEnd();
     const recorded = [project, ...others].flatMap(({ root, following }) => recordedDifferences(root, following));
@@ -406,14 +462,14 @@ export function changeSince(journal: Journal, base: Hash, current: Hash, patchPa
     const otherRoots = [...gone, ...others.filter(({ root, following }) => root.snapshot.tree !== following.snapshot.tree
       || recordedDifferences(root, following).length).map(({ root }) => root)].map(root => root.path);
     const baseCommand = `mkdir -p ${shellWord(baseDirectory)} && ${shellWord(await nativeTool('git'))} --git-dir=${shellWord(evidenceRepository(journal))}`
-      + ` archive ${trees[0]} | tar -x -C ${shellWord(baseDirectory)}`;
+      + ` archive ${projectRoot(prior).snapshot.tree} | tar -x -C ${shellWord(baseDirectory)}`;
     return { patch: patchPath, stat, otherRoots, unpatched: recorded.length, baseCommand };
   });
 }
 
 /** Capture settled bytes after closure; the caller commits the checkpoint with settlement. The tree is always read again. Whether the
  * checkpoint is safe is the caller's decision (settlement makes it from its frozen-input audit) and is recorded as given, with the
- * identities of the inputs that audit read. */
+ * identities of the inputs that audit read. Evidence refs must already be authenticated by the settlement caller. */
 export function captureCheckpoint(scope: ContentScope, address: AttemptAddress, parent: CheckpointId | null, state: Checkpoint['state'],
   evidence: readonly Ref[], audited: readonly Ref[]): Promise<Result<Checkpoint>> {
   return result(async () => {
@@ -422,7 +478,6 @@ export function captureCheckpoint(scope: ContentScope, address: AttemptAddress, 
       || !Number.isSafeInteger(address.invocation) || address.invocation < 1 || !['safe', 'quarantined'].includes(state)) fail('invalid',
         'Checkpoint identity mismatch');
     if (parent) known(await readCheckpoint(scope.journal, parent));
-    for (const ref of evidence) known(await readEvidence(scope.journal, ref));
     const manifest = known(await putEvidence(scope.journal, bytes(await tree(scope))));
     return {
       id: 'checkpoint_' + randomUUID().replaceAll('-', ''), address, parent, state, manifest,
@@ -433,18 +488,14 @@ export function captureCheckpoint(scope: ContentScope, address: AttemptAddress, 
 
 
 export function readCheckpoint(journal: Journal, id: CheckpointId): Promise<Result<Checkpoint>> {
-  return result(async () => {
-    const events = known(await readEvents(journal, 0));
-    const matches = events.filter(event => event.payload.type === 'checkpoint' && event.payload.checkpoint.id === id);
-    if (matches.length !== 1) fail(matches.length ? 'invalid' : 'unavailable', 'Checkpoint is not uniquely committed');
-    const payload = matches[0].payload;
-    if (payload.type !== 'checkpoint') return fail('invalid', 'Checkpoint fact mismatch');
-    const checkpoint = payload.checkpoint;
+  return result(async () => (await selectedCheckpoint(journal, id)).checkpoint);
+}
+async function selectedCheckpoint(journal: Journal, id: CheckpointId) {
+    const checkpoint = known(committedCheckpoint(journal, id));
     const manifest = await decodeTree(journal, checkpoint.manifest);
     if (digest(bytes(manifest)) !== checkpoint.tree || checkpoint.tree !== checkpoint.manifest.sha256) fail('invalid', 'Checkpoint tree mismatch');
     for (const ref of [...checkpoint.inputHashes, ...checkpoint.evidence]) known(await validateRecordRef(journal, ref));
-    return checkpoint;
-  });
+    return {checkpoint, manifest};
 }
 
 /** Make the project and every exact output equal one recorded generation and return the tree read last, which authenticates it. Installing
@@ -455,6 +506,10 @@ export function restoreTree(scope: ContentScope, tree: Hash): Promise<Result<Has
   return result(async () => {
     await quiescent(scope);
     const captured = await recordedTree(scope.journal, tree);
+    return restoreCaptured(scope, tree, captured);
+  });
+}
+async function restoreCaptured(scope: ContentScope, tree: Hash, captured: Tree): Promise<Hash> {
     const allowed = scope.authority.outputs.filter(output => output.write === 'exact').map(output => output.absolute);
     let current = known(await captureTree(scope));
     if (current !== tree) {
@@ -464,17 +519,15 @@ export function restoreTree(scope: ContentScope, tree: Hash): Promise<Result<Has
     }
     if (current !== tree) fail('conflict', 'Restored tree failed authentication');
     return current;
-  });
 }
 
 /**  Restore only safe checkpoint bytes under exclusive project claim, retired owners and observed group quiescence, recording materialization. */
 export function materializeCheckpoint(scope: ContentScope, writer: Writer, checkpoint: Checkpoint): Promise<Result<Hash>> {
   return result(async () => {
     await quiescent(scope);
-    const committed = known(await readCheckpoint(scope.journal, checkpoint.id));
+    const {checkpoint: committed, manifest: captured} = await selectedCheckpoint(scope.journal, checkpoint.id);
     if (!same(committed, checkpoint) || checkpoint.state !== 'safe' || checkpoint.brief !== scope.brief.digest
       || writer.journal.root !== scope.journal.root) fail('conflict', 'Checkpoint is not an admitted safe base');
-    const captured = await decodeTree(scope.journal, checkpoint.manifest);
     const allowed = scope.authority.outputs.filter(output => output.write === 'exact').map(output => output.absolute);
     for (const path of allowed) if (scope.layout.protectedRoots.some(root => inside(root, path) || inside(path, root))) fail('invalid',
       'Output overlaps protected records');
@@ -487,8 +540,8 @@ export function materializeCheckpoint(scope: ContentScope, writer: Writer, check
       await baselineSnapshot(scope, ref, output.path);
     }
     // Refresh CAS before any destructive operation; callers must reconcile an unknown append.
-    const events = known(await readEvents(scope.journal, 0));
-    if (events.some(event => event.payload.type === 'control_intent' && event.payload.intent.kind === 'cancel')) fail('conflict',
+    const events = known(await readProjection(scope.journal));
+    if (events.status === 'cancelled') fail('conflict',
       'Cancelled run cannot materialize an execution base');
     // Retain and journal current outputs before replacing any content, so an old base cannot erase later delivery bytes.
     const retained: Ref[] = [];
@@ -500,20 +553,21 @@ export function materializeCheckpoint(scope: ContentScope, writer: Writer, check
         retained.push(known(await putEvidence(scope.journal, bytes({ format: 'flowcrew-output-v2', path: output.path, snapshot: entries }))));
       } catch (error) { if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error; }
     }
-    known(await appendEvents(writer, events.at(-1)?.seq ?? 0, [{
+    known(await appendEvents(writer, events.cursor, [{
       type: 'outputs_preserved', receipt: {
         preserved: false, artifacts: retained, detail: 'Bytes retained before checkpoint materialization; final output obligations remain unchecked.',
       }
     }]));
-    const boundary = known(await readEvents(scope.journal, 0));
-    if (boundary.some(event => event.payload.type === 'control_intent' && event.payload.intent.kind === 'cancel')) fail('conflict',
+    const boundary = known(await readProjection(scope.journal));
+    if (boundary.status === 'cancelled') fail('conflict',
       'Cancelled run cannot materialize an execution base');
-    known(await appendEvents(writer, boundary.at(-1)?.seq ?? 0, [{ type: 'checkpoint_restore_started', checkpoint: checkpoint.id }]));
-    const current = known(await restoreTree(scope, checkpoint.tree));
+    known(await appendEvents(writer, boundary.cursor, [{ type: 'checkpoint_restore_started', checkpoint: checkpoint.id }]));
+    await quiescent(scope);
+    const current = await restoreCaptured(scope, checkpoint.tree, captured);
     const frozen = known(await settleFrozenInputs(scope));
     if (frozen.state !== 'unchanged') fail('conflict', 'Materialized base violates frozen identities');
-    const completion = known(await readEvents(scope.journal, 0));
-    known(await appendEvents(writer, completion.at(-1)?.seq ?? 0, [{ type: 'checkpoint_materialized', checkpoint: checkpoint.id }]));
+    const completion = known(await readProjection(scope.journal));
+    known(await appendEvents(writer, completion.cursor, [{ type: 'checkpoint_materialized', checkpoint: checkpoint.id }]));
     return current;
   });
 }
@@ -525,29 +579,30 @@ export function settleFrozenInputs(scope: ContentScope): Promise<Result<FrozenSe
     let state: FrozenSettlement['state'] = 'unchanged';
     const evidence: Ref[] = [];
     const inputs: Ref[] = [];
-    const baselines = await inputIdentities(scope.journal, scope.inputBaseline);
+    const baselines = scope.brief.declaration.inputs.some(input => input.frozen)
+      ? await inputIdentities(scope.journal, scope.inputBaseline) : new Map();
     for (let index = 0; index < scope.brief.declaration.inputs.length; index++) {
       const declaration = scope.brief.declaration.inputs[index];
-      const baseline = baselines.get(declaration.path);
-      let current: Ref | undefined;
-      try { current = await input(scope, index); } catch (error) { if (!(error instanceof Refusal) &&
-        (error as NodeJS.ErrnoException).code !== 'ENOENT') throw error; }
-      if (!declaration.frozen) { if (current) inputs.push(current); continue; }
-      if (baseline && current?.sha256 === baseline.sha256) { inputs.push(current); continue; }
-      evidence.push(known(await putEvidence(scope.journal, bytes({ input: declaration.id, baseline: baseline ?? null, observed: current ?? null }))));
-      if (!baseline || !inside(scope.layout.project, location(scope, declaration.path))) { state = 'quarantined';
-        if (current) inputs.push(current); continue; }
-      try {
-        const entries = await baselineSnapshot(scope, baseline, declaration.path);
+      const baseline = declaration.frozen ? originalInput(baselines, declaration.path) : baselines.get(declaration.path);
+      const current = await input(scope, index);
+      if (!declaration.frozen) { inputs.push(current); continue; }
+      if (baseline && current.sha256 === baseline.ref.sha256) { inputs.push(current); continue; }
+      evidence.push(known(await putEvidence(scope.journal, bytes({ input: declaration.id, baseline: baseline?.ref ?? null, observed: current }))));
+      if (!inside(scope.layout.project, location(scope, declaration.path))) { state = 'quarantined';
+        inputs.push(current); continue; }
+      const restored = await result(async () => {
+        const entries = baseline!.snapshot;
         const path = location(scope, declaration.path);
         await canonical(dirname(path));
         if (entries.kind !== 'absent') await install(scope.journal, path, entries);
         else { await rm(path, { recursive: true, force: true }); await flushDirectory(dirname(path)); }
-        current = await input(scope, index);
-        if (current.sha256 !== baseline.sha256) fail('invalid', 'Restored input digest mismatch');
-        inputs.push(current);
-        if (state !== 'quarantined') state = 'restored';
-      } catch { state = 'quarantined'; if (current) inputs.push(current); }
+        const observed = await input(scope, index);
+        if (observed.sha256 !== baseline!.ref.sha256) fail('invalid', 'Restored input digest mismatch');
+        return observed;
+      });
+      if (!restored.ok) fail(restored.kind, `${restored.detail}; frozen input ${declaration.id} differs from its baseline; mismatch evidence: ${evidence.at(-1)!.path} (${evidence.at(-1)!.sha256})`);
+      inputs.push(known(restored));
+      if (state !== 'quarantined') state = 'restored';
     }
     return { state, evidence, inputs };
   });
@@ -568,8 +623,27 @@ export function retainOutputs(scope: ContentScope): Promise<Result<OutputReceipt
         artifacts.push(artifact);
       } catch (error) { problems.push('Output preservation failed: ' + output.path + ': ' + String(error)); }
     }
-    return { preserved: problems.length === 0, artifacts, detail: problems.join('\n') };
+    const reviewed = projection.outputs.find(receipt => receipt.disposition === 'reviewed');
+    let disposition: OutputReceipt['disposition'];
+    if (reviewed && projection.launch.setup.tree && !same(reviewed.artifacts, artifacts)) {
+      const current = await snapshot(scope.journal, scope.layout.project);
+      const products = async (refs: readonly Ref[]) => Promise.all(refs.map(async ref => {
+        const output = decodeJSON(known(await readEvidence(scope.journal, ref))) as { path: string; snapshot: Snapshot };
+        return outputProduct(scope.journal, projection.launch.setup.tree, scope.layout.project, current, output);
+      }));
+      disposition = same(await products(reviewed.artifacts), await products(artifacts)) ? 'reviewed' : 'unreviewed';
+    }
+    return { preserved: problems.length === 0, artifacts, detail: problems.join('\n'), ...(disposition ? { disposition } : {}) };
   });
+}
+/** Delivery and disposition use the same projection of a retained output in the final project context. */
+async function outputProduct(journal: Journal, base: Hash | undefined, project: string, current: Snapshot | undefined,
+  output: { path: string; snapshot: Snapshot }): Promise<Snapshot> {
+  const absolute = resolve(project, output.path), observed = checkedSnapshot(output.snapshot);
+  return current && inside(project, absolute)
+    ? (await projectProducts(journal, base!, [observed],
+      relative(project, observed.kind === 'directory' ? absolute : dirname(absolute)), current))[0]
+    : known(await selectProducts(journal, undefined, [observed], ['']))[0];
 }
 /** The caller authenticates the gated checkpoint/tree; this owner checks declared delivery obligations. */
 export async function preserveOutputs(scope: ContentScope, _checkpoint: Checkpoint): Promise<Result<OutputReceipt>> {
@@ -648,39 +722,65 @@ export function materializeDelivery(journal: Journal, artifacts: readonly Ref[],
     await fs.mkdir(staging);
     const outputs: {path: string; snapshot: Snapshot; ref: Ref}[] = [];
     for (const ref of artifacts) outputs.push({...decodeJSON(known(await readEvidence(journal, ref))) as {path: string; snapshot: Snapshot}, ref});
+    const state = known(await readProjection(journal)), project = state.launch.project;
+    const original = base === undefined ? undefined : projectRoot(await recordedTree(journal, base)).snapshot;
+    const current = base === undefined ? undefined : await snapshot(journal, project);
+    const selected = original && current ? await projectProducts(journal, base!, [original, current]) : undefined;
+    const historical = existing && !(await git(journal, ['for-each-ref', '--format=%(objectname)', 'refs/products/' + base])).length;
     const manifest: {path: string; archive: string; ref: Ref}[] = [];
     for (const [index, output] of outputs.entries()) {
       const archive = isAbsolute(output.path) ? join('external', String(index)) : join('project', output.path);
-      manifest.push({path: output.path, archive, ref: output.ref});
+      const old = historical && existing?.outputs.some(entry => entry.path === output.path && same(entry.ref, output.ref));
+      const captured = old ? checkedSnapshot(output.snapshot) : await outputProduct(journal, base, project, current, output);
+      const ref = same(captured, output.snapshot) ? output.ref
+        : known(await putEvidence(journal, bytes({ format: 'flowcrew-output-v2', path: output.path, snapshot: captured })));
+      manifest.push({path: output.path, archive, ref});
       const target = resolve(staging, archive);
       if (!inside(staging, target)) fail('invalid', 'Delivery escapes its destination');
+      if (captured.kind === 'absent') continue;
       await fs.mkdir(dirname(target), { recursive: true });
-      known(await restoreTask(journal, target, checkedSnapshot(output.snapshot)));
+      known(await restoreTask(journal, target, checkedSnapshot(captured)));
     }
     // Keep the original array representation when authenticating a delivery written by an older runtime.
     await fs.writeFile(join(staging, 'manifest.json'), bytes(existing?.legacy ? manifest : { outputs: manifest, acceptedUnmet }), {flag: 'wx', flush: true});
     const patch = join(staging, 'changes.patch');
-    const relative = outputs.filter(output => !isAbsolute(output.path));
-    if (base !== undefined && relative.length) {
-      const before = projectRoot(await recordedTree(journal, base)).snapshot.tree;
-      const after = (await nativeContent(journal, 'outputs', journal.root, relative)).toString().trim();
-      const trees = JSON.parse((await nativeContent(journal, 'decoded', journal.root, [before, after])).toString()) as string[];
-      await git(journal, ['--literal-pathspecs', '-c', 'core.quotepath=off', 'diff', '--no-color', '--no-ext-diff', '--binary', '--output=' + patch,
-        ...trees, '--', ...relative.map(output => output.path)]);
+    const before = original?.tree;
+    if (selected) {
+      const trees = JSON.parse((await nativeContent(journal, 'decoded', journal.root, selected.map(snapshot => snapshot.tree))).toString()) as string[];
+      await git(journal, ['-c', 'core.quotepath=off', 'diff', '--no-color', '--no-ext-diff', '--binary', '--output=' + patch, ...trees]);
     }
-    else await fs.writeFile(patch, relative.length
-      ? '# Base unknown: no relative patch is available. Retained outputs are listed in manifest.json.\n' : '');
+    else await fs.writeFile(patch, '# Base unknown: no project patch is available. Retained outputs are listed in manifest.json.\n');
     await syncPath(patch);
     await syncPath(staging);
     await fs.mkdir(dirname(destination), { recursive: true });
     try {
       await fs.lstat(destination);
       await canonical(destination);
-      if (!same(await snapshot(journal, destination), await snapshot(journal, staging)))
+      const expected = [await snapshot(journal, staging)];
+      if (existing) {
+        if (before !== undefined && current && historical) {
+          const after = current.tree;
+          const trees = JSON.parse((await nativeContent(journal, 'decoded', journal.root, [before, after])).toString()) as string[];
+          await git(journal, ['-c', 'core.quotepath=off', 'diff', '--no-color', '--no-ext-diff', '--binary', '--output=' + patch, ...trees]);
+          expected.push(await snapshot(journal, staging));
+        }
+        // Unacknowledged older deliveries used declared-output patches; authenticate both published representations.
+        const relative = outputs.filter(output => !isAbsolute(output.path));
+        if (before !== undefined && relative.length) {
+          const after = (await snapshot(journal, join(staging, 'project'))).tree;
+          const trees = JSON.parse((await nativeContent(journal, 'decoded', journal.root, [before, after])).toString()) as string[];
+          await git(journal, ['--literal-pathspecs', '-c', 'core.quotepath=off', 'diff', '--no-color', '--no-ext-diff', '--binary', '--output=' + patch,
+            ...trees, '--', ...relative.map(output => output.path)]);
+        } else await fs.writeFile(patch, relative.length
+          ? '# Base unknown: no relative patch is available. Retained outputs are listed in manifest.json.\n' : '');
+        expected.push(await snapshot(journal, staging));
+      }
+      const published = await snapshot(journal, destination);
+      if (!expected.some(candidate => same(published, candidate)))
         fail('conflict', 'Existing delivery differs from preserved bytes');
       await fs.rm(staging, { recursive: true });
     } catch (error) {
-      if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error;
+      if (existing || (error as NodeJS.ErrnoException).code !== 'ENOENT') throw error;
       await publishNoReplace(staging, destination);
     }
     await syncPath(destination);
@@ -869,20 +969,60 @@ elif action==b'restore':
     finally:
         if os.path.exists(staging):shutil.rmtree(staging)
         held.close()
-elif action==b'outputs':
-    with private(True) as quarantine:
-        git(b'read-tree',b'--empty')
-        for output in json.load(sys.stdin):
-            path=os.fsencode(output['path']);value=output['snapshot']
-            parent=path if value['kind']=='directory' else os.path.dirname(path)
-            parent=b'' if parent in (b'',b'.') else mapped(parent)+b'/'
-            rows=[]
-            for row in git(b'ls-tree',b'-r',b'-z',value['tree'].encode()).split(b'\0'):
-                if row:
-                    header,name=row.split(b'\t',1);rows.append(header+b'\t'+parent+name+b'\0')
-            git(b'update-index',b'-z',b'--index-info',data=b''.join(rows))
-        tree=git(b'write-tree').strip();seal(quarantine)
-        print(tree.decode())
+elif action==b'products':
+    value=json.load(sys.stdin)
+    def select(snapshot,tracked,declared,prefix=b'',context=None):
+        with private(True) as directory:
+            work=directory+b'/work';os.mkdir(work);env[b'GIT_WORK_TREE']=work
+            rows=[row.split(b'\t',1) for row in git(b'ls-tree',b'-r',b'-t',b'-z',snapshot['tree'].encode()).split(b'\0') if row]
+            entries=[(header,name) for header,name in rows if header.split()[1]!=b'tree']
+            def full(name):return prefix+b'/'+name if prefix else name
+            declared_dirs={decoded(name) for header,name in rows if header.split()[1]==b'tree' and full(decoded(name)) in declared}
+            names={decoded(name) for header,name in entries}
+            # Git reads only these captured ignore files, never the source's private excludes or host preferences.
+            ignores=[row.split(b'\t',1) for row in git(b'ls-tree',b'-r',b'-z',(context or snapshot)['tree'].encode()).split(b'\0') if row]
+            for header,name in ignores:
+                path=decoded(name)
+                if path.split(b'/')[-1]==b'.gitignore' and header.startswith(b'100'):
+                    target=work+b'/'+path;os.makedirs(os.path.dirname(target),exist_ok=True)
+                    with open(target,'wb') as f:f.write(git(b'cat-file',b'blob',header.split()[2]))
+            directories={bytes.fromhex(name) for name in snapshot['empty']} | declared_dirs
+            for name,mode in snapshot['modes']:
+                path=bytes.fromhex(name)
+                if path not in names:directories.add(path)
+            names.update(directories)
+            names.update(bytes.fromhex(row[0]) for field in ('modes','specials') for row in snapshot[field])
+            for name in directories:
+                try:os.makedirs(work+b'/'+full(name),exist_ok=True)
+                # The final ignore context owns the scratch layout when an earlier directory became a file.
+                except (FileExistsError,NotADirectoryError):pass
+            paths=sorted(full(name) for name in names)
+            r=subprocess.run([git_binary,b'-c',b'core.bare=false',b'-c',b'core.excludesFile=/dev/null',b'check-ignore',b'--no-index',b'--stdin',b'-z'],
+                env=env,cwd=work,input=b'\0'.join(paths)+b'\0' if paths else b'',stdout=subprocess.PIPE,stderr=subprocess.PIPE)
+            if r.returncode not in (0,1):raise RuntimeError(r.stderr.decode('utf8','replace'))
+            ignored={name.rstrip(b'/') for name in r.stdout.split(b'\0') if name}
+            def metadata(name):return full(name)==b'.git' or full(name).startswith(b'.git/')
+            admitted={name for name in names if not metadata(name) and (full(name) not in ignored or full(name) in tracked or full(name) in declared)}
+            def selected(name):return name in admitted or any(child.startswith(name+b'/') for child in admitted)
+            git(b'read-tree',snapshot['tree'].encode())
+            removed=[name for header,name in entries if decoded(name) not in admitted]
+            if removed:git(b'update-index',b'--force-remove',b'-z',b'--stdin',data=b'\0'.join(removed)+b'\0')
+            tree=git(b'write-tree').strip()
+            git(b'hash-object',b'-t',b'tree',b'-w',b'--stdin',data=git(b'cat-file',b'tree',tree))
+            result=dict(snapshot,tree=tree.decode())
+            if metadata(b'' if snapshot['kind']=='directory' else bytes.fromhex(snapshot['leaf'])):
+                result.update(kind='absent',mode=0,leaf='');result.pop('sha256',None)
+            for field in ('modes','empty','specials'):
+                result[field]=[row for row in snapshot[field] if selected(bytes.fromhex(row if field=='empty' else row[0]))]
+            result['empty']=sorted(set(result['empty']) | {name.hex() for name in directories if name in admitted and not any(child.startswith(name+b'/') for child in admitted)})
+            seal(directory)
+            return result,{full(name) for name in admitted}
+    tracked=value['tracked']
+    if tracked is None:_,tracked=select(value['original'],set(),[])
+    else:
+        if not isinstance(tracked,list) or any(not isinstance(name,str) for name in tracked):raise ValueError('Invalid tracked membership')
+        tracked={bytes.fromhex(name) for name in tracked}
+    print(json.dumps([select(snapshot,tracked,[os.fsencode(path) for path in value['declared']],os.fsencode(value['prefix']),value.get('context'))[0] for snapshot in value['snapshots']]))
 elif action==b'decoded':
     def decode_tree(oid):
         rows=[]

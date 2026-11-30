@@ -1,4 +1,4 @@
-import type { Ref } from '../contract/brief.js';
+import type { Ref, Result } from '../contract/brief.js';
 import type { Journal, Role, Usage } from '../contract/runtime.js';
 import { readEvidence } from '../records/evidence.js';
 import { protocolDecoder } from './transport.js';
@@ -9,6 +9,12 @@ const cost = (v: unknown): number | undefined => typeof v === 'number' && Number
 
 /** Project observed native counters, choosing cumulative totals over message deltas. */
 export async function readUsage(journal: Journal, backend: Role['backend'], raw: readonly Ref[]): Promise<Usage> {
+  const selected = raw.filter((ref, i) => raw.findIndex(v => v.path === ref.path && v.sha256 === ref.sha256) === i);
+  return usageFromBytes(backend, raw, await Promise.all(selected.map(ref => readEvidence(journal, ref))));
+}
+
+/** One authenticated retained read feeds both evidence acceptance and the native counter fold. */
+export function usageFromBytes(backend: Role['backend'], raw: readonly Ref[], streams: readonly Result<Uint8Array>[]): Usage {
   type Counters = Omit<Usage, 'raw' | 'state'>;
   const records: Counters[] = [];
   const messages = new Map<string, Counters>();
@@ -26,9 +32,7 @@ export async function readUsage(journal: Journal, backend: Role['backend'], raw:
     return { input: observed.length ? count(observed.reduce((sum, n) => sum + n, 0)) : undefined,
       output: count(u.output_tokens), cached: read };
   };
-  // The caller supplies native stdout refs only; never scrape transcripts or credential homes.
-  for (const ref of raw.filter((ref, i) => raw.findIndex(v => v.path === ref.path && v.sha256 === ref.sha256) === i)) {
-    const bytes = await readEvidence(journal, ref);
+  for (const bytes of streams) {
     if (!bytes.ok) { corrupt = true; continue; }
     const decoder = protocolDecoder(event => {
       if (backend === 'claude' && event.parent_tool_use_id) return;

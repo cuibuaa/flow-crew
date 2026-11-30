@@ -2,16 +2,15 @@ import { randomUUID } from 'node:crypto';
 import { isDeepStrictEqual } from 'node:util';
 import type { DeclaredCommand, Hash, Id } from '../contract/brief.js';
 import type { AttemptAddress, Invocation } from '../contract/runtime.js';
-import { readEvents, intervalOpen, reservationOpen, attemptOpen, pendingReceipts, commandInterrupted, workAdmission, nextLifecycle, pendingGuidance, readProjection, type JournalPayload } from '../records/state.js';
-import type { LiveInvocation } from '../contract/live.js';
+import { readEvents, intervalOpen, reservationOpen, commandInterrupted, workAdmission, nextLifecycle, pendingGuidance, readProjection, type JournalPayload } from '../records/state.js';
 import { authorActivity, quietObservation, type ExecutionActivity } from '../host/process.js';
-import { captureTree, materializeCheckpoint, preserveOutputs, readCheckpoint } from '../records/content.js';
+import { captureTree, preserveOutputs } from '../records/content.js';
 import { readEvidence, decodeRefusal } from '../records/evidence.js';
 import { identifyCommand } from '../exec/command.js';
-import { decideNext, decidePublication, reviewCommandEvidence, selectedCommandIds, stageDepends, commandPause } from './decisions.js';
+import { decideNext, decidePublication, reviewCommandEvidence, selectedCommandIds, commandTarget, stageDepends, commandPause } from './decisions.js';
 import { reserveInvocation, reconstructBackstop, decideRetry, type RetryDecision } from './retry.js';
 import { commitDecision } from './commit.js';
-import { settle, type SettledFacts } from './settlement.js';
+import { settle } from './settlement.js';
 import type { Result } from '../contract/brief.js';
 import { type AttemptReceipt, type AttemptRequest, type CommandReceipt, type Conclusion, type RunProjection, type RunStatusFile, type Writer } from '../contract/runtime.js';
 import type { ContentScope } from '../records/content.js';
@@ -40,7 +39,7 @@ export interface WorkflowRequest {
   readonly abort: AbortSignal;
 }
 
-/** Caller reconciles prior activations before entering this serial loop; open accounting here is live bookkeeping.
+/** Caller settles received results, restores and admits content, and reconciles prior activations before entering this serial loop; open accounting here is live bookkeeping.
  * Drive recovery, observed active time, identified plan/work/gate calls, selected commands, atomic revision/settlement/transition and publication. Close observation intervals before park/exit; publish status after committed batches and while active. Never runs across unresolved owners/reservations; the delivery gate phase includes every required declared command. Returns honest Conclusion or invalid/conflict/unavailable/unknown; status publication failure never rewrites a gate verdict. */
 export async function runWorkflow(request: WorkflowRequest): Promise<Result<Conclusion>> {
   const { writer, scope, ports, abort } = request;
@@ -61,25 +60,10 @@ export async function runWorkflow(request: WorkflowRequest): Promise<Result<Conc
   let timer: ReturnType<typeof setInterval> | undefined;
   let snapshot: Promise<void> | undefined;
   let observationError: unknown;
-  let active: { invocation: Invocation; live?: LiveInvocation; activity: ExecutionActivity; offered: Set<string>; delivered: string[] } | undefined;
+  let active: { invocation: Invocation; activity: ExecutionActivity } | undefined;
   const observe = async () => {
     const current = active;
     if (!current) return;
-    const fresh = await readProjection(writer.journal);
-    if (!fresh.ok) return;
-    if (current.live && current.invocation.address.kind === 'stage' && !abort.aborted && fresh.value.status !== 'cancelled') {
-      for (const guide of pendingGuidance(fresh.value)) {
-        if (guide.kind !== 'guide' || current.offered.has(guide.id)) continue;
-        current.offered.add(guide.id);
-        const bytes = await readEvidence(writer.journal,guide.intervention.content);
-        if (!bytes.ok) continue;
-        // A provider resolves 'delivered' only once it consumed the text, which can take a whole turn: do not hold the
-        // observation tick (status, activity) for it. The provider settles every steer by the end of its invocation.
-        void current.live.steer(new TextDecoder().decode(bytes.value)).then(outcome => {
-          if (outcome === 'delivered') current.delivered.push(guide.id);
-        }, error => { observationError = error; });
-      }
-    }
     const activity = {...current.activity,observation:quietObservation(current.activity,Date.parse(ports.now().at))};
     ports.recordActivity(activity);
   };
@@ -142,16 +126,6 @@ export async function runWorkflow(request: WorkflowRequest): Promise<Result<Conc
     const admission = workAdmission(projection);
     if (!admission.ok) return admission;
     if (admission.value !== null) return { ok: true, value: admission.value };
-    for (const raw of pendingReceipts(projection)) {
-      if (raw.closure !== 'dead' && !attemptOpen(projection, raw)) {
-        const retained = await commit([{type:'attempt_settled',receipt:raw}]);
-        if (!retained.ok) return retained;
-        continue;
-      }
-      const resumed = await settle(projection, raw, writer, scope);
-      if (!resumed.ok) return resumed;
-      projection = resumed.value.projection;
-    }
     if (projection.conclusion?.reason === 'backstop' && projection.status === 'parked') return { ok: true, value: projection.conclusion };
     if (projection.intervals.some(intervalOpen) || projection.reservations.some(reservationOpen)
       || projection.owners.some(item => !isDeepStrictEqual(item.owner, writer.owner) && (item.state === 'live' || item.state === 'unknown'))
@@ -204,7 +178,7 @@ export async function runWorkflow(request: WorkflowRequest): Promise<Result<Conc
     // The tree capture this loop step already holds, if any: set by the restore's authentication, a selection read or a command's after-read,
     // dropped whenever something that can write may have run since. Every other boundary reads the project itself.
     let held: Hash | undefined;
-    const commands = async (declared: readonly DeclaredCommand[], address: Parameters<typeof reserveInvocation>[0]['address'], againstBase = false): Promise<Result<readonly CommandReceipt[] | Conclusion>> => {
+    const commands = async (declared: readonly DeclaredCommand[], address: Parameters<typeof reserveInvocation>[0]['address']): Promise<Result<readonly CommandReceipt[] | Conclusion>> => {
       const receipts: CommandReceipt[] = [];
       for (const command of declared) {
         if (address.kind === 'stage' && commandInterrupted(projection, address, command.id)) continue;
@@ -225,7 +199,7 @@ export async function runWorkflow(request: WorkflowRequest): Promise<Result<Conc
         if (abort.aborted || projection.intents.some(intent => intent.kind === 'cancel'))
           return { ok: true, value: { status: 'cancelled', reason: 'cancelled', detail: 'cancelled' } };
         held = undefined;
-        const measured = await ports.command({ command, key: key.value, reservation: reserved.value.reservation, ...(againstBase ? { againstBase } : {}) });
+        const measured = await ports.command({ command, key: key.value, reservation: reserved.value.reservation });
         if (!measured.ok) { opened = false; await refresh(); return measured; }
         if (!isDeepStrictEqual(measured.value.key, key.value) || measured.value.command !== command.id)
           return { ok: false, kind: 'invalid', detail: 'Command receipt differs from requested identity' };
@@ -282,31 +256,22 @@ export async function runWorkflow(request: WorkflowRequest): Promise<Result<Conc
         const reset = await commit(projection.plan.plan.stages.filter(item=>stageDepends(projection,item.id,stage.id)).map(item=>({type:'stage_settled' as const,stage:item.id,state:'pending' as const,evidence:[]})));
         if (!reset.ok) return reset;
       }
-      if (stage.baseCheckpoint && !continuation) {
-        const base = await readCheckpoint(writer.journal, stage.baseCheckpoint);
-        if (!base.ok) return base;
-        const materialized = await materializeCheckpoint(scope, writer, base.value);
-        if (!materialized.ok) return materialized;
-        held = materialized.value;
-        const restored = await refresh();
-        if (!restored.ok) return restored;
-      }
-      // The target tree is the one just captured (commands may have written); input identities come from the latest checkpoint.
-      const target = (tree: string) => ({tree,inputHashes:projection.checkpoints.at(-1)?.inputHashes ?? []});
       let selectedIds = stage.commands ?? [];
       if (context.final || selectedIds.length) {
         const tree = held ? { ok: true as const, value: held } : await captureTree(scope);
         if (!tree.ok) return tree;
         held = tree.value;
-        selectedIds = await selectedCommandIds(stage, projection, writer.journal, target(tree.value), context.final);
+        const target = await commandTarget(scope, tree.value);
+        if (!target.ok) return target;
+        selectedIds = await selectedCommandIds(stage, projection, writer.journal, target.value, context.final);
       }
       const selected = selectedIds.map(id => projection.brief.declaration.commands.find(command => command.id === id)!);
       if (selected.length) {
-        const measured = await commands(selected, { kind: 'stage', ...address }, context.final);
+        const measured = await commands(selected, { kind: 'stage', ...address });
         if (!measured.ok) return measured;
         if (!Array.isArray(measured.value)) return await finish(measured.value as Conclusion);
       }
-      const charge = guidance.length ? 'continuation' : retry?.stage === stage.id ? retry.charge : stage.purpose === 'plan' ? 'plan' : 'work';
+      const charge = guidance.length ? 'continuation' : retry?.stage === stage.id ? retry.charge : 'work';
       const paid = await reserveInvocation({ address: { kind: 'stage', ...address }, charge, activeInterval: interval }, projection, writer);
       if (!paid.ok) return paid;
       const recorded = await refresh();
@@ -319,7 +284,7 @@ export async function runWorkflow(request: WorkflowRequest): Promise<Result<Conc
       if (!role) return { ok: false, kind: 'invalid', detail: 'Unknown stage role' };
       if (abort.aborted || projection.intents.some(intent => intent.kind === 'cancel'))
         return await finish({ status: 'cancelled', reason: 'cancelled', detail: 'cancelled' });
-      active = {invocation:paid.value.invocation,offered:new Set(guidance.map(guide=>guide.id)),delivered:[],activity:{
+      active = {invocation:paid.value.invocation,activity:{
         invocation:paid.value.invocation,source:stage.purpose === 'gate' ? 'gate' : 'author',stage:stage.id,state:'current',lastEventAt:null,lastTool:null,
         summary:null,toolRunning:false,observation:'unknown'}};
       const current = active;
@@ -329,22 +294,20 @@ export async function runWorkflow(request: WorkflowRequest): Promise<Result<Conc
         const tree = held ? { ok: true as const, value: held } : await captureTree(scope);
         if (!tree.ok) return tree;
         held = tree.value;
-        commandReview = await reviewCommandEvidence(writer.journal, projection, stage, true, target(tree.value));
+        const target = await commandTarget(scope, tree.value);
+        if (!target.ok) return target;
+        commandReview = await reviewCommandEvidence(writer.journal, projection, stage, true, target.value);
       }
       const invoked = await ports.attempt({ ...(held ? {before: held} : {}), ...(commandReview ? {commandReview} : {}), address, brief: projection.brief, plan: projection.plan, stage, role, invocation: paid.value.invocation,
         evidence: [...projection.attempts.flatMap(receipt => [...(receipt.answerRef ? [receipt.answerRef] : []), ...receipt.evidence]),
           ...projection.received.filter(raw => !projection.attempts.some(receipt => isDeepStrictEqual(receipt.address, raw.address)))
             .flatMap(raw => [raw.audit, ...raw.evidence])], context,
-        live:{...(stage.purpose === 'gate' ? {} : {onLive:(live:LiveInvocation)=>{current.live=live;}}),
-          onActivity:event=>{current.activity=authorActivity(current.activity,event);}},
+        live:{onActivity:event=>{current.activity=authorActivity(current.activity,event);}},
         ...(guidance.length ? { guidance: guidance.flatMap(intent => intent.kind === 'guide'
           ? [{ intent: intent.id, cursor: intent.expectedCursor, intervention: intent.intervention }] : []) } : {}) });
       if (invoked.ok) returned={address,receipt:invoked.value};
       if (snapshot) await snapshot;
-      if (returned && current.delivered.length) returned={...returned,receipt:{...returned.receipt,
-        guidance:[...new Set([...(returned.receipt.guidance ?? []),...current.delivered])]}};
       if (observationError) throw observationError;
-      current.live=undefined;
       current.activity={...current.activity,state:'ended',toolRunning:false};
       await observe();
       active=undefined;
@@ -354,15 +317,10 @@ export async function runWorkflow(request: WorkflowRequest): Promise<Result<Conc
       if (!settledSnapshot.ok) return settledSnapshot;
       if (projection.conclusion && nextLifecycle(projection.status, 'run') === null) return await finish(projection.conclusion);
       const receipt = projection.attempts.find(receipt => isDeepStrictEqual(receipt.address, address));
-      const action = settlementAction(settled);
-      if (action === 'park') {
-        return await finish(await attemptConclusion({ status: 'parked', reason: 'recovery_unknown', detail: settled.ok ? 'Settlement unavailable or unknown' : `${settled.kind}: ${settled.detail}` }, receipt ?? invoked.value));
-      }
-      if (!receipt) return { ok: false, kind: 'unknown', detail: 'Settlement receipt unavailable' };
-      if (action === 'isolation_refused') return await finish(await attemptConclusion({ status: 'failed', reason: 'isolation_refused', detail: 'Frozen restoration not proven' }, receipt));
+      if (!receipt && settled.ok) return { ok: false, kind: 'unknown', detail: 'Settlement receipt unavailable' };
       retry = undefined;
-      const decision = decideRetry({ projection, receipt });
-      const stopped = await handleRetry(decision, receipt);
+      const decision = decideRetry({ projection, receipt: receipt ?? invoked.value, settlement: settled });
+      const stopped = await handleRetry(decision, receipt ?? invoked.value);
       if (stopped) return stopped;
     }
   };
@@ -381,15 +339,3 @@ export async function runWorkflow(request: WorkflowRequest): Promise<Result<Conc
   return outcome;
 }
 function newId(): Id { return `r_${randomUUID()}`; }
-
-// Every settlement outcome routes through this closed typed-fact table. Details are evidence only.
-function settlementAction(result: Result<SettledFacts>): 'retry' | 'isolation_refused' | 'park' {
-  type Fact = SettledFacts['frozen']['state'] | 'invalid_answer' | 'invalid_plan' | Extract<Result<never>, { ok: false }>['kind'];
-  const table: Record<Fact, 'retry' | 'isolation_refused' | 'park'> = {
-    unchanged: 'retry', restored: 'retry', quarantined: 'isolation_refused',
-    invalid_answer: 'retry', invalid_plan: 'retry', conflict: 'park', output_changed: 'park', invalid: 'park', unavailable: 'park', unknown: 'park',
-  };
-  const fact: Fact = !result.ok ? result.kind : result.value.frozen.state !== 'unchanged' ? result.value.frozen.state
-    : result.value.receipt.ending === 'invalid_answer' || result.value.receipt.ending === 'invalid_plan' ? result.value.receipt.ending : 'unchanged';
-  return table[fact];
-}

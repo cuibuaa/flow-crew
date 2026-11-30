@@ -2,19 +2,18 @@ import { protectedStatePaths } from '../records/state.js';
 import { putEvidence } from '../records/state.js';
 import { claim, release, recordOperation } from '../records/state.js';
 import * as fs from 'node:fs/promises';
-import { contentIdentity, gitAuthority } from '../records/content.js';
-import { resolve, join, dirname } from 'node:path';
+import { contentIdentity, sourceIndex } from '../records/content.js';
+import { resolve, join, dirname, isAbsolute, sep } from 'node:path';
 import { isDeepStrictEqual } from 'node:util';
 import { parseBrief } from '../contract/brief.js';
-import { admitPreparation } from './preparation.js';
-import type { JournalPayload, Writer } from '../contract/runtime.js';
-import { publishNoReplace, nativeTool, nativeExec, type Claim } from '../host/process.js';
-import { openJournal, openWriter, readEvents, appendEvents } from '../records/state.js';
+import type { Writer } from '../contract/runtime.js';
+import { publishNoReplace, nativeTool, nativeExec, nativeSpawn, nativeOutput, sourceGit, type Claim } from '../host/process.js';
+import { openJournal, openWriter, appendEvents } from '../records/state.js';
 import { validateRecordLayout } from '../records/content.js';
-import { hashInputs, captureTree, type ContentScope } from '../records/content.js';
-import type { Ref, Result } from '../contract/brief.js';
+import { hashInputs, captureTree, captureProductBase, type ContentScope } from '../records/content.js';
+import type { Brief, Ref, Result } from '../contract/brief.js';
 import { parseSetupRequest, parseSetupEvidence, parseRunRef, type RunLocation, type SetupEvidence, type SetupRequest,
-  type RunRef, type RuntimeConfig } from '../contract/runtime.js';
+  type RunRef, type RuntimeConfig, type OutputFact, type Role, type RunAuthority } from '../contract/runtime.js';
 
 /**  Explicit original brief bytes, future-run identity and main-supplied config/environment. */
 export interface SetupContext {
@@ -76,10 +75,9 @@ export async function setup(request: SetupRequest, context: SetupContext): Promi
     const layout = await validateRecordLayout({ location: context.location, project: target,
       protectedRoots: [journal.value.root, runtimeRoot, ...protectedStatePaths(context.location.database)] });
     if (!layout.ok) return layout;
-    const git = gitAuthority(context.location, layout.value.project);
     const scope: ContentScope = {
       journal: journal.value, layout: layout.value, brief: request.brief,
-      inputBaseline: [], outputBaseline: [], projectClaim: project.value, git, authority
+      inputBaseline: [], outputBaseline: [], projectClaim: project.value, authority
     };
     const inputs = await hashInputs(scope);
     if (!inputs.ok) return inputs;
@@ -99,6 +97,8 @@ export async function setup(request: SetupRequest, context: SetupContext): Promi
     // The run's base: what every gate's change view compares with. Captured once, here, after the last write setup makes.
     const baseTree = await captureTree(scope);
     if (!baseTree.ok) return baseTree;
+    const products = await captureProductBase(scope, request.project, baseTree.value);
+    if (!products.ok) return products;
     const baselines = { inputs: inputBaseline, outputs: outputBaseline, tree: baseTree.value };
     const measured = parseSetupEvidence({
       project: request.project, target: request.target, brief: request.brief.digest,
@@ -106,7 +106,7 @@ export async function setup(request: SetupRequest, context: SetupContext): Promi
         interpretation: authority.interpretation
     });
     if (!measured.ok) return measured;
-    const completed = await appendFresh(writer, [{ type: 'run_authority', authority },
+    const completed = await appendEvents(writer, null, [{ type: 'run_authority', authority },
       { type: 'setup_prepared', request, unit: context.unit, baselines, measured: measured.value }]);
     return completed.ok ? measured : completed;
   };
@@ -126,11 +126,6 @@ function refuse(kind: 'invalid' | 'conflict' | 'unavailable' | 'unknown', detail
 function filesystemFailure(error: unknown): Result<never> {
   return refuse((error as NodeJS.ErrnoException).code === 'ENOENT' ? 'unavailable' : 'unknown',
     error instanceof Error ? error.message : String(error));
-}
-async function appendFresh(writer: Writer, payloads: readonly JournalPayload[]): Promise<Result<number>> {
-  const events = await readEvents(writer.journal, 0);
-  if (!events.ok) return events;
-  return appendEvents(writer, events.value.at(-1)?.seq ?? 0, payloads);
 }
 /** Native selective import into fresh private staging. */
 export async function importSource(source: string, target: string, workspace: boolean): Promise<void> {
@@ -156,10 +151,130 @@ export async function importSource(source: string, target: string, workspace: bo
     await nativeExec([await nativeTool('rsync'), ...args, '--', operand, copy], { env: {}, cwd: staging });
     if (await contentIdentity(source, excluded) !== before) throw new Error('Source changed during import');
     if (await contentIdentity(destination, excluded) !== before) throw new Error('Imported copy differs from source');
+    if (workspace && stat.isDirectory()) {
+      const git = await nativeTool('git');
+      const probe = await sourceGit(source, ['rev-parse', '--show-toplevel']);
+      let top = ''; probe.child.stdout.on('data', chunk => top += chunk); probe.child.stderr.resume(); probe.child.stdin.end();
+      if (await probe.done === 0 && top === await fs.realpath(source) + '\n') {
+        const repository = join(staging, 'repository');
+        const run = (args: string[]) => nativeExec([git, ...args], { env: {}, cwd: destination });
+        await nativeOutput(await sourceGit(source, ['clone', '--no-checkout', '--template=', '--dissociate', '--', operand, repository]));
+        await fs.rename(join(repository, '.git'), join(destination, '.git'));
+        await run(['remote', 'remove', 'origin']);
+        await run(['config', 'core.filemode', (await nativeOutput(await sourceGit(source,
+          ['config', '--bool', '--default=true', 'core.filemode']))).toString().trim()]);
+        // Rebuild the index, including staged/conflicted entries, without source index extensions or worktree links.
+        const index = await sourceIndex(source);
+        await nativeOutput(nativeSpawn([git, 'update-index', '-z', '--index-info'], { env: {}, cwd: destination }), index);
+        // Clone omits staged-only objects in shallow sources; transport only missing index objects.
+        const objects = [...new Set(index.toString('latin1').split('\0').filter(Boolean)
+          .map(entry => entry.slice(0, entry.indexOf('\t')).split(' ')).filter(([mode]) => mode !== '160000').map(([, oid]) => oid))];
+        const checked = await nativeOutput(nativeSpawn([git, 'cat-file', '--batch-check'], { env: {}, cwd: destination }),
+          Buffer.from(objects.map(oid => oid + '\n').join('')));
+        const missing = checked.toString().split('\n').filter(line => line.endsWith(' missing')).map(line => line.split(' ')[0]);
+        if (missing.length) {
+          const packed = await sourceGit(source, ['pack-objects', '--stdout']);
+          const imported = nativeSpawn([git, 'index-pack', '--stdin'], { env: {}, cwd: destination });
+          let errors = '';
+          for (const child of [packed.child, imported.child]) {
+            child.stderr.on('data', chunk => errors += chunk); child.stdin.on('error', () => undefined);
+          }
+          packed.child.stdin.end(missing.join('\n') + '\n'); imported.child.stdout.resume();
+          packed.child.stdout.pipe(imported.child.stdin);
+          const exits = await Promise.all([packed.done, imported.done]);
+          if (exits.some(code => code !== 0)) throw Error('Index object import failed: ' + errors);
+        }
+      }
+    }
     await publishNoReplace(destination.replace(/\/$/, ''), target);
   } finally { await fs.rm(staging, { recursive: true, force: true }); }
 }
 
 export async function importTask(source: string, target: string, workspace: boolean): Promise<Result<null>> {
   try { await importSource(source, target, workspace); return { ok: true, value: null }; } catch (error) { return filesystemFailure(error); }
+}
+
+import { fileHash } from '../records/content.js';
+import { preparePolicy } from '../exec/policy.js';
+
+const within = (root: string, path: string) => path === root || path.startsWith(root + sep);
+export async function prospective(path: string): Promise<string> {
+  try { return await fs.realpath(path); }
+  catch (error) { if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error;
+    return join(await prospective(dirname(resolve(path))), resolve(path).slice(dirname(resolve(path)).length + 1)); }
+}
+
+/** Resolve lifecycle roots without writes; admission observes the imported copy later. */
+export async function preparationPaths(paths: { project: string; storeRoot: string; home: string }, run: string): Promise<Result<typeof paths & { target: string }>> {
+  const resolved = { project: await prospective(paths.project), storeRoot: await prospective(paths.storeRoot), home: await prospective(paths.home) };
+  const target = join(resolved.storeRoot, 'work', run, 'project');
+  if (within(resolved.project, target) || within(target, resolved.project)) return { ok: false, kind: 'invalid', detail: 'Source and target overlap' };
+  return { ok: true, value: { ...resolved, target } };
+}
+
+/** The sole declared-input admission, on the completed copy. */
+export async function admitInputs(brief: Brief, source: string): Promise<Result<true>> {
+  for (const input of brief.inputs) {
+    const path = isAbsolute(input.path) ? input.path : resolve(source, input.path), info = await fs.lstat(path);
+    if (info.isSymbolicLink() || (input.kind === 'file' ? !info.isFile() : !info.isDirectory()))
+      throw Error('Declared path kind mismatch or symlink');
+    if (input.sha256 !== undefined && await fileHash(path) !== input.sha256)
+      return { ok: false, kind: 'invalid', detail: 'Declared input hash mismatch' };
+    if (!isAbsolute(input.path) && !within(source, await fs.realpath(path)))
+      return { ok: false, kind: 'invalid', detail: 'Input escapes source' };
+  }
+  return { ok: true, value: true };
+}
+
+/** Decide preparation once on the imported project, before baselines or workload execution. */
+export async function admitPreparation(brief: Brief, configuration: RuntimeConfig, runtime: {
+  source: string; project: string; protectedRoots: readonly string[]; workRoot: string;
+  backend: Role['backend']; environment: Readonly<Record<string, string>>;
+}): Promise<Result<RunAuthority>> {
+  try {
+    runtime = { ...runtime, project: await prospective(runtime.project), source: await fs.realpath(runtime.source),
+      workRoot: await prospective(runtime.workRoot), protectedRoots: await Promise.all(runtime.protectedRoots.map(prospective)) };
+    const { project, source } = runtime;
+    if (!(await fs.lstat(source)).isDirectory()) throw Error('Source is not a directory');
+    // Capture walks every project entry (including ignored files), but never follows symlinks.
+    for (const command of brief.commands) for (const dependency of command.dependsOn ?? []) {
+      let path = source;
+      for (const component of dependency.split('/')) {
+        path = join(path, component);
+        try {
+          if ((await fs.lstat(path)).isSymbolicLink()) return { ok: false, kind: 'invalid',
+            detail: `Command ${command.id} dependsOn ${dependency}: checkpoint trees record symlinks, not their targets` };
+        } catch (error) { if ((error as NodeJS.ErrnoException).code === 'ENOENT') break; throw error; }
+      }
+    }
+    const inputs = await admitInputs(brief, source);
+    if (!inputs.ok) return inputs;
+    const fact = async (path: string): Promise<OutputFact> => {
+      try { const info = await fs.lstat(path);
+        return info.isSymbolicLink() ? 'other' : info.isFile() ? 'file' : info.isDirectory() ? 'directory' : 'other'; }
+      catch (error) { if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error; return 'absent'; }
+    };
+    const facts = await Promise.all(brief.outputs.map(output => fact(resolve(project, output.path))));
+    const parents: { path: string; original: OutputFact; mode: number }[] = [];
+    for (const output of brief.outputs) {
+      let path = dirname(resolve(project, output.path));
+      while (!parents.some(parent => parent.path === path)) {
+        const original = await fact(path);
+        parents.push({ path, original: original === 'directory' || original === 'absent' ? original : 'other', mode: original === 'absent' ? 0 : (await fs.lstat(path)).mode & 0o7777 });
+        if (original !== 'absent') break;
+        path = dirname(path);
+      }
+    }
+    const authority = await preparePolicy(brief, configuration, { ...runtime, project, parents }, facts);
+    if (!authority.ok) return authority;
+    // These destinations are used by engine import/restore/publication; they are not permission grants.
+    for (const root of [project, runtime.workRoot, ...runtime.protectedRoots, ...authority.value.outputs.map(output => output.absolute)])
+      if (!isAbsolute(root) || resolve(root) !== root || await prospective(root) !== root)
+        throw Error('Noncanonical or aliased destination');
+    for (const root of runtime.protectedRoots)
+      if (within(project, root) || within(root, project))
+        return { ok: false, kind: 'conflict', detail: 'Record and project roots overlap' };
+    return authority;
+  } catch (error) { return { ok: false, kind: (error as NodeJS.ErrnoException).code === 'ENOENT' ? 'unavailable' : 'invalid',
+    detail: error instanceof Error ? error.message : String(error) }; }
 }

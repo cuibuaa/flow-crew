@@ -1,22 +1,20 @@
 import { commandContext } from '../exec/policy.js';
-import { mkdir, rm } from 'node:fs/promises';
+import { mkdir } from 'node:fs/promises';
 import { createHash, randomUUID } from 'node:crypto';
 import { resolve } from 'node:path';
 import { idSchema, type DeclaredCommand, type Hash, type Ref, type Result } from '../contract/brief.js';
-import type { BaseRun, CommandExecution, CommandKey, CommandReceipt, Owner, Reservation, Writer, ProcessReceipt } from '../contract/runtime.js';
+import type { CommandExecution, CommandKey, CommandReceipt, Owner, Reservation, Writer, ProcessReceipt } from '../contract/runtime.js';
 import { launchInvocation, type ProcessPorts } from '../host/process.js';
-import { captureGeneration, hashInputs, contentDelta, materializeProject, type ContentScope } from '../records/content.js';
+import { captureGeneration, hashInputs, contentDelta, type ContentScope } from '../records/content.js';
 import { publishedEvidence } from '../records/evidence.js';
-import { readCommand, commitCommand, type JournalPayload } from '../records/state.js';
-import { executionFenced, readEvents } from '../records/state.js';
+import { readCommand, commitCommand } from '../records/state.js';
+import { readExecution } from '../records/state.js';
 
 /** One immutable declaration and run-local invocation reservation. */
 export interface CommandRequest {
   readonly command: DeclaredCommand;
   readonly key: CommandKey;
   readonly reservation: Reservation;
-  /** Classify a failing required command against the base tree. The final gate command phase sets it: publication is decided only there. */
-  readonly againstBase?: boolean;
 }
 /** Execution resources without retry or publication policy. */
 export interface CommandContext {
@@ -89,14 +87,6 @@ export async function runDeclaredCommand(request: CommandRequest, context: Comma
   const invocation = reservation.invocation;
   if (invocation.charge !== 'command' || invocation.address.run !== scope.layout.location.run)
     return { ok: false, kind: 'conflict', detail: 'Invalid command invocation' };
-  const facts = await readEvents(scope.journal, 0);
-  if (!facts.ok) return facts;
-  const reservedIndex = facts.value.map(event => event.payload.type === 'command_reserved'
-    && same(event.payload.reservation, request.reservation)).lastIndexOf(true);
-  if (executionFenced(facts.value, reservedIndex))
-    return { ok: false, kind: 'conflict', detail: 'Command execution fenced' };
-  if (reservedIndex < 0 || facts.value.slice(reservedIndex + 1).some(event => event.payload.type === 'ownership' || event.payload.type === 'process'))
-    return { ok: false, kind: 'unknown', detail: 'Reservation has unresolved process evidence' };
   let scratch: string;
   try {
     if (!request.key.execution) return { ok: false, kind: 'invalid', detail: 'Command reservation lacks effective execution context' };
@@ -106,11 +96,14 @@ export async function runDeclaredCommand(request: CommandRequest, context: Comma
   } catch (error) {
     return { ok: false, kind: (error as NodeJS.ErrnoException).code === 'EEXIST' ? 'conflict' : 'unavailable', detail: String(error) };
   }
-  // Main and base runs belong to one reservation. One callback records its limit once, through the process writer's queue.
+  const dispatch = readExecution(scope.journal, invocation);
+  if (!dispatch.ok) return dispatch.kind === 'conflict'
+    ? {ok:false,kind:'conflict',detail:'Command execution fenced'} : dispatch;
+  // One callback records the reservation's limit once through the process writer's queue.
   let limit: Promise<Result<number>> | undefined;
   const io = { onLimit: () => limit ??= context.process.recordProcess({ type: 'command_limit', key: request.key }) };
   const before = request.key.tree;
-  const measured = await measure(launchInvocation({}, {
+  const measured = await measure(launchInvocation({
     argv: request.command.argv, cwd: scope.layout.project,
     env: request.key.execution!.env, durationMs: request.command.durationMs
   }, context.process, context.abort, io), context);
@@ -121,21 +114,12 @@ export async function runDeclaredCommand(request: CommandRequest, context: Comma
   // observation is a failure of the run, as before.
   const observed = await observeAfter(scope, request.key.generation!);
   if ('ok' in observed) return observed;
-  const main: CommandReceipt = {
+  const receipt: CommandReceipt = {
     key: request.key, command: request.command.id, execution, stdout, stderr,
     before, ...observed,
     spent: { durationMs: measured.value.durationMs }, ...(measured.value.owner ? { owner: measured.value.owner } : {})
   };
-  // A failing required command is classified against the base; a passing one costs nothing extra.
-  // Operational failures on the base, as on the main run, prevent a command receipt.
-  const base = request.againstBase && request.command.required && execution.state === 'complete' && execution.exit !== 0 && !context.abort.aborted
-    ? await runOnBase(request, context, baseTree(facts.value, reservedIndex), io) : undefined;
-  if (base && !base.ok) return base;
-  const receipt: CommandReceipt = base ? { ...main, base: base.value } : main;
-  // Process recording may have advanced the journal; never use the opening writer cursor.
-  const fresh = await readEvents(scope.journal, 0);
-  if (!fresh.ok) return fresh;
-  const committed = await commitCommand(writer, fresh.value.at(-1)?.seq ?? 0, reservation, receipt);
+  const committed = await commitCommand(writer, null, reservation, receipt);
   return !committed.ok ? committed : refusal ?? { ok: true, value: receipt };
 }
 
@@ -177,31 +161,4 @@ async function measure(launched: Promise<Result<ProcessReceipt>>, context: Comma
   if (!streams.ok) return spawned.ok ? streams : { ...streams, detail: `${streams.detail}; launch refused: ${spawned.kind}: ${spawned.detail}` };
   return { ok: true, value: { execution, ...streams.value, durationMs: process?.durationMs ?? 0, ...(process?.owner ? { owner: process.owner } : {}),
     ...(!spawned.ok ? { refusal: spawned } : {}) } };
-}
-
-/** The admitted original: the first tree this run recorded, before any author or command wrote. The search ends at the
- * reservation being executed, whose own `command_reserved` event always matches. */
-function baseTree(facts: readonly { readonly payload: JournalPayload }[], reservedIndex: number): Hash {
-  return facts.slice(0, reservedIndex + 1).map(({ payload }) => payload.type === 'command_reserved' ? payload.reservation.key.tree
-    : payload.type === 'attempt_received' || payload.type === 'attempt_settled' ? payload.receipt.before : undefined).find(tree => tree !== undefined)!;
-}
-
-/** Run the command on a private base copy. Observation/launch failures stay run-level; placement failures describe the base only. */
-async function runOnBase(request: CommandRequest, context: CommandContext, tree: Hash, io: { onLimit: () => Promise<Result<number>> }): Promise<Result<BaseRun>> {
-  const { scope } = context, { command } = request;
-  const execution = commandContext(scope.authority, command, `${request.key.execution!.id}_base`);
-  const project = `${execution.scratch}.tree`;
-  const base = await (async (): Promise<Result<BaseRun>> => {
-    await mkdir(execution.scratch);
-    const placed = await materializeProject(scope.journal, tree, project);
-    if (!placed.ok) return { ok: true, value: { tree, ok: false, kind: 'not_placed', detail: `${placed.kind}: ${placed.detail}` } };
-    const measured = await measure(launchInvocation({}, { argv: command.argv, cwd: project, env: execution.env,
-      durationMs: command.durationMs }, context.process, context.abort, io), context);
-    if (!measured.ok) return measured;
-    const { execution: ended, stdout, stderr, durationMs, refusal } = measured.value;
-    return { ok: true, value: { tree, ok: true, execution: ended, stdout, stderr, spent: { durationMs }, ...(refusal ? { refusal: { kind: refusal.kind, detail: refusal.detail } } : {}) } };
-  })().catch((error: unknown): Result<BaseRun> => ({ ok: true, value: { tree, ok: false, kind: 'threw', detail: String(error) } }));
-  const left = await rm(project, { recursive: true, force: true }).then(() => undefined, (error: unknown) => `copy not removed: ${String(error)}`);
-  return left ? base.ok ? { ok: true, value: { ...base.value, detail: [base.value.detail, left].filter(Boolean).join('; ') } }
-    : { ...base, detail: `${base.detail}; ${left}` } : base;
 }

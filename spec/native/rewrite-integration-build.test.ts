@@ -9,7 +9,7 @@ import { stateFixture, get } from '../fixtures/rewrite-state.js';
 import { workflowFixture, attemptAudit } from '../fixtures/rewrite-workflow.js';
 import { runServices } from '../fixtures/rewrite-run-services.js';
 
-it('P6 preparation -> build -> verification effects retain source-valid evidence through report assembly', async () => {
+it('fixed-workflow verification retains the install, build and test effects', async () => {
   const commands = [
     { id: 'Install', argv: [process.execPath, '-e',
      "const fs=require('node:fs');fs.mkdirSync('deps',{recursive:true});fs.writeFileSync('deps/library','installed')"], env: {}, inputs: [], required: true },
@@ -18,10 +18,7 @@ it('P6 preparation -> build -> verification effects retain source-valid evidence
     { id: 'Verify', argv: [process.execPath, '-e', ("const fs=require('node:fs');if(fs.readFileSync('bundle','utf8')!=='installed " +
           "built')process.exit(1);fs.writeFileSync('verification','passed')")], env: {}, inputs: [], required: true },
   ];
-  const graph = { stages: [{ id: 'source', role: 'author', purpose: 'work', after: [],
-   instruction: 'Implement' }, { id: 'report', role: 'author', purpose: 'work', after: ['source'], commands: ['Install', 'Build',
-   'Verify'], instruction: 'Assemble report' }, { id: 'gate', role: 'author', purpose: 'gate', after: ['report'], commands: [] }] };
-  const f = await stateFixture({ commands }, graph as any);
+  const f = await stateFixture({ commands });
   await f.admit();
   const { ports, seen } = workflowFixture(f);
   ports.command = request => runDeclaredCommand(request, { scope: f.scope, writer: f.execution, process: runServices(f).process(f.execution),
@@ -30,11 +27,11 @@ it('P6 preparation -> build -> verification effects retain source-valid evidence
     seen.push(request);
     const before = await f.tree();
     let answer: StageAnswer;
-    if (request.stage.id === 'source') {
+    if (request.stage.id === 'work') {
       await writeFile(join(f.project, 'source'), 'Implementation');
       await writeFile(join(f.project, 'package.json'), '{}');
     }
-    if (request.stage.id === 'report')
+    if (request.stage.id === 'work')
       await writeFile(join(f.project, 'REPORT.md'), 'Report assembled after all actual build and test effects');
     if (request.stage.purpose === 'gate') {
       answer = { kind: 'gate', answer: { outcome: 'accepted', reason: 'Complete direct-zero chain and final source', criteria: {
@@ -49,8 +46,8 @@ it('P6 preparation -> build -> verification effects retain source-valid evidence
   };
   try {
     expect(get(await runWorkflow({ writer: f.execution, scope: f.scope, ports, abort: new AbortController().signal }))).toMatchObject({status:'complete',reason:'completed'});
-    expect((await f.projection()).commands.map(c => c.command)).toEqual(['Install', 'Build', 'Verify', 'Install', 'Build', 'Verify']);
-    expect(seen.map(r => r.stage.id)).toEqual(['source', 'report', 'gate']);
+    expect((await f.projection()).commands.map(c => c.command)).toEqual(['Install', 'Build', 'Verify']);
+    expect(seen.map(r => r.stage.id)).toEqual(['work', 'gate']);
   }
   finally {
     await f.close();

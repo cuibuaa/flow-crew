@@ -1,9 +1,9 @@
+import { get, sqlFixture as stateFixture, type SqlFixture as StateFixture } from "./fixtures/rewrite-sql.js";
 import { afterEach, beforeEach, expect, it } from 'vitest';
-import { appendEvents, readEvents, readProjection } from "../../dist-rewrite/records/state.js";
-import type { JournalPayload } from "../../dist-rewrite/contract/runtime.js";
-import { get, stateFixture, type StateFixture } from "../fixtures/rewrite-state.js";
+import { appendEvents, readEvents, readProjection } from "../dist-rewrite/records/state.js";
+import type { JournalPayload } from "../dist-rewrite/contract/runtime.js";
 let f: StateFixture;
-beforeEach(async () => { f = await stateFixture(); });
+beforeEach(async () => { f = await stateFixture(); f.launch = {...f.launch,setup:{...f.launch.setup,tree:'d'.repeat(64)}}; });
 afterEach(async () => { await f.close(); });
 it.each(['target', 'brief', 'unit', 'inputs'] as const)('retains the specific admission/setup refusal on changed %s facts',
  async (field) => {

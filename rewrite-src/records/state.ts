@@ -1,3 +1,4 @@
+import {planGraph} from '../contract/plan.js';
 import { stageNeedsCorrection } from '../contract/status.mjs';
 import { ignoreRetired } from '../contract/brief.js';
 import { commandEvidenceLabel, commandBasis, commandReceiptSchema, processClosed } from '../contract/runtime.js';
@@ -17,13 +18,14 @@ import { z } from 'zod';
 import { hashSchema as hash, idSchema, refSchema, declaredPathSchema, type Id, type Result } from '../contract/brief.js';
 import { basename, dirname, join, resolve, isAbsolute } from 'node:path';
 import { isDeepStrictEqual } from 'node:util';
-import { parseRunStatusFile, parseSetupRequest, parseRunRef, parseSetupEvidence, parseLaunch, parseControlIntent, parseOperation, parseRunObservation }
+import { parseIntervention, parseRunStatusFile, parseSetupRequest, parseRunRef, parseSetupEvidence, parseLaunch, parseControlIntent, parseOperation, parseRunObservation }
   from '../contract/runtime.js';
 import type { ActiveInterval, AttemptReceipt, Checkpoint, CommandKey, CommandReceipt, Conclusion, ControlIntent, GateTransition, Journal,
   JournalEvent as BaseJournalEvent, JournalPayload as BaseJournalPayload, Launch, Invocation, Operation, OutputReceipt, Owner, OwnerState, Reservation, RunProjection, RunStatus,
-  StageState, StageSegment, Backstop, RunObligation } from '../contract/runtime.js';
+  StageState, StageSegment, Backstop, RunObligation, RunAuthority } from '../contract/runtime.js';
 import { type AdmittedPlan } from '../contract/plan.js';
 import { validateRecordRef } from './evidence.js';
+import { reclaimTargets } from './held.js';
 import type { ExecutionActivity, GuideDelivery, GuideStatus } from '../host/process.js';
 export type JournalPayload = BaseJournalPayload;
 type JournalEvent = Omit<BaseJournalEvent, 'payload'> & { readonly payload: JournalPayload };
@@ -46,7 +48,7 @@ const addressSchema = z.strictObject({ run: idSchema, stage: idSchema, attempt: 
 const invocationSiteSchema = z.union([addressSchema.extend({ kind: z.literal('stage') }),
 z.strictObject({ kind: z.enum(['setup', 'final']), run: idSchema })]);
 const invocationSchema = z.strictObject({
-  charge: z.enum(['work', 'technical', 'correction', 'plan', 'continuation', 'command']), address: invocationSiteSchema,
+  charge: z.enum(['work', 'technical', 'correction', 'continuation', 'command']), address: invocationSiteSchema,
 }).refine(invocation => invocation.charge === 'command' || invocation.address.kind === 'stage');
 const reservationSchema = z.strictObject({
   key: keySchema, identity: idSchema, invocation: invocationSchema,
@@ -74,26 +76,23 @@ const conclusionSchema = z.strictObject({
 const stageCommon = {
   id: idSchema, role: idSchema, after: z.array(idSchema),
   skills: z.array(idSchema).optional(), // Historical records only.
-  commands: z.array(idSchema).optional(), baseCheckpoint: idSchema.optional()
+  commands: z.array(idSchema).optional()
 };
 const planSchema = z.preprocess(value => ignoreRetired(value, 'plan'), z.strictObject({
-  stages: z.array(z.discriminatedUnion('purpose', [
-    z.strictObject({ ...stageCommon, instruction: z.string().min(1), purpose: z.literal('work') }),
-    z.strictObject({ ...stageCommon, instruction: z.string().min(1), purpose: z.literal('plan') }),
-    z.strictObject({
-      ...stageCommon, purpose: z.literal('gate'), commands: z.array(idSchema),
-      repair: z.strictObject({ stage: idSchema, returnsTo: idSchema }).optional()
-    }),
-  ])).min(1)
+  stages: z.tuple([
+    z.strictObject({ ...stageCommon, id: z.literal('work'), instruction: z.string().min(1), purpose: z.literal('work'), after: z.tuple([]) }),
+    z.strictObject({ ...stageCommon, id: z.literal('gate'), purpose: z.literal('gate'), after: z.tuple([z.literal('work')]), commands: z.array(idSchema),
+      repair: z.strictObject({ stage: z.literal('repair'), returnsTo: z.literal('gate') }) }),
+    z.strictObject({ ...stageCommon, id: z.literal('repair'), instruction: z.string().min(1), purpose: z.literal('work'), after: z.tuple([]) }),
+  ])
 }));
 const admittedPlanSchema = z.strictObject({ revision: idSchema, plan: planSchema, digest: hash, executed: z.array(refSchema) });
 // Historical replay is structural, not current admission: retain optional quote metadata even
 // on passing criteria and advisory findings. Settlement alone validates newly delivered answers.
-const attemptSchema = z.preprocess(value => ignoreRetired(value, 'attempt'), z.strictObject({
-  address: addressSchema, ending: z.enum(['delivered', 'invalid_answer', 'invalid_plan', 'work_failed',
+const endingSchema = z.enum(['delivered', 'invalid_answer', 'work_failed',
     'technical_failure', 'auth', 'refused', 'input_too_large', 'quota', 'duration', 'cancelled', 'isolation_failure', 'closure_unknown',
-      'provider_unknown']),
-  answer: z.union([
+      'provider_unknown']);
+const stageAnswerSchema = z.union([
     z.strictObject({
       kind: z.literal('work'), answer: z.strictObject({
         status: z.enum(['delivered', 'blocked', 'environment_gap']), summary: z.string().min(1),
@@ -104,10 +103,7 @@ const attemptSchema = z.preprocess(value => ignoreRetired(value, 'attempt'), z.s
     z.strictObject({
       kind: z.literal('gate'), answer: z.strictObject({
         outcome: z.enum(['accepted', 'accepted_blocked', 'rejected_repairable', 'rejected_irreparable']), reason: z.string().min(1),
-        criteria: z.record(idSchema, z.union([
-          z.strictObject({ status: z.enum(['pass', 'fail']), evidence: z.string().min(1), briefQuote: z.string().min(1).optional() }),
-          z.strictObject({ status: z.literal('not_assessed'), evidence: z.string().min(1), reason: z.literal('pending_work') }),
-        ])),
+        criteria: z.record(idSchema, z.strictObject({ status: z.enum(['pass', 'fail']), evidence: z.string().min(1), briefQuote: z.string().min(1).optional() })),
         findings: z.array(z.strictObject({
           id: idSchema, paths: z.array(declaredPathSchema), reason: z.string().min(1),
           criterionIds: z.array(idSchema), class: z.enum(['criterion_unmet', 'regression', 'advisory']), briefQuote: z.string().min(1).optional(), commandEvidence: refSchema.optional()
@@ -116,8 +112,10 @@ const attemptSchema = z.preprocess(value => ignoreRetired(value, 'attempt'), z.s
         remainingWork: z.array(z.string()), result: idSchema.optional(),
       })
     }),
-    z.strictObject({ kind: z.literal('plan'), answer: z.strictObject({ baseRevision: idSchema, plan: planSchema }) }),
-  ]).optional(), answerRef: refSchema.optional(),
+  ]);
+const attemptSchema = z.preprocess(value => ignoreRetired(value, 'attempt'), z.strictObject({
+  address: addressSchema, ending: endingSchema,
+  answer: stageAnswerSchema.optional(), answerRef: refSchema.optional(),
   before: hash, after: hash, audit: refSchema, closure: z.enum(['live', 'dead', 'reused', 'unknown']),
   usage: z.strictObject({
     state: z.enum(['known', 'partial', 'unknown']), input: natural.optional(), output: natural.optional(), cached: natural.optional(),
@@ -268,33 +266,12 @@ export function commandInterrupted(projection: Pick<RunProjection, 'reservations
     && reservation.invocation.address.run === address.run && reservation.invocation.address.stage === address.stage
     && reservation.invocation.address.attempt === address.attempt);
 }
-/** Cancellation fences the run; a lifecycle end fences only requests already reserved at that boundary. */
-export const executionFenced = (events: readonly JournalEvent[], reservedIndex: number): boolean => events.some((event, index) =>
-  event.payload.type === 'control_intent' && event.payload.intent.kind === 'cancel'
-  || index > reservedIndex && event.payload.type === 'lifecycle');
-
 const invalid = (detail: string): Result<never> => ({ ok: false, kind: 'invalid', detail });
-
-/** One reducer for candidate and committed plan stage states. */
-export function planStageStates(previous: readonly StageState[], plan: AdmittedPlan): StageState[] {
-  const active = new Set(plan.plan.stages.map(stage => stage.id));
-  const states = new Map(previous.map(state => [state.stage, !active.has(state.stage)
-    && ['pending','dormant','running'].includes(state.state) ? {...state,state:'skipped' as const} : state]));
-  for (const state of initialStates(plan)) if (!states.has(state.stage)) states.set(state.stage,state);
-  return [...states.values()];
-}
 
 // Dormancy is a property of the admitted dependency graph, not a chosen route.
 function initialStates(plan: AdmittedPlan): StageState[] {
-  const stages = new Map(plan.plan.stages.map(stage => [stage.id, stage]));
-  const ordinary = new Set<Id>();
-  const visit = (id: Id): void => {
-    if (ordinary.has(id)) return;
-    ordinary.add(id);
-    for (const parent of stages.get(id)?.after ?? []) visit(parent);
-  };
-  const gates = plan.plan.stages.filter(stage => stage.purpose === 'gate');
-  for (const stage of gates.length ? gates : plan.plan.stages) visit(stage.id);
+  const {ancestors,gates} = planGraph(plan.plan);
+  const ordinary = new Set(gates.flatMap(stage => [...ancestors(stage.id)]));
   return plan.plan.stages.map(stage => ({
     stage: stage.id,
     state: ordinary.has(stage.id) ? 'pending' : 'dormant', obligation: plan.revision + ':' + plan.plan.stages.indexOf(stage), completed: false
@@ -304,7 +281,34 @@ function initialStates(plan: AdmittedPlan): StageState[] {
 
 const valid = <T>(value: T): Result<T> => ({ ok: true, value });
 const bad = (kind: 'invalid' | 'conflict' | 'unavailable' | 'unknown', detail: string): Result<never> => ({ ok: false, kind, detail });
-const decode = <T>(value: unknown): T => JSON.parse(String(value)) as T;
+type RecordScope = Parameters<typeof ignoreRetired>[1];
+const decode = <T>(value: unknown, scope?: RecordScope): T => {
+  const parsed = JSON.parse(String(value));
+  return scope ? ignoreRetired(parsed, scope, undefined, (value, scope) => {
+    // Stored rows use the same receiving grammars as journal payloads after retirement.
+    if (scope === 'stageAnswer') stageAnswerSchema.parse(value);
+    if ((scope === 'attempt' || scope === 'stageSegment') && value.ending !== undefined) endingSchema.parse(value.ending);
+    if (scope === 'invocation') invocationSchema.shape.charge.parse(value.charge);
+    if (scope === 'gateTransition' || scope === 'journalPayload' && value.type === 'gate_transition') schemas.gate_transition!.parse(value);
+    if (scope === 'intervention') {
+      const result = parseIntervention(value);
+      if (!result.ok) throw Error(result.detail);
+    }
+    // Stage history has no receiving strict-object schema; projection would otherwise
+    // retain a replaced stage as fixed history.
+    if (scope === 'stageHistory' && Object.hasOwn(value, 'replacedBy')) throw Error('Invalid state payload');
+    if (scope === 'recordedPlan' || scope === 'timeline' && value.stages?.length) {
+      const graph = scope === 'timeline' ? { stages: value.stages.map((row: any) => row.definition) } : value;
+      planSchema.parse(graph);
+    }
+    return value;
+  }) : parsed;
+};
+const rowScopes: Partial<Record<string, RecordScope>> = {
+  revision: 'admittedPlan', received: 'attempt', attempt: 'attempt', command: 'commandReceipt',
+  reservation: 'reservation', invocation: 'invocation', closed_invocation: 'invocation', intent: 'intent',
+  operation: 'operation', transition: 'gateTransition', checkpoint: 'checkpoint',
+};
 const encode = (value: unknown) => JSON.stringify(value);
 const active = new Set<string>();
 const activityTable = `CREATE TABLE IF NOT EXISTS advisory_activity (
@@ -425,7 +429,7 @@ function completedCurrent(reclaimed: NonNullable<Current['reclaimed']>) {
 function current(db: DatabaseSync, journal: Journal): { cursor: number; value: Current } | null {
   const row = db.prepare('SELECT cursor,current FROM runs WHERE root=?').get(journal.root);
   if (!row) return null;
-  const value = ignoreRetired(decode<Current>(row.current), 'projection');
+  const value = decode<Current>(row.current, 'projection');
   if (value.reclaimed) Object.assign(value, completedCurrent(value.reclaimed));
   endCurrent(value, 'control', Number(row.cursor));
   return { cursor: Number(row.cursor), value };
@@ -434,16 +438,20 @@ function current(db: DatabaseSync, journal: Journal): { cursor: number; value: C
 function rows<V>(db: DatabaseSync, root: string, kind: string, ordinal = 0) {
   return {
     get(key: string): V | undefined { const row = db.prepare('SELECT value FROM current_rows WHERE root=? AND kind=? AND key=?').get(root, kind,
-      key); return row ? decode<V>(row.value) : undefined; },
+      key); return row ? decode<V>(row.value, rowScopes[kind]) : undefined; },
     delete(key: string) { db.prepare('DELETE FROM current_rows WHERE root=? AND kind=? AND key=?').run(root, kind, key); },
     has(key: string) { return !!db.prepare('SELECT 1 FROM current_rows WHERE root=? AND kind=? AND key=?').get(root, kind, key); },
     set(key: string, value: V) {
       db.prepare('INSERT INTO current_rows VALUES(?,?,?,?,?) ON CONFLICT(root,kind,key) DO UPDATE SET value=excluded.value').run(root, kind, key,
       encode(value), ordinal); },
-    values(): V[] { return db.prepare('SELECT value FROM current_rows WHERE root=? AND kind=? ORDER BY ordinal,key').all(root,
-      kind).map(row => decode<V>(row.value)); },
+    values(): V[] {
+      const values = db.prepare('SELECT value FROM current_rows WHERE root=? AND kind=? ORDER BY ordinal,key').all(root,
+        kind).map(row => decode<V>(row.value, rowScopes[kind]));
+      if (kind === 'revision' && values.length > 1) throw Error('Invalid state payload');
+      return values;
+    },
     entries(): [string, V][] { return db.prepare('SELECT key,value FROM current_rows WHERE root=? AND kind=? ORDER BY ordinal,key').all(root,
-      kind).map(row => [String(row.key), decode<V>(row.value)]); },
+      kind).map(row => [String(row.key), decode<V>(row.value, rowScopes[kind])]); },
   };
 }
 /** Accounting reads current facts independently of admission or lifecycle. */
@@ -522,11 +530,11 @@ function transition(db: DatabaseSync, journal: Journal, events: readonly Journal
         break;
       }
       case 'plan_committed': {
-        if (!launch || revisions.has(fact.plan.revision))
-          return invalid('Missing admission or duplicate plan revision');
+        if (!launch || plan)
+          return invalid('Plan requires admission and can only be committed once');
         plan = decode<AdmittedPlan>(encode(fact.plan));
         revisions.set(plan.revision, plan);
-        for (const state of planStageStates(stageStates.values(), plan)) stageStates.set(state.stage, state);
+        for (const state of initialStates(plan)) stageStates.set(state.stage, state);
         break;
       }
       case 'control_intent': {
@@ -608,19 +616,10 @@ function transition(db: DatabaseSync, journal: Journal, events: readonly Journal
           return invalid('Attempt lacks a unique declared reserved invocation');
         attempts.set(addressOf(receipt.address), receipt);
         if (receipt.answer?.kind === 'gate' && receipt.answerRef && plan) {
-          const descendants = new Set([receipt.address.stage]);
-          for (let changed = true; changed;) {
-            changed = false;
-            for (const stage of plan.plan.stages) if (!descendants.has(stage.id) && stage.after.some(id => descendants.has(id))) {
-              descendants.add(stage.id); changed = true;
-            }
-          }
-          const scope = plan.plan.stages.some(stage => stage.id !== receipt.address.stage && stage.purpose === 'gate' && descendants.has(stage.id))
-            ? 'progress' : 'delivery';
           const gates = rows<{invocation:number;gate:import('../contract/runtime.js').RunStatusFile['gates'][number]}>(db, journal.root, 'status_gate', cursor);
           const key = JSON.stringify([receipt.address.stage,receipt.address.attempt]);
           if ((gates.get(key)?.invocation ?? 0) < receipt.address.invocation) gates.set(key, {invocation:receipt.address.invocation,
-            gate:{stage:receipt.address.stage,attempt:receipt.address.attempt,scope,outcome:receipt.answer.answer.outcome,answer:receipt.answerRef,
+            gate:{stage:receipt.address.stage,attempt:receipt.address.attempt,scope:'delivery',outcome:receipt.answer.answer.outcome,answer:receipt.answerRef,
               ...(receipt.answer.answer.result === undefined ? {} : {result:receipt.answer.answer.result}),cursor}});
         }
         if (receipt.ending === 'delivered' && receipt.closure === 'dead' &&
@@ -673,7 +672,7 @@ function transition(db: DatabaseSync, journal: Journal, events: readonly Journal
         break;
       case 'process':
         hostClosure = fact.receipt.detail;
-        if (fact.receipt.owner) rows(db, journal.root, 'active_process').delete(ownerOf(fact.receipt.owner));
+        if (fact.receipt.owner && processClosed(fact.receipt)) rows(db, journal.root, 'active_process').delete(ownerOf(fact.receipt.owner));
         if (fact.receipt.owner) owners.set(ownerOf(fact.receipt.owner), {
           owner: fact.receipt.owner,
           state: processClosed(fact.receipt) ? 'dead' : 'unknown'
@@ -906,27 +905,7 @@ export async function createPreparation(location: RunLocation, preparation: impo
 }
 /** Setup owns its ending; controls hold the existing control claim before calling this owner. */
 export async function endPreparation(writer: Writer, state: 'refused' | 'cancelled', detail: string): Promise<Result<number>> {
-  const ended = await appendEvents(writer, null, [{ type: 'preparation_ended', state, detail }]);
-  if (ended.ok) await recordHeldBytes(writer);
-  return ended;
-}
-/** The ending writer consumes the reducer's request after capture/closure, outside installation write ownership. */
-export async function recordHeldBytes(writer: Writer): Promise<void> {
-  const pending = withState(writer.journal.database, false, db => {
-    const saved = current(db, writer.journal); if (!saved) return bad('unavailable', 'Run state unavailable');
-    return valid(saved.value);
-  });
-  if (!pending.ok) { process.stderr.write(`Held measurement unavailable: ${pending.detail}\n`); return; }
-  const { heldSpace, launch } = pending.value;
-  if (!heldSpace || heldSpace.bytes !== undefined || writer.kind === 'execution' && heldSpace.writer === 'control') return;
-  try {
-    const run = basename(writer.journal.root), store = dirname(dirname(writer.journal.root));
-    const measured = await recordOperation<number>(writer.journal, 'construct', { module: new URL('./held.js', import.meta.url).href,
-      method: 'measureHeldBytes', args: [store, run, launch] });
-    if (!measured.ok) throw Error(measured.detail);
-    const recorded = await appendEvents(writer, null, [{ type: 'held_measured', ending: heldSpace.ending, bytes: measured.value }]);
-    if (!recorded.ok) throw Error(recorded.detail);
-  } catch (error) { process.stderr.write(`Held measurement unavailable for ${basename(writer.journal.root)}: ${String(error)}; repeat cancel or land\n`); }
+  return appendEvents(writer, null, [{ type: 'preparation_ended', state, detail }]);
 }
 /** Read the preparation owner without requiring an admitted launch or a runtime pin. */
 export function readPreparation(journal: Journal): Result<import('../contract/runtime.js').PreparationState | null> {
@@ -996,7 +975,28 @@ export async function readEvents(journal: Journal, afterCursor: number): Promise
     const saved = current(db, journal); if (!saved) return bad('unavailable', 'Run state unavailable');
     if (afterCursor > saved.cursor) return invalid('Cursor beyond journal');
     return valid(db.prepare('SELECT seq,at,payload FROM events WHERE root=? AND seq>? ORDER BY seq').all(journal.root, afterCursor).map(row => ({
-      seq: Number(row.seq), at: String(row.at), run: basename(journal.root), payload: ignoreRetired(decode<JournalPayload>(row.payload), 'journalPayload') as JournalPayload })));
+      seq: Number(row.seq), at: String(row.at), run: basename(journal.root), payload: decode<JournalPayload>(row.payload, 'journalPayload') })));
+  });
+}
+/** The episode containing the latest receipt of each selected command, bounded by the decision's cursor. */
+export async function readCommandEvents(journal: Journal, commands: readonly string[], cursor: number): Promise<Result<readonly JournalEvent[]>> {
+  return withState(journal.database, false, db => {
+    if (!current(db, journal)) return bad('unavailable', 'Run state unavailable');
+    if (!commands.length) return valid([]);
+    const start = db.prepare(`SELECT min(ordinal) AS seq FROM (
+      SELECT max(ordinal) AS ordinal FROM current_rows WHERE root=? AND kind='command' AND ordinal<=?
+      AND json_extract(value,'$.command') IN (SELECT value FROM json_each(?)) GROUP BY json_extract(value,'$.command'))`)
+      .get(journal.root, cursor, encode(commands))?.seq;
+    return valid(start === null || start === undefined ? [] : db.prepare(
+      'SELECT seq,at,payload FROM events WHERE root=? AND seq>=? AND seq<=? ORDER BY seq').all(journal.root, start, cursor).map(row => ({
+      seq:Number(row.seq),at:String(row.at),run:basename(journal.root),payload:decode<JournalPayload>(row.payload, 'journalPayload') })));
+  });
+}
+
+export function committedCheckpoint(journal: Journal, id: string): Result<Checkpoint> {
+  return withState(journal.database, false, db => {
+    const checkpoint = rows<Checkpoint>(db, journal.root, 'checkpoint').get(id);
+    return checkpoint ? valid(ignoreRetired(checkpoint, 'checkpoint') as Checkpoint) : bad('unavailable', 'Checkpoint is not uniquely committed');
   });
 }
 export async function readProjection(journal: Journal): Promise<Result<RunProjection>> {
@@ -1032,7 +1032,7 @@ export async function readProjection(journal: Journal): Promise<Result<RunProjec
         operations: list<Operation>('operation'), attempts: list<AttemptReceipt>('attempt'), commands: list<CommandReceipt>('command'),
         invocations: list<Invocation>('invocation'), owners: list<{ owner: Owner; state: OwnerState }>('owner'),
         checkpoints: list<Checkpoint>('checkpoint'), outputs: list<OutputReceipt>('output').map(receipt => {
-          const disposition = reviewed && equal(reviewed, receipt.artifacts) ? 'reviewed' : 'unreviewed';
+          const disposition = reviewed ? receipt.disposition ?? (equal(reviewed, receipt.artifacts) ? 'reviewed' : 'unreviewed') : 'unreviewed';
           return { ...receipt, disposition, detail: [disposition === 'reviewed' ? 'Reviewed accepted delivery'
             : 'Unreviewed retained observation', receipt.detail].filter(Boolean).join('\n') };
         })
@@ -1040,12 +1040,54 @@ export async function readProjection(journal: Journal): Promise<Result<RunProjec
     });
   });
 }
+export function readRunAuthority(journal: Journal): Result<RunAuthority> {
+  return withState(journal.database, false, db => {
+    const authority = current(db, journal)?.value.authority;
+    return authority ? valid(authority.authority) : invalid('Missing prepared run authority');
+  });
+}
+export function readIntent(journal: Journal, id: string): Result<{ cursor: number; intent?: ControlIntent; seq?: number }> {
+  return withState(journal.database, false, db => {
+    const saved = current(db, journal); if (!saved) return bad('unavailable', 'Run state unavailable');
+    const row = db.prepare("SELECT value,ordinal FROM current_rows WHERE root=? AND kind='intent' AND key=?").get(journal.root, id);
+    return valid({ cursor: saved.cursor, ...(row ? { intent: decode<ControlIntent>(row.value, 'intent'), seq: Number(row.ordinal) } : {}) });
+  });
+}
+/** Current reservation owns dispatch admission; only its subsequent episode can fence it. */
+export function readExecution(journal: Journal, invocation: Invocation): Result<{ launch?: Launch; plan?: AdmittedPlan; guidance: readonly ControlIntent[] }> {
+  return withState(journal.database, false, db => {
+    const saved = current(db, journal), latest = db.prepare(
+      "SELECT value,ordinal FROM current_rows WHERE root=? AND kind='invocation' ORDER BY ordinal DESC LIMIT 1").get(journal.root);
+    const { launch, plan } = saved?.value ?? {};
+    const reserved = latest ? Number(latest.ordinal) : -1;
+    if (!saved || !latest || !equal(decode<Invocation>(latest.value), invocation)
+      || saved.value.fenced
+      || invocation.address.kind === 'stage' && invocation.charge !== 'command'
+        && rows(db, journal.root, 'attempt').has(addressOf(invocation.address))
+      ) return bad('conflict', 'Unpaid, stale, settled or fenced execution');
+    const episode = db.prepare("SELECT max(json_extract(payload,'$.type')='lifecycle') AS fenced, "
+      + "max(json_extract(payload,'$.type') IN ('ownership','process')) AS owned FROM events WHERE root=? AND seq>?")
+      .get(journal.root, reserved)!;
+    if (episode.fenced) return bad('conflict', 'Unpaid, stale, settled or fenced execution');
+    if (episode.owned) return bad('unknown', 'Reservation has unresolved process evidence');
+    const guidance = pendingGuidance({intents:db.prepare("SELECT value FROM current_rows WHERE root=? AND kind='intent' AND ordinal<? ORDER BY ordinal,key")
+        .all(journal.root,reserved).map(row=>decode<ControlIntent>(row.value, 'intent')),
+      guideDeliveries:rows<GuideDelivery>(db,journal.root,'guide_delivery').values()});
+    return valid({ launch, plan, guidance });
+  });
+}
 /** Host observation reads the same indexed current facts, never repeatedly scans retained process history. */
 export function readHostState(journal: Journal): Result<{ observation: import('../contract/runtime.js').RunObservation | null;
-  pending: readonly Owner[] }> {
+  pending: readonly (Owner & { readonly process?: import('../contract/runtime.js').ProcessReceipt })[] }> {
   return withState(journal.database, false, db => current(db, journal) ? valid({
     observation: rows<import('../contract/runtime.js').RunObservation>(db, journal.root, 'run_observation').get('activation') ?? null,
-    pending: rows<Owner>(db, journal.root, 'active_process').values() }) : bad('unavailable', 'Run state unavailable'));
+    pending: db.prepare("SELECT value,ordinal FROM current_rows WHERE root=? AND kind='active_process' ORDER BY ordinal,key")
+      .all(journal.root).map(active => {
+      const owner = decode<Owner>(active.value);
+      const row = db.prepare("SELECT payload FROM events WHERE root=? AND seq>=? AND json_extract(payload,'$.type')='process' "
+        + "AND json_extract(payload,'$.receipt.owner.authority')=? ORDER BY seq DESC LIMIT 1").get(journal.root, Number(active.ordinal), owner.authority);
+      return row ? { ...owner, process: decode<Extract<JournalPayload, { type: 'process' }>>(row.payload).receipt } : owner;
+    }) }) : bad('unavailable', 'Run state unavailable'));
 }
 /** Run discovery belongs to durable journal rows; private evidence construction need not have completed. */
 export function listRuns(storeRoot: string, database: string): Result<readonly string[]> {
@@ -1100,7 +1142,7 @@ export async function reserveCommand(writer: Writer, expectedCursor: number, com
     if (read.value) return read.value.identity === command ? valid(read.value) : bad('conflict', 'Concurrent command identity differs'); }
   return result;
 }
-export async function commitCommand(writer: Writer, expectedCursor: number, reservation: Reservation,
+export async function commitCommand(writer: Writer, expectedCursor: number | null, reservation: Reservation,
   receipt: CommandReceipt): Promise<Result<number>> {
   const checked = validateCommandReceipt(reservation, receipt); if (!checked.ok) return checked;
   const saved = await readCommand(writer.journal, reservation.key); if (!saved.ok) return saved;
@@ -1296,35 +1338,30 @@ function projectTimeline(previous: import('../contract/runtime.js').RunTimeline 
   const fact = decode<JournalPayload>(encode(event.payload));
   let stages = [...(previous?.stages ?? [])];
   const admitted = fact.type === 'plan_committed' ? fact.plan : plan;
-  if (fact.type === 'plan_committed') {
-    const definitions = admitted!.plan.stages;
-    stages = stages.map(row => !row.replacedBy && !definitions.some(stage => equal(stage,row.definition))
-      ? {...row,replacedBy:fact.plan.revision} : row);
-  }
-  for (const definition of admitted?.plan.stages ?? []) if (!stages.some(row => !row.replacedBy && equal(row.definition,definition)))
-    stages.push({definition,revision:admitted!.revision,state:'pending',startedAt:null,settledAt:null,segments:[]});
+  for (const definition of admitted?.plan.stages ?? []) if (!stages.some(row => equal(row.definition,definition)))
+    stages.push({definition,revision:admitted!.revision,state:stageStates.get(definition.id)!.state,startedAt:null,settledAt:null,segments:[]});
   stages = stages.map(row => {
     const address = fact.type === 'invocation_reserved' ? fact.invocation.address
       : fact.type === 'attempt_settled' ? fact.receipt.address : null;
     const addressed = address && 'stage' in address && address.stage === row.definition.id;
-    let segments = [...row.segments], state = row.state, startedAt = row.startedAt, settledAt = row.settledAt;
-    if (!row.replacedBy && addressed && fact.type === 'invocation_reserved' && fact.invocation.charge !== 'command'
+    const state = stageStates.get(row.definition.id)!.state;
+    let segments = [...row.segments], startedAt = row.startedAt, settledAt = row.settledAt;
+    if (addressed && fact.type === 'invocation_reserved' && fact.invocation.charge !== 'command'
       && fact.invocation.address.kind === 'stage') {
       const a = fact.invocation.address;
       segments.push({kind:'attempt',attempt:a.attempt,invocation:a.invocation,startedAt:event.at,endedAt:null});
-      startedAt ??= event.at; state = stageStates.get(row.definition.id)!.state; settledAt = null;
+      startedAt ??= event.at; settledAt = null;
     }
     if (addressed && fact.type === 'attempt_settled') {
       const a = fact.receipt.address;
       segments = segments.map(part => part.kind === 'attempt' && part.attempt === a.attempt && part.invocation === a.invocation
         ? {...part,endedAt:event.at,ending:fact.receipt.ending} : part);
     }
-    if (!row.replacedBy && fact.type === 'stage_settled' && fact.stage === row.definition.id && nextLifecycle(status,'run') !== null) {
-      state = stageStates.get(row.definition.id)!.state;
+    if (fact.type === 'stage_settled' && fact.stage === row.definition.id && nextLifecycle(status,'run') !== null) {
       if (state === 'running') startedAt ??= event.at;
       if (state === 'settled' || state === 'skipped') settledAt = event.at;
     }
-    if (!row.replacedBy && state !== 'settled' && state !== 'skipped' && segments.length
+    if (state !== 'settled' && state !== 'skipped' && segments.length
       && status === 'parked' && previous?.stages.some(old => old === row)
       && !segments.some(part => part.kind === 'pause' && part.endedAt === null))
       segments.push({kind:'pause',startedAt:event.at,endedAt:null});
@@ -1348,11 +1385,9 @@ function projectStages(db: DatabaseSync, journal: Journal, state: Current, revis
   const states = new Map(rows<StageState>(db, journal.root, 'stage').values().map(item => [item.stage,item.state]));
   const history = state.timeline?.stages;
   const definitions: import('../contract/runtime.js').StageHistory[] = history ? [...history] : [];
-  for (let index = 0; index < revisions.length; index++) {
-    const revision = revisions[index];
+  for (const revision of revisions) {
     for (const definition of revision.plan.stages) if (!definitions.some(row => equal(row.definition,definition))) {
-      const replacement = revisions.slice(index+1).find(next => !next.plan.stages.some(stage => equal(stage,definition)));
-      definitions.push({definition,revision:revision.revision,...(replacement ? {replacedBy:replacement.revision} : {}),
+      definitions.push({definition,revision:revision.revision,
         state:states.get(definition.id) ?? 'pending',startedAt:null,settledAt:null,segments:[]});
     }
   }
@@ -1377,7 +1412,7 @@ function projectStages(db: DatabaseSync, journal: Journal, state: Current, revis
       }
       previous = interval;
     } else {
-      const call = decode<Invocation>(fact.value), address = call.address;
+      const call = decode<Invocation>(fact.value, 'invocation'), address = call.address;
       if (address.kind !== 'stage') continue;
       lastStage = address.stage;
       if (call.charge === 'command') continue;
@@ -1387,18 +1422,12 @@ function projectStages(db: DatabaseSync, journal: Journal, state: Current, revis
           ...(receipt ? {ending:receipt.ending} : {})}]);
     }
   }
-  const ordered = [...(state.plan?.plan.stages ?? []).flatMap(stage => definitions.filter(row => !row.replacedBy && equal(row.definition,stage))),
-    ...definitions.filter(row => row.replacedBy)];
+  const ordered = (state.plan?.plan.stages ?? []).flatMap(stage => definitions.filter(row => equal(row.definition,stage)));
   const stages = ordered.map<import('../contract/runtime.js').RunStageStatus>(row => {
     const stage = row.definition;
-    // Legacy projections cannot attribute a reused id to a definition; omit ambiguous history.
-    const unique = definitions.filter(other => other.definition.id === stage.id).length === 1;
-    const recorded = history?.includes(row);
-    const calls = unique ? invocations.flatMap(item =>
-      item.charge !== 'command' && item.address.kind === 'stage' && item.address.stage === stage.id ? [item.address] : [])
-      : row.segments.filter(part => part.kind === 'attempt');
-    const receipts = attempts.filter(item => item.address.stage === stage.id && (recorded && !unique ? calls.some(call =>
-      call.attempt === item.address.attempt && call.invocation === item.address.invocation) : unique));
+    const calls = invocations.flatMap(item =>
+      item.charge !== 'command' && item.address.kind === 'stage' && item.address.stage === stage.id ? [item.address] : []);
+    const receipts = attempts.filter(item => item.address.stage === stage.id);
     // Current-row order and outcomes are general; retained timing refines those same facts.
     // Prefer the recorded pause boundary over the enclosing controller gap when both exist.
     const matches = (part: StageSegment, retained: StageSegment) => retained.kind === part.kind && (part.kind === 'attempt'
@@ -1406,18 +1435,18 @@ function projectStages(db: DatabaseSync, journal: Journal, state: Current, revis
       : part.startedAt !== null && retained.startedAt !== null
         && (part.endedAt === null || Date.parse(retained.startedAt) < Date.parse(part.endedAt))
         && (retained.endedAt === null || Date.parse(retained.endedAt) > Date.parse(part.startedAt)));
-    const segments = [...row.segments], projected = unique ? projectedSegments.get(stage.id) ?? [] : [];
+    const segments = [...row.segments], projected = projectedSegments.get(stage.id) ?? [];
     for (let index = 0; index < projected.length; index++) {
       const part = projected[index];
       if (segments.some(retained => matches(part,retained))) continue;
       const following = projected.slice(index+1).map(next => segments.findIndex(retained => matches(next,retained))).find(index => index >= 0);
       segments.splice(following ?? segments.length,0,part);
     }
-    const last = receipts.at(-1), raw = row.replacedBy && recorded ? row.state : states.get(stage.id) ?? row.state;
+    const last = receipts.at(-1), raw = states.get(stage.id) ?? row.state;
     const answer = last?.answer;
     const summary = answer?.kind === 'work' ? answer.answer.summary : answer?.kind === 'gate' ? answer.answer.reason : undefined;
     const reused = new Map((calls.at(-1)?.attempt === last?.address.attempt ? last?.reusedCommands ?? [] : []).map(item => [item.receipt.command,item]));
-    const progress = !row.replacedBy && stage.purpose === 'gate' ? [...new Set([...(stage.commands ?? []),...reused.keys()])].map(command => {
+    const progress = stage.purpose === 'gate' ? [...new Set([...(stage.commands ?? []),...reused.keys()])].map(command => {
       const reservation = reservations.filter(item => item.identity === command && item.invocation.address.kind === 'stage'
         && item.invocation.address.stage === stage.id && item.invocation.address.attempt === latestAttempt(stage.id)
       ).at(-1);
@@ -1426,7 +1455,6 @@ function projectStages(db: DatabaseSync, journal: Journal, state: Current, revis
     return {id:stage.id,purpose:stage.purpose,role:stage.role,after:stage.after,
       ...('instruction' in stage ? {goal:stage.instruction.split(/\r?\n/,1)[0].slice(0,160),instruction:stage.instruction} : {}),
       commands:stage.commands ?? [],revision:row.revision,
-      ...(row.replacedBy ? {replacedBy:row.replacedBy} : {}),
       state:raw,
       attempts:new Set(calls.map(call => call.attempt)).size,
       lastEnding:last?.ending ?? null,verdict:answer?.kind === 'gate' ? answer.answer.outcome : null,
@@ -1447,10 +1475,9 @@ function projectStages(db: DatabaseSync, journal: Journal, state: Current, revis
 
 /** The only focus decision, from journal facts; availability never changes this published answer. */
 function stageFocus(state: Current, stages: readonly import('../contract/runtime.js').RunStageStatus[], lastInvokedStage: Id | null): Id | null {
-  const rows = stages.filter(stage => !stage.replacedBy);
-  const pause = state.status === 'parked' ? rows.find(stage => stage.id === lastInvokedStage && !['settled','skipped'].includes(stage.state)) : undefined;
+  const pause = state.status === 'parked' ? stages.find(stage => stage.id === lastInvokedStage && !['settled','skipped'].includes(stage.state)) : undefined;
   return (['running','parked'].includes(state.status) ? state.currentStage ?? pause?.id : null)
-    ?? rows.find(stageNeedsCorrection)?.id ?? null;
+    ?? stages.find(stageNeedsCorrection)?.id ?? null;
 }
 
 /** Current semantic read model on the export owner's private connection. No journal replay, native work or nested transaction. */
@@ -1485,10 +1512,8 @@ export function statusView(db: DatabaseSync, journal: Journal, publishedAt: stri
   const invocations = rows<Invocation>(db, journal.root, 'invocation').values();
   const {stages,focus} = projectStages(db,journal,state,revisions,invocations,attempts);
   const invocation = invocations.filter(item => item.address.kind === 'stage' && item.address.stage === state.currentStage).at(-1), address = invocation?.address;
-  const stage = stages.find(row => !row.replacedBy && row.id === state.currentStage);
-  const initial = revisions[0];
-  const generated = !state.launch?.plan && initial?.plan.stages.length === 1 && initial.plan.stages[0].id === state.currentStage;
-  const stageLabel = state.currentStage === null ? null : generated && stage ? `${stage.purpose} (${stage.role})` : state.currentStage;
+  const stage = stages.find(row => row.id === state.currentStage);
+  const stageLabel = state.currentStage;
   const attempt = address?.kind === 'stage' ? address.attempt : null;
   // All commands of an attempt share one invocation address, so the running command is the open reservation, not the first match.
   const command = invocation?.charge === 'command' ? rows<Reservation>(db, journal.root, 'reservation').values()
@@ -1503,10 +1528,12 @@ export function statusView(db: DatabaseSync, journal: Journal, publishedAt: stri
       + (address.invocation > 1 ? ` · ${invocation?.charge} ${address.invocation}` : '') : null;
   const gates = rows<{gate:import('../contract/runtime.js').RunStatusFile['gates'][number]}>(db,journal.root,'status_gate').values().map(row=>row.gate);
   const pending = state.plan ? {...state.plan.plan,stages:state.plan.plan.stages.filter(stage =>
-    !stages.some(item => !item.replacedBy && item.id === stage.id && ['settled','skipped'].includes(item.state)))} : undefined;
+    !stages.some(item => item.id === stage.id && ['settled','skipped'].includes(item.state)))} : undefined;
   const held = state.heldSpace?.bytes;
+  const activityOwners = currentActivityOwners(db, journal), executions = currentExecutionActivities(db, journal, activityOwners);
   return parseRunStatusFile({...(state.reclaimed ? { reclaimed: state.reclaimed } : {}),
-    ...(state.heldSpace && held === undefined ? { heldSpacePending: true } : {}),...(held === undefined ? {} : {heldBytes:held}),version:4,publishedAt,run:basename(journal.root),identity,
+    ...(state.heldSpace && held === undefined ? { heldSpacePending: true, retainedPaths: { run: journal.root,
+      ...reclaimTargets(dirname(dirname(journal.root)), basename(journal.root), state.launch) } } : {}),...(held === undefined ? {} : {heldBytes:held}),version:4,publishedAt,run:basename(journal.root),identity,
     ...(title === undefined ? {} : {title}), briefDigest: brief.digest, sourceProject: setup.project,
     ...(state.preparationReason === undefined ? {} : { preparationReason: state.preparationReason }),
     ...(state.timeline?.checkpoints ? {checkpoints:state.timeline.checkpoints} : {}),
@@ -1514,8 +1541,8 @@ export function statusView(db: DatabaseSync, journal: Journal, publishedAt: stri
     status:state.status,journalStatus:state.status,statusSince:state.statusSince,currentStage:state.status === 'running' ? state.currentStage : null,focus,journalCursor:saved.cursor,
     guidance: guidanceStatus({intents:rows<ControlIntent>(db,journal.root,'intent').values(),
       guideDeliveries:rows<GuideDelivery>(db,journal.root,'guide_delivery').values()}),
-    activity:currentExecutionActivities(db,journal).map(({sample:_sample,...activity})=>activity),
-    commandActivity: currentCommandActivities(db, journal).map(({activity:{notice,...activity}}) =>
+    activity:executions.map(({sample:_sample,...activity})=>activity),
+    commandActivity: currentCommandActivities(db, journal, activityOwners, executions).map(({activity:{notice,...activity}}) =>
       activity.state === 'quiet' && notice ? {...activity,notice} : activity),
     ...(state.timeline ? {startedAt:state.timeline.startedAt,lastActivityAt:state.timeline.lastActivityAt,
       ...(state.timeline.endedAt ? {endedAt:state.timeline.endedAt} : {})} : {}),
@@ -1564,7 +1591,7 @@ export function insertAdvisoryActivity(journal: Journal, activity: ExecutionActi
   });
 }
 /** Closure comes from paid execution facts, never from observation age. */
-function currentExecutionActivities(db: DatabaseSync, journal: Journal): ExecutionActivity[] {
+function currentExecutionActivities(db: DatabaseSync, journal: Journal, owners = currentActivityOwners(db, journal)): ExecutionActivity[] {
   const attempts=rows<AttemptReceipt>(db,journal.root,'attempt').values(), closed=rows<Invocation>(db,journal.root,'closed_invocation').values();
   const reservations=rows<Reservation>(db,journal.root,'reservation').values();
   const latest = new Map(rows<ExecutionActivity>(db,journal.root,'execution_activity').values().map(activity=>[activityKey(activity.invocation,activity.command),activity]));
@@ -1574,7 +1601,7 @@ function currentExecutionActivities(db: DatabaseSync, journal: Journal): Executi
       ? reservations.some(item=>item.identity === activity.command && equal(item.invocation,activity.invocation) && !reservationOpen(item))
       : attempts.some(item=>equal({kind:'stage',...item.address},activity.invocation.address)) || closed.some(item=>equal(item,activity.invocation));
     return ended ? {...activity,state:'ended',toolRunning:false,notice:undefined}
-      : activity.source === 'command' && currentActivityOwners(db,journal).length !== 1
+      : activity.source === 'command' && owners.length !== 1
         ? {...activity,observation:'unknown',notice:undefined} : activity;
   });
 }
@@ -1583,14 +1610,16 @@ function currentActivityOwners(db: DatabaseSync, journal: Journal): Owner[] {
   return rows<Owner>(db, journal.root, 'active_process').values().filter(owner =>
     rows<{ state: OwnerState }>(db, journal.root, 'owner').get(ownerOf(owner))?.state === 'live');
 }
-function currentCommandActivities(db: DatabaseSync, journal: Journal) {
+function currentCommandActivities(db: DatabaseSync, journal: Journal, owners = currentActivityOwners(db, journal), executions = currentExecutionActivities(db, journal, owners)) {
   const activities = rows<import('../contract/runtime.js').CommandActivity>(db, journal.root, 'command_activity');
   const commands = rows<Reservation>(db, journal.root, 'reservation').entries().filter(([, value]) => reservationOpen(value));
-  const observed = commands.length === 1 && currentActivityOwners(db, journal).length === 1;
+  const observed = commands.length === 1 && owners.length === 1;
+  const declarations = current(db, journal)?.value.launch?.brief.declaration.commands;
   return commands.map(([identity, reservation]) => {
-    const execution = currentExecutionActivities(db,journal).find(item=>item.command === reservation.identity && equal(item.invocation,reservation.invocation));
+    const execution = executions.find(item=>item.command === reservation.identity && equal(item.invocation,reservation.invocation));
     const saved = execution ? {state:execution.observation} : activities.get(identity);
-    return { identity, reservation, execution, activity: {
+    const tool = declarations?.find(command => command.id === reservation.identity)?.argv[0] ?? null;
+    return { identity, reservation, execution, tool, activity: {
       command: reservation.identity, stage: reservation.invocation.address.kind === 'stage' ? reservation.invocation.address.stage : null,
       ...saved, state: observed ? saved?.state ?? 'unknown' : 'unknown' } as import('../contract/runtime.js').CommandActivity };
   });
@@ -1599,7 +1628,7 @@ export function readCommandActivity(journal: Journal): Result<{ cursor: number;
   commands: ReturnType<typeof currentCommandActivities>; owners: Owner[] }> {
   return withState<{ cursor: number; commands: ReturnType<typeof currentCommandActivities>; owners: Owner[] }>(journal.database, false, db => {
     const saved = current(db, journal); if (!saved) return bad('unavailable', 'Run state unavailable');
-    return { ok: true as const, value: { cursor: saved.cursor, commands: currentCommandActivities(db, journal),
-      owners: currentActivityOwners(db, journal) } };
+    const owners = currentActivityOwners(db, journal);
+    return { ok: true as const, value: { cursor: saved.cursor, commands: currentCommandActivities(db, journal, owners), owners } };
   });
 }

@@ -12,9 +12,7 @@ belong to [operations](operations.md).
 | `flowcrew setup <brief> [--project <dir>] [--backend codex\|claude] [--config <file>] [--requester <session>]` | Admit a run, pin its runtime and prepare its project copy; print `run` without launching work |
 | `flowcrew start <run-id>` | Launch exactly the record returned by setup; print `run` and `operation` |
 
-The project defaults to cwd. `--backend codex|claude` chooses the backend for every role;
-without it, the run uses the first configured role's backend. Configuration defaults to the
-installed package's `config/runtime.json`; `--config` selects another runtime JSON file.
+The project defaults to cwd. See [configuration](configuration.md) for configuration selection and backend/model/effort precedence.
 `--requester` is optional frontend identity, not a launch prerequisite.
 Brief input is a file path, not stdin. All options above belong to setup; start takes only
 the returned run id and never rereads the brief file.
@@ -31,8 +29,6 @@ confirmed record. Do not retry creation into that address or delete it as an emp
 Setup preserves the failure class: invalid input exits 2, conflict exits 1, and
 unavailable or unknown exits 3, including failures after creation.
 Retired declaration keys produce an advisory on stderr ([configuration](configuration.md)).
-Use one backend for all roles of a configuration: a role configured with a different backend
-from the run's is refused when that role is first invoked.
 
 ## Read and steer
 
@@ -40,20 +36,12 @@ from the run's is refused when that role is first invoked.
 |---|---|
 | `flowcrew monitor [--port N] [--host H] [--store-root DIR ...]` | Serve the GET-only dashboard; print its URL (default `http://127.0.0.1:8795`) |
 | `flowcrew status [<run-id> [--brief]]` | Inspect one run, print its stored brief with `--brief`, or list runs across projects in the selected store |
-| `flowcrew guide <run-id> <text> [--plan <file>]` | Queue author context without interrupting; optionally propose a replacement plan |
+| `flowcrew guide <run-id> <text>` | Queue author context without interrupting |
 | `flowcrew cancel <run-id>` | Record cancellation, request cooperative controller exit and reconcile after acquiring its lifetime lock; safe to repeat ([wait/refusal](operations.md#runtime-pin-and-restart)) |
 | `flowcrew resume <run-id>` | Continue parked work using the original runtime pin |
-| `flowcrew land <run-id> [--accept-unmet C3=reason ...]` | Record human acceptance of unmet criteria, preserve the declared outputs, then delete the run's bytes; see [Preservation](operations.md#preserve-and-reclaim) |
+| `flowcrew land <run-id> [--accept-unmet C3=reason ...]` | Record human acceptance of unmet criteria, preserve declared outputs and selected Git-representable project changes, then delete the run's bytes; see [Preservation](operations.md#preserve-and-reclaim) |
 
-Repeat `--accept-unmet 'C3=reason'` for each criterion the human accepts as unmet. Land
-copies its latest gate status and evidence into the delivery's `manifest.json`, with the
-reason and time; without a gate judgment it records `not_assessed` and `not assessed`.
-The JSON result includes these entries as `acceptedUnmet`. Unknown frozen criterion ids
-and criteria passed by the latest gate are invalid (exit 2), before preservation or deletion.
-Acceptance does not change the frozen brief, gate verdict or run status. Supply it on the
-first land: once the delivery is published, land with acceptance records refuses (exit 1).
-Repeating land without records can finish cleanup even if the delivery directory was moved
-or removed; its `acceptedUnmet` result is empty. Read stored acceptance in the delivery manifest.
+Repeat `--accept-unmet 'C3=reason'` for each criterion the human accepts as unmet. See [preservation](operations.md#preserve-and-reclaim) for acceptance, archive and retry semantics.
 
 ```text
 flowcrew land <run-id> --accept-unmet 'C3=Accept plateau at 0.842'
@@ -63,9 +51,10 @@ Monitor uses the same default store as the CLI. Repeat `--store-root DIR` to rea
 multiple stores; supplying roots replaces the default. Stop the foreground server with
 Ctrl-C. The dashboard is read-only; act in the owning Claude Code or Codex session.
 
-Guidance delivery, its `pending` and `delivered` states, which runs refuse guide and resume, and
-replacement plans (`--plan`) are described in [operations](operations.md#inspect-guide-and-stop);
-see also [protocol](agent-protocol.md#scope-and-plan-revisions).
+Guidance delivery, its `pending` and `delivered` states, and which runs refuse guide and resume are described in [operations](operations.md#inspect-guide-and-stop).
+Prepare a new run with retained outputs as inputs to change workflow structure.
+
+See [preservation](operations.md#preserve-and-reclaim) for selected project changes, patch scope and declared-output archives.
 
 ## Status output
 
@@ -83,55 +72,52 @@ mean the selected store has no recorded runs or its database is unavailable.
 | `status`, `currentStage`, `stopReason`, `attention` | Current availability, active stage and why operator attention is needed |
 | `journalStatus` | The committed workflow lifecycle, separate from current controller availability |
 | `focus` | The stage to look at, decided from journal facts: the running stage, the stage a parked run stopped at, or a stage needing correction; `null` when none. It can be set when `currentStage` is `null` |
-| `gates` | Recorded gate verdicts: `stage`, `attempt`, `scope` (`progress` or `delivery`), `outcome`, the answer reference, its journal `cursor` and the optional `result` label |
+| `gates` | Recorded gate verdicts: `stage`, `attempt`, `scope` (`delivery`), `outcome`, the answer reference, its journal `cursor` and the optional `result` label |
 | `backstop` | C2 rule, gate/failure suffixes, best pass count and continuation segment; optional v4 `pausedAt` retains the recorded backstop park time |
 | optional `checkpoints` (v4) | Count of safe saved checkpoint records and latest save time (`latestAt`); a run starts at count 0 with null time; projections older than this field omit it |
 | optional `attention.cause` (v4) | `resume_refused` recorded by the activation parking owner when resume preparation fails before workflow entry; never inferred from detail text |
-| `step` | Declared command ID or author/plan/gate attempt in `label`, start time and elapsed milliseconds; nullable when unavailable |
+| `step` | Declared command ID or author/gate attempt in `label`, start time and elapsed milliseconds; nullable when unavailable |
 | `usage` | Known/partial/unknown usage, invocation count, active duration, available token/cost facts and raw references |
 | `host`, `authority` | Observed host availability, execution boundary, declared content facts and effective settings when recorded |
 | `notification`, optional `requester` | Session binding; transport is unobserved, not proof of delivery |
 | optional `interruption` | `interrupted` or `interrupted by restart` with the exact manual resume command |
 | optional `reclaimed` | Reclamation time (`at`) and retained delivery location (`delivery`), present once land has deleted the run's bytes |
-| optional `heldBytes` (v4) | Retained file sizes, hard links counted once, over the project copy, runtime pin, work root and raw evidence, excluding the controller lock. The finishing writer measures after capture; external cancel measures under control/reconciliation after controller exit. The result stays unchanged until land completes cleanup. Status only reads |
-| optional `heldSpacePending` (v4) | True for an ended, unlanded run whose retained-byte measurement is pending or failed, including old stores. `heldBytes` is absent and the dashboard's held total is incomplete; repeat cancel or land to measure |
+| optional `heldBytes` (v4) | Historical retained-byte measurement, displayed unchanged until cleanup completes; new endings do not measure directories |
+| optional `heldSpacePending` (v4) | True for ended, unlanded runs with unmeasured retained space. `heldBytes` is absent; status, ending and cancel do not schedule measurement. Unmeasured space is never shown as zero |
+| optional `retainedPaths` (v4) | Paths of the retained `run` record, `project` copy, `work` root and runtime `pin` for unmeasured space; the existing reclaim owner supplies these paths |
 | optional `title` (v4) | Declared brief frontmatter `title`, otherwise its first `# ` heading; absent when neither exists. The dashboard falls back to the first 16 characters of the run ID. |
-| optional `stages` | Current-plan stage definitions in order, then replaced definitions. Each includes purpose, role, dependencies, goal, full instruction, commands, revision, execution state, engine-attempt count, last ending, verdict and nullable recorded start/settlement times. `replacedBy` marks a historical definition without erasing its execution. |
+| optional `stages` | Fixed workflow definitions in order: purpose, role, dependencies, goal, instruction (work only), commands, revision, state, engine-attempt count, last ending, verdict, and nullable start/settlement times. |
 | optional `stages[].segments` | Recorded invocation and pause intervals: `kind`, nullable `startedAt` and `endedAt`; attempt intervals also carry engine `attempt`, `invocation` and recorded `ending` when settled. Historical aggregate intervals may carry `elapsedMs` from the measured step, so reading later does not extend recorded time. Continuations share an attempt ID; `attempts` counts distinct engine attempts. `startedAt: null` means an older projection did not retain the try time; an `ending` still records its outcome. |
 | optional `stages[].summary` | The stage's own work summary or review reason, verbatim; no run-level summary substitution. |
-| optional `stages[].commandProgress` | For a running gate, its declared command IDs with addressed reservation/receipt states: `passed`, `running`, `not_started`, `failed` or `unfinished`. Satisfied results retain this field after settlement, with `source` naming stage, attempt, invocation and result tree. Earlier invocations also have `reused: "reused from <stage/attempt>"` as a display label. A command whose latest receipt exited non-zero also carries `basis` (`pre-existing` or `introduced`; see the [brief contract](brief-contract.md#required-commands-that-already-fail-on-the-base)). |
+| optional `stages[].commandProgress` | For a running gate, its declared command IDs with addressed reservation/receipt states: `passed`, `running`, `not_started`, `failed` or `unfinished`. Satisfied results retain this field after settlement, with `source` naming stage, attempt, invocation and result tree. Earlier invocations also have `reused: "reused from <stage/attempt>"` as a display label. A historical command receipt with a base result also carries `basis` (`pre-existing` or `introduced`; see the [brief contract](brief-contract.md#required-commands-that-already-fail-on-the-base)). |
 | optional `guidance` (v4) | Each accepted guide's `guide` ID and `state` (`pending` or `delivered`, defined in [operations](operations.md#inspect-guide-and-stop)); delivered entries identify the author `invocation` (`run`, `stage`, `attempt`, invocation number). |
 | optional `activity` (v4) | The latest execution `invocation` per author or gate stage or declared command: `source` (`author`, `gate` or `command`), `stage`, optional declared `command` ID, `state` (`current` or `ended`), nullable `lastEventAt`, `lastTool`, `summary`, and `toolRunning`. `observation` is `unknown`, `observing`, `progress` or `quiet`. Only recorded tool events or command stream modification times set `lastEventAt`; provider chatter and controller polls never do. Ended records retain observations; they do not claim current progress. |
 | optional `activity[].notice` (v4) | One advisory `cursor` and `message` per quiet episode. This cursor identifies a row in the activity table, independently of `journalCursor`. A later quiet episode has a new cursor. A current quiet record reaches the dashboard's attention display and the session notice projection. Lifecycle `attention`, `stopReason` and execution policy stay unchanged. |
 | optional `commandActivity` | Compatibility view of open engine-command observations; historical journal rows retain their quiet notices. New advisory notices appear only in `activity`, so older readers never confuse their IDs with journal cursors. New consumers read `activity` for author, gate and command facts together. Activity uses an advisory SQLite table outside the decision journal; a failed activity write is logged and ignored. |
-| optional `plan` | Current `revision` and `pending` plan definitions, suitable for guidance; attempted definitions cannot be changed by human guidance. |
+| optional `plan` | Current revision and pending definitions for inspection. Guidance supplies text to an author; it cannot replace the graph. |
 | optional `startedAt`, `lastActivityAt`, `endedAt` | Recorded run start, latest committed fact time and lifecycle end. Publication/poll time does not advance activity. No age implies a stuck verdict. |
 
-New status snapshots use `status.json` v4. The file decoder also reads historical
-v2/v3 displayed snapshots under their original contract. An absent focus uses their recorded `currentStage`; an explicit focus (including `null`) is preserved. Aggregate stage start/settlement times, or the running step start and measured elapsed time, become stage intervals in this one decoder; no per-attempt times are invented. The publisher
-alone publishes journal facts to this file. CLI status/list reads those facts from
-the journal and applies a read-only availability overlay to stdout without rewriting `status.json`. The monitor and
-session hook read v4 files and apply the same overlay without writing it back.
-Historical v2 retains recorded availability; v3 still observes the controller, but
-its already-displayed stage values are read directly, without a second stage overlay.
-Journal-only v3 files written by development builds are not supported; no released engine wrote them.
+For snapshot versions, record compatibility and continuation after upgrading, see
+[runtime pin and restart](operations.md#runtime-pin-and-restart).
+
+The publisher alone writes journal facts to this file. CLI status/list reads those
+facts from the journal and applies a read-only availability overlay to stdout without
+rewriting `status.json`. The monitor and session hook read v4 files and apply the same overlay.
 A static file is a timestamped publication, not continuous liveness proof.
 
 Controller availability and recorded-group closure are separate: a dead controller can
 leave a live owned group. `host.activation` carries the controller identity and its
-active/inactive/unknown observation with `checkedAt`. For v3/v4, public readers show a dead
+active/inactive/unknown observation with `checkedAt`. For v4, public readers show a dead
 controller as `interrupted` and unavailable observation as `unknown`; the producer file
-can still say `running`. Historical v2 files keep their recorded availability; a changed
-recorded boot exposes `interrupted by restart` when continuation is eligible.
+can still say `running`. A changed recorded boot exposes `interrupted by restart` when continuation is eligible.
 `journalStatus` retains the committed lifecycle; `statusSince` is its journal cursor.
-Displayed stage states belong to public output and historical v2/v3 files; v4 files
+Displayed stage states belong to public output; v4 files
 carry journal stage dispositions. New output for a run that is not running has no
 current stage or step. Historical files may retain a parked current stage. Continuation is
 manual. Status exits zero for valid inspection of failed/cancelled runs.
 Unknown or partial usage must remain visibly unknown or partial.
 
-Cancel and land wait up to one 30,758-ms controller observation window before refusing
-unconfirmed exit with retained-work and repeat-cancel/land advice; see [operations](operations.md#runtime-pin-and-restart).
+Maintenance waits and unconfirmed-exit recovery are described in [operations](operations.md#runtime-pin-and-restart).
 
 ## Exits and storage
 

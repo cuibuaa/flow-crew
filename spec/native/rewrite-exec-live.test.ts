@@ -5,7 +5,6 @@ import { join, resolve } from 'node:path';
 import { tmpdir } from 'node:os';
 import { readFileSync } from 'node:fs';
 import { initializeState, openJournal, putEvidence, storeEvidence, recordOperation } from '../../dist-rewrite/records/state.js';
-import { TERMINAL_GRACE_MS } from '../../dist-rewrite/host/process.js';
 import { readEvidence } from '../../dist-rewrite/records/evidence.js';
 import { createClaudeAdapter } from '../../dist-rewrite/exec/claude.js';
 import { createCodexAdapter } from '../../dist-rewrite/exec/codex.js';
@@ -46,13 +45,12 @@ async function harness(backend: 'codex' | 'claude', script: string, environment:
 }
 it.each([['codex', ''], ['claude', ''], ['claude', 'exit-tail']] as const)('%s real adapter %s completes independently of filesystem watchers', async (backend, mode) => {
   const activities: ActivityEvent[] = [], beforeExit: Promise<boolean>[] = [];
-  let live: LiveInvocation | undefined, steering: Promise<string> | undefined, marker = '';
+  let live: LiveInvocation | undefined, marker = '';
   const { journal, context, request } = await harness(backend, 'spec/native/fixtures/provider-live.mjs', root => ({
     EXIT_MARKER: marker = join(root, 'exited'), FINAL_WITHOUT_NEWLINE: mode }));
   const reply = get(await (backend === 'codex' ? createCodexAdapter(context) : createClaudeAdapter(context)).invoke(await request('Use initial answer', {
     onLive(value) { expect(backend).toBe('claude'); live = value; }, onActivity(event) {
       activities.push(event); beforeExit.push(access(marker).then(() => false, () => true));
-      if (backend === 'claude' && !mode && event.kind === 'tool-start') steering = live!.steer('Use steered answer');
     } })));
   const carrier = JSON.parse(Buffer.from(get(await readEvidence(journal, reply.raw))).toString());
   expect(carrier.process.guarantee).toBe('marker');
@@ -63,11 +61,8 @@ it.each([['codex', ''], ['claude', ''], ['claude', 'exit-tail']] as const)('%s r
   expect(watcher).not.toHaveBeenCalled();
   expect(activities.map(event => event.kind)).toEqual(['tool-start', 'tool-end', 'message', 'turn-end']);
   expect(JSON.stringify(activities)).not.toContain('synthetic secret');
-  expect(JSON.parse(Buffer.from(get(await readEvidence(journal, reply.answerBytes!))).toString())).toEqual({ answer: backend === 'claude' && !mode ? 'steered' : 'initial' });
-  if (backend === 'claude') {
-    if (!mode) expect(await steering).toBe('delivered');
-    expect(await live!.steer('late')).toBe('ended');
-  } else expect(live).toBeUndefined();
+  expect(JSON.parse(Buffer.from(get(await readEvidence(journal, reply.answerBytes!))).toString())).toEqual({ answer: 'initial' });
+  expect(live).toBeUndefined();
 }, 60000);
 it('a Claude result closes the owner at the terminal event although its tool stays blocked on stdin', async () => {
   let pid = '';
@@ -90,22 +85,3 @@ it('a Claude result closes the owner at the terminal event although its tool sta
     try { process.kill(Number(readFileSync(pid, 'utf8')), 'SIGKILL'); } catch { }
   }
 });
-// A guide is delivered when Claude echoes it (consumes it into a turn), never at the write; a result with a written but
-// unechoed guide is not terminal, since Claude runs another turn for that guide.
-it.each([
-  ['consumed in-turn: delivered, one result', 'in-turn', 'tool-start', 'delivered', 1, 'second'],
-  ['written after the last tool boundary: the invocation waits for the second turn, which outlasts the grace period', 'after-boundary', 'tool-end', 'delivered', 2, 'second'],
-  ['provider exits at its result without consuming it: stays pending', 'exit-at-result', 'tool-end', 'ended', 1, 'first'],
-] as const)('guide %s', async (_name, mode, trigger, outcome, results, answer) => {
-  let live: LiveInvocation | undefined, steering: Promise<string> | undefined;
-  const { journal, context, request } = await harness('claude', 'spec/native/fixtures/provider-guided.mjs', () => ({
-    MODE: mode, SECOND_TURN_MS: String(TERMINAL_GRACE_MS + 1500) }));
-  const reply = get(await createClaudeAdapter(context).invoke(await request(JSON.stringify({ answer: 'first' }), {
-    onLive(value) { live = value; }, onActivity(event) { if (event.kind === trigger) steering ??= live!.steer(JSON.stringify({ answer: 'second' })); } })));
-  const carrier = JSON.parse(Buffer.from(get(await readEvidence(journal, reply.raw))).toString());
-  const stdout = Buffer.from(get(await readEvidence(journal, carrier.process.stdout))).toString();
-  expect(await steering).toBe(outcome);
-  expect(stdout.split('\n').filter(line => line.includes('"type":"result"'))).toHaveLength(results);
-  expect(reply).toMatchObject({ ending: 'delivered', closure: 'dead' });
-  expect(JSON.parse(Buffer.from(get(await readEvidence(journal, reply.answerBytes!))).toString())).toEqual({ answer });
-}, 30000);

@@ -1,6 +1,7 @@
+import type { Invocation, AttemptAddress } from './runtime.js';
+
 /**
- * Live invocation contract (0.12.0). Shared by the loop (guidance), provider adapters (mid-turn steering and live
- * events) and observers (activity, status, monitor). Adapters produce; the loop and observers consume.
+ * Live invocation contract (0.12.0). Shared by the loop, provider adapters (live events) and observers (activity, status, monitor). Adapters produce; the loop and observers consume.
  */
 
 /** Outcome of queueing text into a running author turn through the provider's native mid-turn input. */
@@ -28,8 +29,27 @@ export interface ActivityEvent {
 }
 
 export interface LiveHooks {
-  /** Called once, when the provider is ready to accept steering for this invocation. */
+  /** Historical adapter capability; current adapters do not offer live guidance. */
   readonly onLive?: (live: LiveInvocation) => void;
   /** Called for each decoded provider event while the invocation runs, in observation order. */
   readonly onActivity?: (event: ActivityEvent) => void;
 }
+
+export interface ActivitySample { readonly stdout: number; readonly stderr: number; readonly lastEventAt?: string | null; }
+export type ActivityState = 'observing' | 'progress' | 'quiet' | 'unknown';
+export interface ExecutionActivity {
+  readonly invocation: Invocation;
+  readonly source: 'author' | 'gate' | 'command';
+  readonly command?: string;
+  readonly stage: string | null;
+  readonly state: 'current' | 'ended';
+  readonly lastEventAt: string | null;
+  readonly lastTool: string | null;
+  readonly summary: string | null;
+  readonly toolRunning: boolean;
+  readonly observation: ActivityState;
+  readonly sample?: { readonly at: number; readonly value: ActivitySample; readonly progressAt: number };
+  readonly notice?: { readonly cursor: number; readonly message: 'no observed progress for 10 min' };
+}
+export interface GuideDelivery { readonly guide: string; readonly invocation: AttemptAddress; }
+export interface GuideStatus { readonly guide: string; readonly state: 'pending' | 'delivered'; readonly invocation?: AttemptAddress; }

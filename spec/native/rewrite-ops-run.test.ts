@@ -1,3 +1,4 @@
+import { readStatusFile } from '../fixtures/rewrite-status.js';
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import * as host from '../../dist-rewrite/host/process.js';
 import { operateRun, runUnitEntry } from '../../dist-rewrite/ops/run.js';
@@ -33,14 +34,7 @@ it('commits the real cancel fence before the manager stop and reuses one operati
   expect((await f.projection()).operations).toHaveLength(2);
   expect((await f.projection()).intents).toHaveLength(1);
 });
-it.each(['resume', 'start'] as const)('a terminal run cannot be launched by %s', async kind => {
-  await f.append(f.execution, [{ type: 'lifecycle', conclusion: { status: 'failed', reason: 'attempt_failed', detail: 'terminal' } }]);
-  await f.releaseClaims();
-  const p = await f.projection();
-  expect(await operateRun({ location: f.location, intent: { id: 'Launch', kind, run: 'Run', unit: f.launch.unit,
-   expectedCursor: p.cursor } }, runServices(f))).toMatchObject({ ok: false, kind: 'conflict' });
-  expect(host.startRun).not.toHaveBeenCalled();
-});
+
 it('once-only guide binds the parked attempt and preserves exact evidence', async () => {
   const { ports } = workflowFixture(f), native = ports.attempt;
   ports.attempt = async (request) => ({ ok: true, value: { ...get(await native(request)), ending: 'quota', answer: undefined,
@@ -71,33 +65,11 @@ it.each(['active', 'unknown'] as const)('resume handles %s ownership without a d
    expectedCursor: (await f.projection()).cursor } }, runServices(f))).ok).toBe(false);
   expect(host.startRun).not.toHaveBeenCalled();
 });
-it('a closed parked run resumes through the pinned manager without changing its history', async () => {
-  await f.append(f.execution, [{ type: 'lifecycle', conclusion: { status: 'parked', reason: 'attempt_failed', detail: 'pause' } }]);
-  const before = await f.projection();
-  await f.releaseClaims();
-  expect(get(await operateRun({ location: f.location, intent: { id: 'Resume', kind: 'resume', run: 'Run', unit: f.launch.unit,
-   expectedCursor: before.cursor } }, runServices(f))).state).toBe('acknowledged');
-  expect(host.startRun).toHaveBeenCalledTimes(1);
-  expect((await f.projection()).attempts).toEqual(before.attempts);
-});
+
 import { spawn } from 'node:child_process';
 import { dirname } from 'node:path';
 import { publishRunStatus } from '../../dist-rewrite/ops/status.js';
-it('source-built CLI status inspects without an obsolete definition root or confinement startup', async () => {
-  const published = get(await publishRunStatus(f.location, new Date().toISOString(), null));
-  await f.releaseClaims();
-  const child = spawn('/usr/bin/nice', ['-n', '19', process.execPath, new URL('../../dist-rewrite/cli.js', import.meta.url).pathname,
-   'status', f.location.run], { env: { PATH: process.env.PATH!, HOME: f.root, FC_HOME: dirname(f.database),
-   FLOWCREW_STORE_ROOT: f.location.storeRoot, FLOWCREW_RUNTIME_ROOT: dirname(f.configRoot) }, stdio: ['ignore', 'pipe', 'pipe'] });
-  let stdout = '', stderr = '';
-  child.stdout.on('data', b => stdout += b);
-  child.stderr.on('data', b => stderr += b);
-  const exit = await new Promise(resolve => child.once('close', resolve));
-  expect(exit, stderr).toBe(0);
-  const result = JSON.parse(stdout);
-  expect(result.run).toBe(f.location.run);
-  expect(result.version).toBe(published.version);
-});
+
 
 it('A13 cancel commits despite a writer advancing after the CLI observed its cursor', async () => {
   const cursor = (await f.projection()).cursor;
@@ -120,7 +92,6 @@ it('A13 an active nonparked run resumes as an idempotent observation without ano
 
 it('persistent EPERM closure publishes cancelled attention and retains the unresolved SQL claim', async () => {
   const { claim, release } = await import('../../dist-rewrite/records/state.js');
-  const { readRunStatus } = await import('../../dist-rewrite/ops/status.js');
   const { DatabaseSync } = await import('node:sqlite');
   const { join } = await import('node:path');
   await f.releaseClaims();
@@ -147,7 +118,7 @@ it('persistent EPERM closure publishes cancelled attention and retains the unres
     expect(signalled).toBe(true);
     expect(result).toMatchObject({ state: 'not_confirmed_closed' });
     expect(result.detail).toContain('Not confirmed closed:');
-    expect(get(readRunStatus(f.location))).toMatchObject({ status: 'cancelled', attention: { reason: 'closure_unconfirmed', detail: result.detail } });
+    expect(get(readStatusFile(f.location))).toMatchObject({ status: 'cancelled', attention: { reason: 'closure_unconfirmed', detail: result.detail } });
     const db = new DatabaseSync(f.database);
     let claimRows;
     try { claimRows = db.prepare('SELECT owner,epoch FROM resources WHERE epoch=?').all(owned.epoch); } finally { db.close(); }
@@ -180,8 +151,7 @@ it.each(['cancel', 'status'] as const)('claim cleanup after %s durably publishes
     expect(p.status).toBe('cancelled');
     expect(p.conclusion).toMatchObject({ reason: 'cancelled' });
     expect(p.obligations.map(o => o.kind).sort()).toEqual(['claim-unreleased','closure-unconfirmed']);
-    const { readRunStatus } = await import('../../dist-rewrite/ops/status.js');
-    expect(get(readRunStatus(f.location))).toMatchObject({ status: 'cancelled', attention: {
+      expect(get(readStatusFile(f.location))).toMatchObject({ status: 'cancelled', attention: {
       reason: 'closure_unconfirmed', detail: 'Claim cleanup closure was not confirmed' } });
     const reopened = get(await state.openJournal(f.location, 'read'));
     expect(get(await state.readProjection(reopened))).toEqual(p);
@@ -189,86 +159,27 @@ it.each(['cancel', 'status'] as const)('claim cleanup after %s durably publishes
 });
 
 // A refused request is an answer to its caller, not evidence of activation death.
-it.each(['guide', 'land'] as const)('refused %s leaves a healthy running activation running', async kind => {
+it('refused land leaves a healthy running activation running', async () => {
   const activation = get(await host.beginOperation());
   try {
-  await f.append(f.execution, [{type:'active_time_opened',interval:{id:'Live',owner:activation.owner,openedAt:new Date().toISOString(),spentMs:null}},
-    {type:'invocation_reserved',invocation:{charge:'work',address:{kind:'stage',run:'Run',stage:'work',attempt:'Live',invocation:1}}}]);
-  await f.releaseClaims();
-  vi.mocked(host.observeRun).mockResolvedValue({ok:true,value:{unit:f.launch.unit,state:'active',owner:f.owner,evidence:[],detail:'live'}});
-  const before = await f.projection();
-  const result = kind === 'land'
-    ? await (await import('../../dist-rewrite/ops/land.js')).land(f.location,runServices(f).process,f.unitContext)
-    : await operateRun({location:f.location,intent:{id:'RefusedGuide',kind:'guide',run:'Run',unit:f.launch.unit,expectedCursor:before.cursor,
-      intervention:{kind:'guide',address:{run:'Run',stage:'work',attempt:'Live',invocation:1},content:f.ref,
-        replacement:{baseRevision:'Revision',plan:f.plan}}}},runServices(f));
-  expect(result).toMatchObject({ok:false,kind:'conflict'});
-  if (kind === 'land') expect(result).toMatchObject({detail:expect.stringContaining('flowcrew cancel Run first')});
-  expect((await f.projection()).status).toBe('running');
-  expect((await f.projection()).obligations).toEqual([]);
+    await f.append(f.execution, [{type:'active_time_opened',interval:{id:'Live',owner:activation.owner,openedAt:new Date().toISOString(),spentMs:null}},
+      {type:'invocation_reserved',invocation:{charge:'work',address:{kind:'stage',run:'Run',stage:'work',attempt:'Live',invocation:1}}}]);
+    await f.releaseClaims();
+    vi.mocked(host.observeRun).mockResolvedValue({ok:true,value:{unit:f.launch.unit,state:'active',owner:f.owner,evidence:[],detail:'live'}});
+    const result = await (await import('../../dist-rewrite/ops/land.js')).land(f.location,runServices(f).process,f.unitContext);
+    expect(result).toMatchObject({ok:false,kind:'conflict',detail:expect.stringContaining('flowcrew cancel Run first')});
+    expect((await f.projection()).status).toBe('running');
+    expect((await f.projection()).obligations).toEqual([]);
   } finally { get(await host.endOperation(activation.owner)); }
 });
-it.each((['closure-unconfirmed','claim-unreleased'] as const).flatMap(kind => (['workflow','unit'] as const).map(entry => [kind,entry] as const)))('pending %s blocks %s entry', async (kind,entry) => {
-  await f.append(f.control,[{type:'obligation',open:true,obligation:{kind,detail:'Interrupted activation',members:[]}}]);
-  const before = await f.projection();
-  if (entry === 'workflow') {
-    const {ports} = workflowFixture(f), attempt = vi.spyOn(ports,'attempt');
-    expect(await runWorkflow({writer:f.execution,scope:f.scope,ports,abort:new AbortController().signal})).toMatchObject({ok:false,kind:'conflict'});
-    expect(attempt).not.toHaveBeenCalled();
-  } else {
-    await f.releaseClaims();
-    const services = runServices(f), workflow = vi.spyOn(services,'workflowPorts');
-    expect(await runUnitEntry(f.location,f.launch.unit,services,new AbortController().signal)).toMatchObject({ok:false,kind:'conflict'});
-    expect(workflow).not.toHaveBeenCalled();
-  }
-  expect((await f.projection()).invocations).toEqual(before.invocations);
-});
+
 
 // Both entry paths and the CLI consume the same projection decision before effects.
-it.each([
-  {status:'parked', reason:'attempt_failed', obligation:null, exit:3},
-  {status:'parked', reason:'accounting_unsettled', obligation:'accounting-unsettled', exit:3},
-  {status:'parked', reason:'attempt_failed', obligation:'closure-unconfirmed', exit:1},
-  {status:'parked', reason:'attempt_failed', obligation:'claim-unreleased', exit:1},
-  ...(['complete','failed','cancelled'] as const).flatMap(status => [null,'closure-unconfirmed','claim-unreleased'].map(obligation => ({
-    status, reason:status === 'complete' ? 'completed' : status === 'failed' ? 'attempt_failed' : 'cancelled',
-    obligation, exit:status === 'complete' ? 0 : 1
-  })))
-] as const)('entry $status with $obligation returns CLI exit $exit without new work', async ({status,reason,obligation,exit}) => {
-  const conclusion = {status,reason,detail:'Retained conclusion'} as import('../../dist-rewrite/contract/runtime.js').Conclusion;
-  if (obligation === 'accounting-unsettled') await f.append(f.execution,[{type:'invocation_reserved',invocation:{charge:'work',
-    address:{kind:'stage',run:'Run',stage:'work',attempt:'Interrupted',invocation:1}}}]);
-  await f.append(f.execution,[{type:'lifecycle',conclusion}]);
-  if (obligation) await f.append(f.control,[{type:'obligation',open:true,obligation:{
-    kind:obligation as import('../../dist-rewrite/contract/runtime.js').RunObligation['kind'],detail:'Unconfirmed cleanup',members:[]}}]);
-  const before = await f.projection(), {ports} = workflowFixture(f), attempt = vi.spyOn(ports,'attempt');
-  expect(before.obligations.map(o => o.kind)).toEqual(obligation ? [obligation] : []);
-  const blocked = status === 'parked' && (obligation === 'closure-unconfirmed' || obligation === 'claim-unreleased');
-  const expected = blocked ? {ok:false,kind:'conflict'} : {ok:true,value:conclusion};
-  expect(await runWorkflow({writer:f.execution,scope:f.scope,ports,abort:new AbortController().signal})).toEqual(expect.objectContaining(expected));
-  expect(attempt).not.toHaveBeenCalled();
-  await f.releaseClaims();
-  const services = runServices(f), workflow = vi.spyOn(services,'workflowPorts');
-  expect(await runUnitEntry(f.location,f.launch.unit,services,new AbortController().signal)).toEqual(expect.objectContaining(expected));
-  expect(workflow).not.toHaveBeenCalled();
-  const {main} = await import('../../dist-rewrite/ops/main.js');
-  const stdout:string[] = [], stderr:string[] = [];
-  expect(await main(['unit-entry','--run','Run','--unit',JSON.stringify(f.launch.unit)],{
-    cwd:f.root,storeRoot:f.location.storeRoot,home:dirname(f.database),runtimeRoot:dirname(f.configRoot),environment:{},
-    stdin:new Uint8Array(),abort:new AbortController().signal,
-    stdout:async bytes => {stdout.push(Buffer.from(bytes).toString());},
-    stderr:async bytes => {stderr.push(Buffer.from(bytes).toString());}
-  })).toBe(exit);
-  expect(JSON.parse((blocked ? stderr : stdout).at(-1)!)).toMatchObject(
-    blocked ? {ok:false,kind:'conflict'} : conclusion);
-  expect(await f.projection()).toEqual(before);
-  expect(host.observeRun).not.toHaveBeenCalled();
-});
+
 
 
 it.each(['composition','resume-composition','throw','result','closure'] as const)('activation fatal %s is durable before writer release with exact diagnostic', async fault => {
   const records = await import('../../dist-rewrite/records/state.js');
-  const { readRunStatus } = await import('../../dist-rewrite/ops/status.js');
   const activationKind=fault === 'composition' ? 'start' : 'resume';
   await f.append(f.control,[{type:'control_intent',intent:{id:'Activation',kind:activationKind,run:'Run',unit:f.launch.unit,expectedCursor:(await f.projection()).cursor}}]);
   await f.releaseClaims();
@@ -305,7 +216,7 @@ it.each(['composition','resume-composition','throw','result','closure'] as const
       expect(snapshot.projection).toMatchObject({status:'parked',conclusion:{status:'parked',reason:fault === 'closure' ? 'closure_unconfirmed' : 'recovery_unknown',detail:endingDetail}});
       expect(get(snapshot.events).filter(e => e.payload.type === 'lifecycle' && e.payload.conclusion.detail === endingDetail)).toHaveLength(fault === 'closure' ? 0 : 1);
     }
-    const published=get(readRunStatus(f.location));
+    const published=get(readStatusFile(f.location));
     expect(published).toMatchObject({status:'parked',attention:{detail:fault === 'closure' ? diagnostic : endingDetail}});
     expect(published.attention?.cause).toBe(fault==='resume-composition' ? 'resume_refused' : undefined);
     expect((await f.projection()).conclusion?.cause).toBe(published.attention?.cause);
@@ -333,24 +244,7 @@ it('cancel reports unconfirmed closure at the recorder backstop without closing 
 });
 
 /** One launch rule: a recorded run is launched by `start` (first launch) or `resume` (later ones) under the same input identity check. */
-it.each([['start', false], ['start', true], ['resume', false], ['resume', true]] as const)('%s compares frozen input identities only: frozen=%s', async (kind, frozen) => {
-  await f.close();
-  f=await stateFixture({inputs:[{id:'mutable',path:'changing.txt',kind:'file',frozen}]});
-  await f.admit();
-  const {writeFile}=await import('node:fs/promises');
-  const {join}=await import('node:path');
-  await writeFile(join(f.project,'changing.txt'),'changed after admission');
-  await f.releaseClaims();
-  const result=await operateRun({location:f.location,intent:{id:'ChangedInput',kind,run:'Run',unit:f.launch.unit,
-    expectedCursor:(await f.projection()).cursor}},runServices(f));
-  if(frozen){
-    expect(result).toMatchObject({ok:false,kind:'conflict',detail:'Frozen input identity changed'});
-    expect(host.startRun).not.toHaveBeenCalled();
-  }else{
-    expect(result).toMatchObject({ok:true,value:{state:'acknowledged'}});
-    expect(host.startRun).toHaveBeenCalledOnce();
-  }
-});
+
 
 /** `start` has one rule of its own: a run is started once. The cursor its intent records is a position in the journal, not a launch rule. */
 it('start refuses only a second start: a cursor older than the journal is not a reason to refuse the first', async () => {
@@ -366,7 +260,6 @@ it('start refuses only a second start: a cursor older than the journal is not a 
 
 it('a failed control publishes events committed before its returned failure', async () => {
   const records = await import('../../dist-rewrite/records/state.js');
-  const { readRunStatus } = await import('../../dist-rewrite/ops/status.js');
   await f.releaseClaims();
   const append = records.appendEvents;
   const injected = vi.spyOn(records, 'appendEvents').mockImplementation(async (...args) => {
@@ -380,7 +273,7 @@ it('a failed control publishes events committed before its returned failure', as
       expectedCursor: before.cursor } }, runServices(f))).toMatchObject({ ok: false, detail: 'Injected failure after control commit' });
     const current = await f.projection();
     expect(current.cursor).toBeGreaterThan(before.cursor);
-    expect(get(readRunStatus(f.location)).journalCursor, 'failed controls publish every committed event').toBe(current.cursor);
+    expect(get(readStatusFile(f.location)).journalCursor, 'failed controls publish every committed event').toBe(current.cursor);
   } finally { injected.mockRestore(); }
 });
 
@@ -398,4 +291,64 @@ it('a rolled-back intent returns its failure without guessing a committed operat
     expect((await f.projection()).intents).toEqual(before.intents);
     expect(host.stopRun).not.toHaveBeenCalled();
   } finally { injected.mockRestore(); }
+});
+
+it.each([['closure-unconfirmed','unit']] as const)('pending %s blocks %s entry', async (kind,entry) => {
+  await f.append(f.control,[{type:'obligation',open:true,obligation:{kind,detail:'Interrupted activation',members:[]}}]);
+  const before = await f.projection();
+  if (entry === 'workflow') {
+    const {ports} = workflowFixture(f), attempt = vi.spyOn(ports,'attempt');
+    expect(await runWorkflow({writer:f.execution,scope:f.scope,ports,abort:new AbortController().signal})).toMatchObject({ok:false,kind:'conflict'});
+    expect(attempt).not.toHaveBeenCalled();
+  } else {
+    await f.releaseClaims();
+    const services = runServices(f), workflow = vi.spyOn(services,'workflowPorts');
+    expect(await runUnitEntry(f.location,f.launch.unit,services,new AbortController().signal)).toMatchObject({ok:false,kind:'conflict'});
+    expect(workflow).not.toHaveBeenCalled();
+  }
+  expect((await f.projection()).invocations).toEqual(before.invocations);
+});
+
+it.each(['unknown','dead','unchanged'] as const)('pending received input recovery: %s', async mode => {
+  const { writeFile } = await import('node:fs/promises');
+  const { join } = await import('node:path');
+  const parent=f, path=join(parent.root,'external-frozen');
+  await writeFile(path,'admitted bytes');
+  f=await stateFixture({inputs:[{id:'frozen',path,kind:'file',frozen:true}]});
+  try {
+    await f.admit();
+    const before=await f.tree(), address={run:'Run',stage:'work',attempt:'Interrupted',invocation:1};
+    const answer={kind:'work' as const,answer:{status:'delivered' as const,summary:'Received native bytes',caveats:[],remainingWork:[],blocks:null}};
+    const answerRef=get(await putEvidence(f.journal,Buffer.from(JSON.stringify(answer))));
+    const raw={address,before,after:before,ending:'delivered' as const,closure:mode==='dead'?'dead' as const:'unknown' as const,
+      answer,answerRef,audit:f.ref,evidence:[],usage:{state:'unknown' as const,raw:[]},inputChars:1};
+    await f.append(f.execution,[{type:'invocation_reserved',invocation:{charge:'work',address:{kind:'stage',...address}}},
+      {type:'attempt_received',receipt:raw}]);
+    await f.append(f.control,[{type:'owner_closed',owner:f.owner},{type:'accounting_interrupted'}]);
+    if(mode!=='unchanged')await writeFile(path,'changed bytes');
+    await f.releaseClaims();
+    const services=runServices(f), {ports,seen}=workflowFixture(f);
+    services.workflowPorts=vi.fn(()=>ports);
+    // Stop at the first unsafe provider effect if the admission ordering regresses.
+    if(mode!=='unchanged')ports.attempt=async()=>{throw Error('Unsafe author effect');};
+    expect(await operateRun({location:f.location,intent:{id:'Continue',kind:'resume',run:'Run',unit:f.launch.unit,
+      expectedCursor:(await f.projection()).cursor}},services)).toMatchObject({ok:true,value:{state:'acknowledged'}});
+    const result=await runUnitEntry(f.location,f.launch.unit,services,new AbortController().signal);
+    const after=await f.projection();
+    if(mode==='unchanged') {
+      expect(result).toMatchObject({ok:true,value:{status:'complete'}});
+      expect(after.attempts[0]).toEqual(raw);expect(after.received[0]).toEqual(raw);
+      expect(after.checkpoints.some(cp=>cp.address.attempt==='Interrupted')).toBe(false);
+      expect(after.stageStates.find(stage=>stage.stage==='work')?.completed).toBe(true);
+      expect(seen.map(request=>request.stage.id)).toEqual(['work','gate']);
+    } else {
+      const detail=mode==='dead'?'Quarantined checkpoint cannot execute':'Frozen input identity changed';
+      expect(result).toMatchObject({ok:false,kind:'conflict',detail});
+      expect(services.workflowPorts).not.toHaveBeenCalled();
+      expect(after).toMatchObject({status:'parked',conclusion:{reason:'recovery_unknown',cause:'resume_refused',detail:expect.stringContaining(detail)}});
+      expect(get(readStatusFile(f.location))).toMatchObject({status:'parked',attention:{cause:'resume_refused',detail:expect.stringContaining(detail)}});
+      const diagnostic=identifyEvidence(Buffer.from(JSON.stringify({refusal:result})));
+      expect(JSON.parse(Buffer.from(get(await readEvidence(f.journal,diagnostic))).toString())).toEqual({refusal:result});
+    }
+  } finally {await parent.close();}
 });

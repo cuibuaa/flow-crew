@@ -16,7 +16,6 @@
     "test": "nice -n 19 npm run test:portable && nice -n 19 npm run test:native",
     "test:portable": "nice -n 19 vitest run --project portable",
     "test:native": "nice -n 19 vitest run --project native",
-    "test:benchmark": "nice -n 19 node --import tsx spec/benchmark/fixtures/rewrite-acceptance/baseline.mts",
     "test:isolation": "nice -n 19 sh scripts/test-isolation.sh",
     "test:package": "nice -n 19 node scripts/package-install.mjs"
   },
@@ -48,6 +47,7 @@
     "guide",
     "README.md",
     "LICENSE",
+    "THIRD_PARTY_NOTICES.md",
     "dist-rewrite",
     "integrations/claude/flowcrew-session.mjs",
     "rewrite-src/contract/status.mjs",

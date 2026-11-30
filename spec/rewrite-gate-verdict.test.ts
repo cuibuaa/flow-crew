@@ -69,7 +69,7 @@ describe('gate verdict slim', () => {
     for (const outcome of ['accepted', 'accepted_blocked']) {
       const value = answer(outcome, { first: pass, last: pending });
       expect(answerSchema(context).parse(value).ok).toBe(false);
-      expect(answerSchema({ ...context, final: false }).parse(value).ok).toBe(true);
+      expect(answerSchema({ ...context, final: false }).parse(value).ok).toBe(false);
     }
   });
 });

@@ -3,7 +3,6 @@ import {identity, currentBoot, nativeTool, observeController} from './identity.m
 export {identity, ownIdentity, nativeTool, observeStatus, observeController} from './identity.mjs';
 export { ActivityWindow, sampleActivity, INACTIVITY_MESSAGE, authorActivity, quietObservation,
   type ExecutionActivity, type GuideDelivery, type GuideStatus } from './activity.js';
-import { mkdirSync, realpathSync, readdirSync, lstatSync, writeFileSync } from 'node:fs';
 import { isAbsolute, resolve } from 'node:path';
 import { spawn, execFile } from 'node:child_process';
 import { readFile, open, rm, access, stat, readdir } from 'node:fs/promises';
@@ -12,7 +11,7 @@ import { promisify, isDeepStrictEqual } from 'node:util';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import type { Id, Ref, Result } from '../contract/brief.js';
-import type { Owner, OwnerState, RunRef, RunObservation, OwnedProgram, ProcessReceipt, InvocationContext, GitContext, JournalPayload, Writer }
+import type { Owner, OwnerState, RunRef, RunObservation, OwnedProgram, ProcessReceipt, JournalPayload, Writer }
   from '../contract/runtime.js';
 const execute = promisify(execFile);
 const bad = (kind: 'invalid' | 'conflict' | 'unavailable' | 'unknown', detail: string): Result<never> => ({ ok: false, kind, detail });
@@ -38,7 +37,7 @@ export interface RunContext {
   readonly database: string;
   readonly storeRoot: string;
   readonly environment: Readonly<Record<string, string>>;
-  pending(run: RunRef): Promise<Result<readonly Owner[]>>;
+  pending(run: RunRef): Promise<Result<readonly (Owner & { readonly process?: ProcessReceipt })[]>>;
   observation(run: RunRef): Promise<Result<RunObservation | null>>;
 }
 export interface OperationRequest { readonly module: string; readonly method: string; readonly args: readonly unknown[]; }
@@ -61,11 +60,16 @@ async function matching(owner: Owner): Promise<boolean | undefined> {
     current.group === owner.group; }
   catch (error) { if ((error as NodeJS.ErrnoException).code === 'ENOENT') return undefined; return undefined; }
 }
-/** Authentication uses a recorded birth, including surviving member births when the leader died. */
-async function authenticated(owner: Owner): Promise<boolean> {
-  if (await matching(owner)) return true;
-  for (const member of owner.members ?? []) if (await matching({ ...member, group: owner.group, authority: owner.authority })) return true;
-  return false;
+/** A matching recorded birth authenticates; false means foreign evidence, undefined means identities are unavailable. */
+async function authenticated(owner: Owner): Promise<boolean | undefined> {
+  let observed = await matching(owner);
+  if (observed) return true;
+  for (const member of owner.members ?? []) {
+    const match = await matching({ ...member, group: owner.group, authority: owner.authority });
+    if (match) return true;
+    if (match === false) observed = false;
+  }
+  return observed;
 }
 export async function probeOwner(owner: Owner): Promise<OwnerState> {
   const group = groupState(owner);
@@ -223,6 +227,9 @@ const closing = new Map<string, Promise<ClosureResult>>();
 /** Exactly one dispatch owns normal completion, cancellation and recovery. Old owners remain group-only. */
 export async function closeOperation(owner: Owner): Promise<ClosureResult> {
   const id = key(owner), prior = closing.get(id); if (prior) return prior;
+  // Signalling never drains. Each containment branch settles the recorded group at most once.
+  const group = async (first: Awaited<ReturnType<typeof drainOperation>>) =>
+    !first.ok ? first : first.value === 'dead' ? ok('dead' as const) : emptied(owner);
   const pending = (async (): Promise<ClosureResult> => {
     // Processes never survive a reboot: an owner recorded on another boot is dead whatever its facility, and
     // its recorded group or pid may now belong to unrelated work, so nothing is probed or signalled.
@@ -239,17 +246,15 @@ export async function closeOperation(owner: Owner): Promise<ClosureResult> {
       case 'marker': {
         const marker = owner.containment.marker;
         const first = await drainOperation(owner), unknown = new Set<number>(), started = performance.now();
-        // The group observation above predates the marker pass. When it could not authenticate the group (the leader died and
-        // no member birth was persisted yet, or a killed member is still exiting), the marker pass is what retires the
-        // survivors, so the group is observed again after it, within the one drain backstop, and that observation decides.
-        const group = async () => first.ok || !isUnconfirmedClosure(first) ? first : emptied(owner);
+        // Observe after the marker pass, which can retire survivors without a recorded group birth.
+        // A signal refusal stays a refusal; an uncertain observation gets the same one drain as the group-only branch.
         for (;;) {
           let scan: MarkerScan;
           try { scan = await scanMarker(marker); }
-          catch { const final = await group(); return final.ok ? { ...final, guarantee: 'marker', unknownPids: [...unknown],
+          catch { const final = await group(first); return final.ok ? { ...final, guarantee: 'marker', unknownPids: [...unknown],
             detail: 'marker: best effort; current-user environment scan unavailable, descendant fate unknown; no unverified process signalled. Owner retired.' } : final; }
           scan.unknownPids.forEach(pid => unknown.add(pid));
-          if (!scan.pids.length) { const final = await group(); return final.ok ? { ...final, guarantee: 'marker', unknownPids: [...unknown],
+          if (!scan.pids.length) { const final = await group(first); return final.ok ? { ...final, guarantee: 'marker', unknownPids: [...unknown],
             detail: `marker: best effort; no readable current-user process retains the invocation marker. ` +
               `Environment-cleared processes are not covered. Unreadable environments (unknown, not signalled): ${[...unknown].join(', ') || 'none'}. Owner retired.` } : final; }
           for (const pid of scan.pids) try { process.kill(pid, 'SIGKILL'); }
@@ -258,7 +263,7 @@ export async function closeOperation(owner: Owner): Promise<ClosureResult> {
           await pause(10);
         }
       }
-      default: return drainOperation(owner);
+      default: return group(await drainOperation(owner));
     }
   })(); closing.set(id, pending);
   try { return await pending; } finally { closing.delete(id); }
@@ -266,15 +271,20 @@ export async function closeOperation(owner: Owner): Promise<ClosureResult> {
 const closureFields = (closed: Extract<ClosureResult, { ok: true }>): Pick<ProcessReceipt, 'scope' | 'guarantee' | 'unknownPids' | 'detail'> => ({
   scope: closed.scope ?? 'group', guarantee: closed.guarantee, unknownPids: closed.unknownPids, detail: closed.detail,
 });
-async function drainOperation(owner: Owner): Promise<Result<'dead'> | UnconfirmedClosure> {
+/** Decides whether to signal or refuse, without waiting for group closure. */
+async function drainOperation(owner: Owner): Promise<Result<'dead' | 'observe'> | UnconfirmedClosure> {
   if (!owner.authority) return bad('invalid', 'Unbound process identity is not a recorded operation authority');
   const state = groupState(owner);
-  if (state !== 'live') return state === 'dead' ? ok(state) : notClosed(owner, state, 'Group observation unavailable');
-  if (!await authenticated(owner)) return groupState(owner) === 'dead' ? ok('dead') : notClosed(owner, 'unknown',
+  if (state === 'dead') return ok(state);
+  const authority = await authenticated(owner);
+  if (authority === false) return groupState(owner) === 'dead' ? ok('dead') : notClosed(owner, 'unknown',
     'No surviving recorded group identity; refusing signal');
+  // EPERM can mean the members are only exiting. Missing identities do not prove a foreign group.
+  if (state !== 'live' || !authority) return ok('observe');
   try { process.kill(-owner.group, 'SIGKILL'); }
-  catch (error) { if ((error as NodeJS.ErrnoException).code !== 'ESRCH') return notClosed(owner, 'unknown', 'Group signal outcome unavailable'); }
-  return emptied(owner);
+  catch (error) { const code = (error as NodeJS.ErrnoException).code;
+    if (code !== 'ESRCH' && code !== 'EPERM') return notClosed(owner, 'unknown', 'Group signal outcome unavailable'); }
+  return ok('observe');
 }
 /** Waits, without signalling, until the recorded group is observed empty (ESRCH) or the one backstop passes. */
 async function emptied(owner: Owner): Promise<Result<'dead'> | UnconfirmedClosure> {
@@ -442,13 +452,9 @@ export interface InvocationIO {
   readonly onReady?: (session: { write(bytes: Uint8Array): Promise<boolean>; end(): void }) => void;
 }
 /** Launch exact argv/env under ordinary account rights; the recorder owns descendant closure and evidence. */
-export async function launchInvocation(context: InvocationContext, program: OwnedProgram, ports: ProcessPorts,
+export async function launchInvocation(program: OwnedProgram, ports: ProcessPorts,
   abort: AbortSignal, io?: InvocationIO): Promise<Result<ProcessReceipt>> {
   const started = performance.now();
-  const prepared = context.git ? await ports.operation<{ environment: Record<string, string> }>({
-    module: new URL('./process.js', import.meta.url).href, method: 'prepareGitTask', args: [context.git]
-  }) : ok({ environment: {} });
-  if (!prepared.ok) return prepared;
   if (controllerOwner && ports.recordController) { controllerOwner = { ...controllerOwner, members: await groupMembers(controllerOwner) };
     const recorded = await ports.recordController(controllerOwner); if (!recorded.ok) return recorded; }
   const token = randomUUID(), paths = ['stdout', 'stderr'].map(name => join(ports.streamRoot, token + '-' + name));
@@ -457,7 +463,7 @@ export async function launchInvocation(context: InvocationContext, program: Owne
   if (!opened.ok) { for (const file of files) await file.close(); return opened; }
   const worker = opened.value;
   held.delete(key(worker.owner)); worker.owner = await (ports.contain ?? contain)(worker.owner); held.set(key(worker.owner), worker);
-  const environment: Record<string, string> = { TMPDIR: ports.scratch, ...prepared.value.environment, ...program.env };
+  const environment: Record<string, string> = { TMPDIR: ports.scratch, ...program.env };
   // Only marker owners carry a marker, and the recorded owner supplies its only assignment.
   delete environment.FLOWCREW_INVOCATION;
   if (worker.owner.containment?.kind === 'marker') environment.FLOWCREW_INVOCATION = worker.owner.containment.marker;
@@ -535,20 +541,22 @@ export async function launchInvocation(context: InvocationContext, program: Owne
     const closed = await endOperation(worker.owner);
     await updates;
     observing = false; await observations; await observe();
-    if (!closed.ok) return closed;
     const refs: Ref[] = [];
     for (const path of paths) {
       const ref = await ports.storeEvidence(async function* () { const file = await open(path, 'r'); try {
-        for await (const bytes of file.createReadStream()) yield bytes; } finally { await file.close(); } });
+        const { size } = await file.stat();
+        if (size) for await (const bytes of file.createReadStream({ end: size - 1 })) yield bytes;
+      } finally { await file.close(); } });
       if (!ref.ok) return ref; refs.push(ref.value);
     }
     const receipt: ProcessReceipt = {
-owner: worker.owner, state: !released ? 'not_started' : nativeExit || exited === null || terminationCause ? 'closed' : 'closure_unknown',
+owner: worker.owner, state: !closed.ok ? 'closure_unknown' : !released ? 'not_started' : nativeExit || exited === null || terminationCause ? 'closed' : 'closure_unknown',
   exit: released ? ending.exit : null, signal: ending.signal,
       stdout: refs[0], stderr: refs[1], durationMs: Math.ceil(performance.now() - started),
-        ...closureFields(closed), ...(terminationCause ? { terminationCause } : {}), ...(exited === null ? { closedAtTerminal: true as const } : {})
+        ...(closed.ok ? closureFields(closed) : { scope: 'group' as const, detail: closed.detail }), ...(terminationCause ? { terminationCause } : {}), ...(closed.ok && exited === null ? { closedAtTerminal: true as const } : {})
 };
     const saved = await ports.recordProcess({ type: 'process', receipt }); if (!saved.ok) return saved;
+    if (!closed.ok) return closed;
     const retired = await ports.recordProcess({ type: 'owner_closed', owner: worker.owner }); if (!retired.ok) return retired;
     for (const path of paths) await rm(path);
     await limited;
@@ -639,15 +647,16 @@ export async function stopRun(run: RunRef, ports: ProcessPorts,
   context: RunContext, interrupt = true): Promise<Result<RunObservation>> {
   const observed = await waitForControllerExit(run, context, interrupt); if (!observed.ok) return observed;
   const pending = await context.pending(run); if (!pending.ok) return pending;
-  for (const owner of pending.value) {
+  for (const { process: observed, ...owner } of pending.value) {
     const closed = await closeOperation(owner); if (!closed.ok) return closed;
     if (!owner.streams) return bad('unknown', 'Interrupted invocation has no recorded stream locations');
     const refs: Ref[] = [];
     for (const path of [owner.streams.stdout, owner.streams.stderr]) { const saved = await ports.storeEvidence(async function* () {
       const file = await open(path, 'r'); try { for await (const bytes of file.createReadStream()) yield bytes; } finally { await file.close(); } });
       if (!saved.ok) return saved; refs.push(saved.value); }
-    const receipt: ProcessReceipt = { owner, state: 'closure_unknown', exit: null, signal: null, stdout: refs[0],
-      stderr: refs[1], durationMs: 0, ...closureFields(closed) };
+    const receipt: ProcessReceipt = { ...observed, owner, state: 'closure_unknown',
+      exit: observed?.exit ?? null, signal: observed?.signal ?? null, stdout: refs[0],
+      stderr: refs[1], durationMs: observed?.durationMs ?? 0, ...closureFields(closed) };
     const saved = await ports.recordProcess({ type: 'process', receipt }); if (!saved.ok) return saved;
     const retired = await ports.recordProcess({ type: 'owner_closed', owner }); if (!retired.ok) return retired;
     await rm(owner.streams.stdout); await rm(owner.streams.stderr);
@@ -696,54 +705,22 @@ async function registerNative(child: ReturnType<typeof spawn>, exited: Promise<u
   const receipt = await saved;
   if (!receipt.ok) { child.kill('SIGKILL'); await exited; throw Error('Native member identity persistence refused: ' + receipt.detail); }
 }
-export async function nativeExec(argv: readonly string[], options: { env: Record<string, string>; cwd?: string } = { env: {} }): Promise<{
-  stdout: string; stderr: string }> {
-  const { child, done } = await nativeSpawn(argv, options); let stdout = '', stderr = '';
-  child.stdout.on('data', chunk => stdout += chunk); child.stderr.on('data', chunk => stderr += chunk); child.stdin.end();
-  if (await done !== 0) throw Error('Native operation refused: ' + stderr);
-  return { stdout, stderr };
-}
-async function prepareGit(git: GitContext): Promise<Record<string, string>> {
-  for (const path of [git.worktree, git.commonDir, git.privateDir])
-    if (typeof path !== 'string' || !isAbsolute(path) || resolve(path) !== path || path.includes('\0')) throw new Error('Invalid Git path');
-  if (realpathSync(git.worktree) !== git.worktree || realpathSync(git.commonDir) !== git.commonDir
-    || realpathSync(join(git.commonDir, 'objects')) !== join(git.commonDir, 'objects')
-  )
-    throw new Error('Aliased Git context');
-  // Engine-created metadata uses physical invocation scratch. This is ordinary metadata separation.
-  const parent = resolve(git.privateDir, '..');
-  if (realpathSync(parent) !== parent) throw new Error('Aliased private Git parent');
-  const env: Record<string, string> = {
-    GIT_CONFIG_NOSYSTEM: '1', GIT_CONFIG_GLOBAL: '/dev/null',
-    GIT_DIR: git.privateDir, GIT_COMMON_DIR: git.privateDir, GIT_WORK_TREE: git.worktree,
-    GIT_INDEX_FILE: join(git.privateDir, 'index'), GIT_OBJECT_DIRECTORY: join(git.privateDir, 'objects'),
-    GIT_ALTERNATE_OBJECT_DIRECTORIES: join(git.commonDir, 'objects'),
-    GIT_CONFIG_COUNT: '2', GIT_CONFIG_KEY_0: 'core.hooksPath', GIT_CONFIG_VALUE_0: '/dev/null',
-    GIT_CONFIG_KEY_1: 'maintenance.auto', GIT_CONFIG_VALUE_1: 'false'
-  };
-  const run = async (args: string[], env: Record<string, string>) => (await nativeExec([await nativeTool('git'), ...args], { env })).stdout.trim();
-  const format = await run(['--git-dir', git.commonDir, 'rev-parse', '--show-object-format'], { GIT_CONFIG_NOSYSTEM: '1',
-    GIT_CONFIG_GLOBAL: '/dev/null' });
-  if (format !== 'sha1' && format !== 'sha256') throw new Error('Unknown object format');
-  if (git.baseCommit !== null && (typeof git.baseCommit !== 'string'
-    || !(format === 'sha1' ? /^[a-f0-9]{40}$/ : /^[a-f0-9]{64}$/).test(git.baseCommit))) throw new Error('Invalid base commit');
-  try { mkdirSync(git.privateDir, { mode: 0o700 }); }
-  catch (error) {
-    if ((error as NodeJS.ErrnoException).code !== 'EEXIST' || realpathSync(git.privateDir) !== git.privateDir
-      || !lstatSync(git.privateDir).isDirectory() || readdirSync(git.privateDir).length !== 0) throw error;
-  }
-  await run(['init', '--bare', `--object-format=${format}`, git.privateDir], { GIT_CONFIG_NOSYSTEM: '1', GIT_CONFIG_GLOBAL: '/dev/null' });
-  await run(['config', 'core.bare', 'false'], env);
-  writeFileSync(join(git.privateDir, 'HEAD'), 'ref: refs/heads/flowcrew\n');
-  if (git.baseCommit !== null) {
-    if (await run(['cat-file', '-t', git.baseCommit], env) !== 'commit') throw new Error('Base is not a commit');
-    await run(['update-ref', 'HEAD', git.baseCommit], env);
-  }
-  await run(['read-tree', git.baseCommit ?? '--empty'], env);
-  return env;
+/** Source reads cannot inherit host Git settings or execute source fsmonitor hooks. */
+export async function sourceGit(source: string, args: readonly string[]) {
+  return nativeSpawn([await nativeTool('git'), '-c', 'core.fsmonitor=false', '-C', source, ...args],
+    { env: { GIT_CONFIG_NOSYSTEM: '1', GIT_CONFIG_GLOBAL: '/dev/null' } });
 }
 
-export async function prepareGitTask(git: GitContext): Promise<Result<{ environment: Record<string, string> }>> {
-  try { return { ok: true, value: { environment: await prepareGit(git) } }; } catch (error) { return { ok: false,
-    kind: 'invalid', detail: String(error) }; }
+export async function nativeOutput({ child, done }: ReturnType<typeof nativeSpawn>, input?: Uint8Array): Promise<Buffer> {
+  const chunks: Buffer[] = []; let stderr = '';
+  child.stdout.on('data', chunk => chunks.push(Buffer.from(chunk))); child.stderr.on('data', chunk => stderr += chunk);
+  child.stdin.on('error', () => undefined); child.stdin.end(input);
+  if (await done !== 0) throw Error('Native operation refused: ' + stderr);
+  return Buffer.concat(chunks);
+}
+export async function nativeExec(argv: readonly string[], options: { env: Record<string, string>; cwd?: string } = { env: {} }): Promise<{
+  stdout: string; stderr: string }> {
+  const { child, done } = nativeSpawn(argv, options); let stderr = '';
+  child.stderr.on('data', chunk => stderr += chunk);
+  return { stdout: (await nativeOutput({ child, done })).toString(), stderr };
 }

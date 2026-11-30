@@ -7,7 +7,7 @@ import { dirname, join } from 'node:path';
 import * as host from "../../dist-rewrite/host/process.js";
 import { land } from "../../dist-rewrite/ops/land.js";
 import { main } from '../../dist-rewrite/ops/main.js';
-import { heldBytes, rawEvidence, reclaimTargets } from "../../dist-rewrite/records/held.js";
+import { rawEvidence, reclaimTargets } from "../../dist-rewrite/records/held.js";
 import { captureCheckpoint, settleFrozenInputs, captureTree, captureExecutionOutputs, materializeDelivery } from "../../dist-rewrite/records/content.js";
 import { readEvidence } from "../../dist-rewrite/records/evidence.js";
 import { runServices } from "../fixtures/rewrite-run-services.js";
@@ -82,8 +82,7 @@ it('public land records latest gate evidence and human acceptance without changi
       { type: 'attempt_settled', receipt: { address, ending: 'delivered', before: cp.tree, after: cp.tree, audit: f.ref,
         closure: 'dead', usage: { state: 'unknown', raw: [] }, evidence: [], inputChars: 0, answerRef: f.ref,
         answer: { kind: 'gate', answer: { outcome: 'rejected_repairable', reason: 'Criteria unmet', findings: [], remainingWork: [],
-          criteria: { C1: { status: 'pass', evidence: 'Checked output' }, C3: { status: 'fail', evidence },
-            C4: { status: 'not_assessed', evidence: 'Later measurement pending', reason: 'pending_work' } } } } } }
+          criteria: { C1: { status: 'pass', evidence: 'Checked output' }, C3: { status: 'fail', evidence } } } } } }
     ]);
   }
   await f.append(f.execution, [{ type: 'lifecycle', conclusion: { status: 'cancelled', reason: 'cancelled', detail: 'Human accepts remaining gaps' } }]);
@@ -99,7 +98,7 @@ it('public land records latest gate evidence and human acceptance without changi
   const manifest = JSON.parse(await readFile(join(report.delivery, 'manifest.json'), 'utf8'));
   expect(manifest).toEqual({ outputs: [expect.objectContaining({ path: 'delivery', archive: 'project/delivery' })], acceptedUnmet: [
     { criterionId: 'C3', status: 'fail', evidence: 'Score 0.842 < required 0.87', reason: 'Accept plateau at 0.842', at: expect.any(String) },
-    { criterionId: 'C4', status: 'not_assessed', evidence: 'Later measurement pending', reason: 'Accept missing measurement', at: expect.any(String) }
+    { criterionId: 'C4', status: 'not_assessed', evidence: 'not assessed', reason: 'Accept missing measurement', at: expect.any(String) }
   ] });
   for (const entry of manifest.acceptedUnmet) expect(new Date(entry.at).toISOString()).toBe(entry.at);
   expect(report.acceptedUnmet).toEqual(manifest.acceptedUnmet);
@@ -146,7 +145,34 @@ it('land refuses identical or changed acceptance after publication before its jo
   expect(await readFile(join(delivery, 'manifest.json'))).toEqual(bytes);
 });
 
-it('lands literal names, binary, executable, symlink and in-directory deletion as an applicable patch and archive', async () => {
+it('land recovers an unacknowledged base delivery without widening its patch or trusting changed bytes', async () => {
+  await checkpoint();
+  await writeFile(join(f.project, 'extra'), 'undeclared project change\n');
+  const artifacts = get(await captureExecutionOutputs(f.journal, f.scope.authority.outputs)).artifacts;
+  const delivery = join(f.location.storeRoot, 'deliveries', f.location.run);
+  get(await materializeDelivery(f.journal, artifacts, delivery, f.launch.setup.tree));
+  // Patch bytes published by the base writer for this declared output against the empty setup tree.
+  const patch = 'diff --git a/delivery b/delivery\nnew file mode 100644\nindex 0000000..6e30ca8\n--- /dev/null\n+++ b/delivery\n@@ -0,0 +1 @@\n+preserved bytes\n\\ No newline at end of file\n';
+  await writeFile(join(delivery, 'changes.patch'), patch);
+  const manifest = await readFile(join(delivery, 'manifest.json'));
+  await f.append(f.execution, [{ type: 'lifecycle', conclusion: { status: 'cancelled', reason: 'cancelled', detail: 'Interrupted publication' } }]);
+  await f.releaseClaims();
+  for (const path of ['changes.patch', 'project/delivery']) {
+    const original = await readFile(join(delivery, path));
+    await writeFile(join(delivery, path), 'changed bytes');
+    expect(await land(f.location, runServices(f).process, f.unitContext))
+      .toMatchObject({ ok: false, kind: 'conflict', detail: 'Existing delivery differs from preserved bytes' });
+    await access(f.project);
+    expect((await f.projection()).delivery).toBeUndefined();
+    await writeFile(join(delivery, path), original);
+  }
+  expect(get(await land(f.location, runServices(f).process, f.unitContext)).state).toBe('reclaimed');
+  expect(await readFile(join(delivery, 'changes.patch'), 'utf8')).toBe(patch);
+  expect(await readFile(join(delivery, 'manifest.json'))).toEqual(manifest);
+  await expect(access(f.project)).rejects.toMatchObject({ code: 'ENOENT' });
+});
+
+it('lands all project changes as an applicable patch and archives only declared outputs', async () => {
   await f.close();
   const paths = ['changes.patch', '.fcrw-note', 'dir/.git/literal', 'dir/.fcrw-child', 'dir/报告.txt'];
   f = await stateFixture({ outputs: [
@@ -156,12 +182,17 @@ it('lands literal names, binary, executable, symlink and in-directory deletion a
   await mkdir(join(f.project,'dir'));await writeFile(join(f.project,'dir','gone.txt'),'removed later\n');
   await writeFile(join(f.project,'dir','tool.sh'),'echo delivery\n');await chmod(join(f.project,'dir','tool.sh'),0o644);
   await symlink('gone.txt',join(f.project,'dir','link'));
+  await writeFile(join(f.project, 'sibling'), 'original sibling\n');
+  await writeFile(join(f.project, 'removed-sibling'), 'removed sibling\n');
   const base=get(await captureTree(f.scope));
   Object.assign(f.launch.setup,{tree:base});await f.admit();
   const applied = join(f.root, 'applied');
   await cp(f.project, applied, { recursive: true, verbatimSymlinks: true });
   await mkdir(join(f.project, 'dir', '.git'), { recursive: true });
   for (const path of paths) await writeFile(join(f.project, path), 'delivered ' + path + '\n');
+  await writeFile(join(f.project, 'sibling'), 'changed sibling\n');
+  await writeFile(join(f.project, 'new-sibling'), 'new sibling\n');
+  await rm(join(f.project, 'removed-sibling'));
   const binary=Buffer.from([0,1,2,255]);await writeFile(join(f.project,'dir','new.bin'),binary);
   await rm(join(f.project,'dir','gone.txt'));await chmod(join(f.project,'dir','tool.sh'),0o755);
   await rm(join(f.project,'dir','link'));await symlink('tool.sh',join(f.project,'dir','link'));
@@ -181,23 +212,17 @@ it('lands literal names, binary, executable, symlink and in-directory deletion a
       expect(await readlink(join(tree,'dir','link'))).toBe('tool.sh');
       await expect(access(join(tree,'dir','gone.txt'))).rejects.toMatchObject({code:'ENOENT'});
     }
+    expect(await readFile(join(applied, 'sibling'), 'utf8')).toBe('changed sibling\n');
+    expect(await readFile(join(applied, 'new-sibling'), 'utf8')).toBe('new sibling\n');
+    await expect(access(join(applied, 'removed-sibling'))).rejects.toMatchObject({code:'ENOENT'});
+    for (const path of ['sibling', 'new-sibling', 'removed-sibling'])
+      await expect(access(join(report.delivery!, 'project', path))).rejects.toMatchObject({code:'ENOENT'});
     const patch=await readFile(join(report.delivery!,'changes.patch'),'utf8');
     for(const fact of ['GIT binary patch','old mode 100644','new mode 100755','deleted file mode','报告.txt'])expect(patch).toContain(fact);
     expect(JSON.parse(await readFile(join(report.delivery!, 'manifest.json'), 'utf8')).outputs)
       .toEqual(expect.arrayContaining([expect.objectContaining({ path: 'changes.patch', archive: 'project/changes.patch' })]));
 });
-it('settles interrupted reservations as closed-unmeasured after confirmed closure', async () => {
-  await checkpoint();
-  await f.append(f.execution, [{ type: 'invocation_reserved', invocation: { charge: 'command', address: { kind: 'final', run: 'Run' } } },
-   { type: 'command_reserved', reservation: { identity: 'Check', state: 'reserved', key: { tree: 'a'.repeat(64), declaration: 'a'.repeat(64),
-   context: 'a'.repeat(64), inputHashes: [] }, invocation: { charge: 'command', address: { kind: 'final', run: 'Run' } } } }, {
-   type: 'lifecycle', conclusion: { status: 'failed', reason: 'attempt_failed', detail: 'terminal fixture' } }]);
-  await f.releaseClaims();
-  expect(await land(f.location, runServices(f).process, f.unitContext)).toMatchObject({ ok: true, value: {state:'reclaimed'} });
-  expect((await f.projection()).reservations[0]).toMatchObject({state:'closed-unmeasured'});
-  expect((await f.projection()).commands).toEqual([]);
-  expect(await readFile(join(f.location.storeRoot, 'deliveries', 'Run', 'project', 'delivery'), 'utf8')).toBe('preserved bytes');
-});
+
 import { recordOperation, readEvents } from "../../dist-rewrite/records/state.js";
 it('preservation failure before archive never deletes the project', async () => {
   await checkpoint();
@@ -236,7 +261,7 @@ it('unavailable native ownership fences preservation and the SQL record-operatio
   }
 });
 
-it('A15 complete run reclaims workspace, pin and raw evidence once while keeping delivered bytes, events and status', async ({ task }) => {
+it('A15 complete run reclaims workspace, pin and raw evidence once while keeping delivered bytes, events and status', async () => {
   const { runWorkflow } = await import('../../dist-rewrite/core/loop.js');
   const { workflowFixture } = await import('../fixtures/rewrite-workflow.js');
   const { ports } = workflowFixture(f);
@@ -245,12 +270,14 @@ it('A15 complete run reclaims workspace, pin and raw evidence once while keeping
   const captured=get(await readEvents(f.journal,0)).findLast(event=>event.payload.type==='outputs_preserved');
   expect(captured!.payload).not.toHaveProperty('receipt.disposition');
   await f.releaseClaims();
-  const before = await heldBytes(f.location.storeRoot,f.location.run,f.launch), events = (await f.projection()).cursor;
+  const targets = Object.values(reclaimTargets(f.location.storeRoot,f.location.run,f.launch)), events = (await f.projection()).cursor;
+  expect((await lstat(f.project)).isDirectory()).toBe(true);
   const archived=get(await land(f.location, runServices(f).process, f.unitContext));
   expect(archived.state).toBe('reclaimed');
   expect(archived.outputs).toMatchObject({disposition:'reviewed',detail:'Reviewed accepted delivery'});
-  const after = await heldBytes(f.location.storeRoot,f.location.run,f.launch), projection = await f.projection();
-  expect(before).toBeGreaterThan(0); expect(after).toBe(0); expect(projection.cursor).toBeGreaterThan(events);
+  for (const path of targets) await expect(lstat(path)).rejects.toMatchObject({code:'ENOENT'});
+  const projection = await f.projection();
+  expect(projection.cursor).toBeGreaterThan(events);
   expect(projection.status).toBe('complete');
   expect(await readFile(join(f.location.storeRoot, 'deliveries', 'Run', 'project', 'delivery'), 'utf8')).toBe('work');
   expect(get(publishRunStatus(f.location, new Date().toISOString(), null)).reclaimed).toMatchObject({at:expect.any(String)});
@@ -262,7 +289,6 @@ it('A15 complete run reclaims workspace, pin and raw evidence once while keeping
     stdout:async(bytes:Uint8Array)=>{output.push(Buffer.from(bytes).toString());},stderr:async(bytes:Uint8Array)=>{errors.push(Buffer.from(bytes).toString());}};
   expect(await main(['resume','Run'],context)).toBe(1); expect(errors.join('')).toContain('Evidence was reclaimed');
   expect(await main(['status','Run'],context),errors.join('')).toBe(0); expect(JSON.parse(output.at(-1)!).status).toBe('complete');
-  task.meta.reclaim = {beforeBytes:before,afterBytes:after,reclaimedBytes:before-after};
 });
 
 it('preserves a public-cancel delivery when the invocation never crossed its start barrier', async () => {
@@ -323,15 +349,14 @@ it('land accepts an owner whose only receipt is closure_unknown after fresh ESRC
   expect(get(publishRunStatus(f.location,new Date().toISOString(),null)).reclaimed).toEqual(after.reclaimed);
 });
 
-it.each(['work','plan'] as const)('historical command, key, checkpoint, plan and %s answer fields decode through status, list and land',async kind=>{
+it.each(['work'] as const)('historical command, key, checkpoint, plan and %s answer fields decode through status, list and land',async kind=>{
   const plan={...f.plan,observations:{retired:'uninterpreted'}};
   await f.close();
   f=await stateFixture({outputs:[{path:'delivery',kind:'file',existing:'replace'}]},plan);
   await f.admit();
   const cp=await checkpoint();
   const address={run:'Run',stage:'work',attempt:'Historical',invocation:1};
-  const historicalAnswer=kind==='work'?{kind,answer:{status:'delivered',summary:'Historical work',caveats:[],remainingWork:[],blocks:null}}
-    :{kind,answer:{baseRevision:'Revision',plan:f.plan}};
+  const historicalAnswer={kind,answer:{status:'delivered',summary:'Historical work',caveats:[],remainingWork:[],blocks:null}};
   await f.append(f.execution,[{type:'invocation_reserved',invocation:{charge:'work',address:{kind:'stage',...address}}},
     {type:'attempt_settled',receipt:{address,ending:'delivered',before:cp.tree,after:cp.tree,audit:f.ref,closure:'dead',
       usage:{state:'unknown',raw:[]},evidence:[],inputChars:0,answer:historicalAnswer} as never}]);
@@ -349,7 +374,7 @@ it.each(['work','plan'] as const)('historical command, key, checkpoint, plan and
       if(kind==='reservation') {value.key.observation=null;if(value.receipt){value.receipt.observed=17;value.receipt.key.observation={retired:true};}}
       if(kind==='checkpoint') value.observed=['ignored'];
       if(kind==='revision') value.plan.observations={retired:true};
-      if(kind==='attempt'||kind==='received') if(value.answer){value.answer.answer.observations={retired:true};if(value.answer.kind==='plan')value.answer.answer.plan.observations={retired:true};}
+      if(kind==='attempt'||kind==='received') if(value.answer){value.answer.answer.observations={retired:true};}
       return value;
     };
     for(const row of db.prepare('SELECT kind,key,value FROM current_rows WHERE root=?').all(f.journal.root))
@@ -424,7 +449,7 @@ it.each(['absent','quarantined'] as const)('land retains current bytes with an %
 it('reclaim retries after partial GC has removed workspace, runtime, scratch parents and raw evidence',async()=>{
   await checkpoint();
   await f.append(f.execution,[{type:'lifecycle',conclusion:{status:'cancelled',reason:'cancelled',detail:'Retained cancelled work'}}]);
-  await records.recordHeldBytes(f.execution);
+  await f.append(f.execution,[{type:'held_measured',ending:(await f.projection()).statusSince,bytes:1234}]);
   const frozen = get(publishRunStatus(f.location,new Date().toISOString(),null)).heldBytes;
   expect(frozen).toBeGreaterThan(0);
   await f.releaseClaims();
@@ -455,6 +480,9 @@ it('reclaim retries after partial GC has removed workspace, runtime, scratch par
   expect(retried).toMatchObject({state:'reclaimed',delivery:partial.delivery!.delivery,outputs:partial.outputs.at(-1)});
   expect(operations(), 'successful reclaim retry must retire every leftover operation row').toEqual([]);
   const completed=get(publishRunStatus(f.location,new Date().toISOString(),null));
+  for (const path of [...Object.values(reclaimTargets(f.location.storeRoot,f.location.run,(await f.projection()).launch!)), ...rawEvidence(f.journal.root)])
+    await expect(access(path)).rejects.toMatchObject({code:'ENOENT'});
+  expect(await readdir(f.journal.root)).toEqual(['status.json']);
   expect(completed.reclaimed).toEqual(partial.delivery);
   expect(completed.heldBytes).toBeUndefined();
   expect(get(await land(f.location,runServices(f).process,f.unitContext))).toEqual(retried);
@@ -462,31 +490,20 @@ it('reclaim retries after partial GC has removed workspace, runtime, scratch par
   } finally { db.close(); }
 });
 
-it('land removes its private reclaim targets and raw evidence, retaining the status snapshot', async () => {
-  await checkpoint();
-  await f.append(f.execution, [{ type: 'lifecycle', conclusion: { status: 'failed', reason: 'attempt_failed', detail: 'ended' } }]);
-  await f.releaseClaims();
-  const targets = Object.values(reclaimTargets(f.location.storeRoot, f.location.run, (await f.projection()).launch!));
-  const evidence = rawEvidence(f.journal.root);
-  const before = await readdir(f.journal.root);
-  expect(evidence.length).toBeGreaterThan(0);
-  get(await land(f.location, runServices(f).process, f.unitContext));
-  for (const path of [...targets, ...evidence]) await expect(access(path)).rejects.toMatchObject({ code: 'ENOENT' });
-  // The actual removed record entries are exactly the raw-evidence entries.
-  const after = await readdir(f.journal.root);
-  expect(before.filter(name => !after.includes(name)).sort()).toEqual(evidence.map(path => path.slice(f.journal.root.length + 1)).sort());
-  expect(after).toEqual(['status.json']);
-});
 
-it('delivery distinguishes an unchanged relative patch from an unknown base in the existing patch file', async () => {
+
+it('delivery captures the current project with no relative outputs and distinguishes an unknown base', async () => {
   await writeFile(join(f.project, 'delivery'), 'retained bytes');
   const tree = get(await captureTree(f.scope));
   const artifacts = get(await captureExecutionOutputs(f.journal, f.scope.authority.outputs)).artifacts;
-  await writeFile(join(f.project, 'delivery'), 'later filesystem bytes must not enter the patch');
   const unchanged = join(f.root, 'unchanged'), unknown = join(f.root, 'unknown');
   get(await materializeDelivery(f.journal, artifacts, unchanged, tree));
   get(await materializeDelivery(f.journal, artifacts, unknown));
   expect(await readFile(join(unchanged, 'changes.patch'), 'utf8')).toBe('');
+  await writeFile(join(f.project, 'delivery'), 'current filesystem bytes enter the patch');
+  const current = join(f.root, 'current-delivery');
+  get(await materializeDelivery(f.journal, [], current, tree));
+  expect(await readFile(join(current, 'changes.patch'), 'utf8')).toContain('current filesystem bytes enter the patch');
   expect(await readFile(join(unknown, 'changes.patch'), 'utf8')).toContain('Base unknown');
   expect(await readFile(join(unknown, 'project', 'delivery'), 'utf8')).toBe('retained bytes');
 });

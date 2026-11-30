@@ -1,14 +1,13 @@
 import { ignoreRetired } from './retirement.mjs';
 import { z } from 'zod';
 import { idSchema, declaredPathSchema, refSchema, parseValue, type Id, type Ref, type Result } from './brief.js';
-import { planSchema, type PlanContext, type PlanRevision, type Stage } from './plan.js';
+import { validatePlanContext, type PlanContext, type Stage } from './plan.js';
 
 /** Name the four reviewer dispositions; core routes them without reclassifying narrative evidence. */
 export type GateOutcome = 'accepted' | 'accepted_blocked' | 'rejected_repairable' | 'rejected_irreparable';
-/** Carry pass/fail evidence or intermediate pending_work; final context refuses pending. Stored failures may predate briefQuote. */
+/** Carry pass/fail evidence; stored failures may predate briefQuote. */
 export type CriterionAnswer = { readonly status: 'pass'; readonly evidence: string }
-  | { readonly status: 'fail'; readonly evidence: string; readonly briefQuote?: string }
-  | { readonly status: 'not_assessed'; readonly evidence: string; readonly reason: 'pending_work' };
+  | { readonly status: 'fail'; readonly evidence: string; readonly briefQuote?: string };
 /** Bind independent review evidence to canonical criteria and literal paths; findings never create a second routing channel. */
 export interface Finding {
   readonly id: Id; readonly paths: readonly string[]; readonly reason: string;
@@ -28,12 +27,9 @@ export interface GateAnswer {
   readonly criteria: Readonly<Record<Id, CriterionAnswer>>; readonly findings: readonly Finding[];
   readonly remainingWork: readonly string[]; readonly result?: Id;
 }
-/** Return an exact-base pending graph proposal; admission alone may commit it after settlement. */
-export type PlanAnswer = PlanRevision;
-/** Bind a typed answer to work/gate/plan purpose; no separate choice or prose-routing envelope exists. */
+/** Bind an answer to its work or gate purpose. */
 export type StageAnswer = { readonly kind: 'work'; readonly answer: AuthorAnswer }
-  | { readonly kind: 'gate'; readonly answer: GateAnswer }
-  | { readonly kind: 'plan'; readonly answer: PlanAnswer };
+  | { readonly kind: 'gate'; readonly answer: GateAnswer };
 /** Supply engine-owned finite identities and topology-derived final scope; answer text cannot change this context. */
 export interface AnswerContext extends PlanContext {
   readonly purpose: Stage['purpose']; readonly criterionIds: readonly Id[];
@@ -58,7 +54,8 @@ const GATE_OUTCOMES: Record<GateOutcome, string> = {
 /** Build one purpose/scope-bound generation and receiving grammar; bad context throws, bad answers return invalid, labels stay opaque. */
 export function answerSchema(context: AnswerContext): AnswerSchema {
   // Context is engine-owned. Refuse ambiguous or noncanonical contexts before generation.
-  for (const ids of [context.criterionIds, context.commandIds, context.resultIds, context.checkpointIds, context.roleIds, context.settledStageIds ?? []]) {
+  validatePlanContext(context);
+  for (const ids of [context.criterionIds, context.resultIds]) {
     if (new Set(ids).size !== ids.length || ids.some((id) => !idSchema.safeParse(id).success))
       throw new Error('Invalid answer context identity set');
   }
@@ -76,8 +73,6 @@ export function answerSchema(context: AnswerContext): AnswerSchema {
   }, { message: 'briefQuote must occur verbatim in the brief (whitespace normalised).' })
     .describe('The brief sentence this violates, quoted verbatim. Whitespace may vary; case and punctuation must match.');
   const fail = z.strictObject({ status: z.literal('fail'), evidence: evidenceText, briefQuote }).describe('The criterion does not hold.');
-  const pending = z.strictObject({ status: z.literal('not_assessed'), evidence: evidenceText, reason: z.literal('pending_work') })
-    .describe('Cannot be judged yet because later work is still pending.');
   const paths = z.array(declaredPathSchema).describe('Literal paths of the files involved.');
   const findingFields = z.strictObject({
     id: idSchema.describe('A short identifier you choose for this finding.'), paths,
@@ -102,8 +97,7 @@ export function answerSchema(context: AnswerContext): AnswerSchema {
   });
   const gateBranch = (outcome: GateOutcome) => {
     const accepted = outcome === 'accepted' || outcome === 'accepted_blocked';
-    const criterion = accepted ? (context.final ? pass : z.union([pass, pending]))
-      : context.final ? z.union([pass, fail]) : z.union([pass, fail, pending]);
+    const criterion = accepted ? pass : z.union([pass, fail]);
     const criteria = z.strictObject(Object.fromEntries(context.criterionIds.map((id) => [id, criterion])))
       .describe('One verdict for each criterion, keyed by criterion id.');
     const result = !context.final || !context.resultIds.length ? z.never().optional()
@@ -118,11 +112,6 @@ export function answerSchema(context: AnswerContext): AnswerSchema {
   if (context.allowBlocked) branches.push(gateBranch('accepted_blocked'));
   const schema = context.purpose === 'work'
     ? z.strictObject({ kind: z.literal('work'), answer: author })
-    : context.purpose === 'gate'
-      ? z.strictObject({ kind: z.literal('gate'), answer: z.union(branches) })
-      : z.strictObject({ kind: z.literal('plan'), answer: z.strictObject({
-        baseRevision: z.literal(context.revision).describe('The current plan revision; it is the only accepted value.'),
-        plan: planSchema(context).describe('The pending stages that achieve the whole brief.'),
-      }) });
+    : z.strictObject({ kind: z.literal('gate'), answer: z.union(branches) });
   return { json: z.toJSONSchema(schema), parse: (value) => parseValue<StageAnswer>(schema, ignoreRetired(value, 'stageAnswer')) };
 }

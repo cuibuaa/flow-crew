@@ -1,4 +1,4 @@
-import {withCurrentBoot,statusReadContract} from '../contract/status.mjs';
+import {withCurrentBoot} from '../contract/status.mjs';
 import {nextLifecycle} from '../contract/lifecycle.mjs';
 /** @typedef {import('../contract/runtime.js').RunStatusFile} RunStatusFile */
 // Read-only native birth/boot identity shared by execution and every status reader.
@@ -89,12 +89,10 @@ export async function observeController(owner, boot, probe = controllerIdentity)
  * @param {typeof controllerIdentity} [probe] @returns {Promise<RunStatusFile>}
  */
 export async function observeStatus(status, boot, probe = controllerIdentity) {
-  const observed = await statusReadContract(status).observe(status, async snapshot => {
-    if (snapshot.reclaimed || nextLifecycle(/** @type {import('../contract/runtime.js').RunStatus} */ (snapshot.journalStatus ?? snapshot.status),'resume') === null) return snapshot;
-    if (!boot) try { boot = (await probe()).boot; } catch { /* Unavailable native identity remains unknown. */ }
-    const owner = snapshot.host.activation?.owner ?? null;
-    const state = await observeController(owner,boot,probe);
-    return {...snapshot,host:{...snapshot.host,activation:{owner,state,checkedAt:new Date().toISOString()}}};
-  });
+  if (status.reclaimed || nextLifecycle(/** @type {import('../contract/runtime.js').RunStatus} */ (status.journalStatus ?? status.status),'resume') === null) return withCurrentBoot(status,boot);
+  if (!boot) try { boot = (await probe()).boot; } catch { /* Unavailable native identity remains unknown. */ }
+  const owner = status.host.activation?.owner ?? null;
+  const state = await observeController(owner,boot,probe);
+  const observed = {...status,host:{...status.host,activation:{owner,state,checkedAt:new Date().toISOString()}}};
   return withCurrentBoot(observed,boot);
 }

@@ -1,3 +1,4 @@
+import { readStatusFile } from '../fixtures/rewrite-status.js';
 import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -6,7 +7,6 @@ import { answerSchema } from '../../dist-rewrite/contract/answers.js';
 import { composeInput } from '../../dist-rewrite/exec/input.js';
 import * as host from '../../dist-rewrite/host/process.js';
 import { runUnitEntry } from '../../dist-rewrite/ops/run.js';
-import { readRunStatus } from '../../dist-rewrite/ops/status.js';
 import { readEvents } from '../../dist-rewrite/records/state.js';
 import { runServices } from '../fixtures/rewrite-run-services.js';
 import { stateFixture, get, type StateFixture } from '../fixtures/rewrite-state.js';
@@ -58,5 +58,5 @@ it('a gate on a run that recorded no base tree parks the run at once, naming the
   const projection = await f.projection();
   expect(projection).toMatchObject({ status: 'parked', conclusion: { status: 'parked', reason: 'recovery_unknown' } });
   expect(projection.conclusion?.detail).toContain(detail);
-  expect(get(readRunStatus(f.location)).attention?.detail).toContain(detail);
+  expect(get(readStatusFile(f.location)).attention?.detail).toContain(detail);
 });

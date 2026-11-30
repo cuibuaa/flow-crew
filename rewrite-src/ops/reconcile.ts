@@ -4,7 +4,7 @@ import type { Result } from '../contract/brief.js';
 import type { JournalPayload, RunObservation, RunObligation, Writer } from '../contract/runtime.js';
 import { endOperation, isUnconfirmedClosure, observeRun, probeOwner, stopRun,
   type Claim, type ProcessPorts, type RunContext } from '../host/process.js';
-import { appendEvents, recordHeldBytes, readAccountingPending, intervalOpen, ownerRecordedClosed, isFinal, readProjection, reclaimRecordOperations, reconcileClaims, releaseRunResources } from '../records/state.js';
+import { appendEvents, readAccountingPending, intervalOpen, ownerRecordedClosed, isFinal, readProjection, reclaimRecordOperations, reconcileClaims, releaseRunResources } from '../records/state.js';
 import { publishRunStatus } from './status.js';
 
 /** Failed closure and explicitly requested claim retirement are obligations; ordinary refusals are caller answers. */
@@ -76,7 +76,6 @@ export async function reconcileRun(writer: Writer, ports: ProcessPorts, context:
     const failure: RunObligation = { kind: 'claim-unreleased', detail: retired.detail, members: [] };
     const attended = await attendRun(writer, failure); if (!attended.ok) return attended;
   }
-  if (retired.ok) await recordHeldBytes(writer);
   return observed;
 }
 function bad(kind: 'conflict' | 'unknown', detail: string): Result<never> { return { ok: false, kind, detail }; }

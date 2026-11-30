@@ -106,7 +106,7 @@ it('cancel closes an invocation while authenticated stdin is backpressured befor
     const marker = join(f.work,'stdin-blocked');
     const stdin = known(await f.ports.putEvidence(Buffer.alloc(1024 * 1024,65)));
     const code = `require('node:fs').writeFileSync(process.argv[1],'ready');setInterval(()=>{},1000)`;
-    running = host.launchInvocation({}, {argv:[process.execPath,'-e',code,marker],cwd:f.work,
+    running = host.launchInvocation({argv:[process.execPath,'-e',code,marker],cwd:f.work,
       env:{PATH:process.env.PATH!,HOME:f.home},stdin}, f.ports, abort.signal, {onReady});
     await wait(async () => access(marker).then(()=>true,()=>false),running);
     abort.abort();
@@ -392,7 +392,7 @@ const {cooperativeAbort}=await import(${JSON.stringify(hostPath)});fs.writeFileS
     if (mode === 'lock conflict with unavailable group observation') {
       expect(result).toMatchObject({ok:false,kind:'unknown',
         closure:{state:'not_confirmed_closed',owner,observation:'unknown',members:[]},
-        detail:expect.stringContaining('Group observation unavailable; members []')});
+        detail:expect.stringContaining('SIGKILL drain backstop reached; members []')});
     } else expect(result).toEqual({ok:false,kind:'unknown',detail:'Activation interrupted before controller lock acknowledgement'});
     if (mode !== 'start barrier') expect(rejected?.[0]).toMatchObject({result:{ok:false,kind:'unknown',
       detail:expect.stringContaining('database is locked')}});
@@ -531,6 +531,45 @@ it('failed final receipt persistence retains stream files and recovery preserves
     await f.evidence('failed-persistence', { owner, receipt });
   }
   finally {
+    await f.close();
+  }
+});
+
+it('keeps a known direct exit and raw streams pending across failed closure and recovery', async () => {
+  const f = await fixture();
+  const kill = process.kill.bind(process);
+  let group = 0, deny = true;
+  const observation = vi.spyOn(process, 'kill').mockImplementation((pid, signal) => {
+    if (deny && pid === -group && signal === 0) throw Object.assign(Error('Observation denied'), {code:'EPERM'});
+    return kill(pid, signal);
+  });
+  f.ports.contain = async owner => { group = owner.group; return owner; };
+  try {
+    const result = await host.launchInvocation({argv:[process.execPath,'-e',
+      "process.stdout.write('known output');process.exitCode=7"],cwd:f.work,env:{}}, f.ports,new AbortController().signal);
+    expect(result).toMatchObject({ok:false,kind:'unknown',closure:{state:'not_confirmed_closed'}});
+    const facts = known(await state.readEvents(f.journal,0));
+    const processFact = facts.findLast(event=>event.payload.type === 'process')?.payload;
+    expect(processFact).toMatchObject({type:'process',receipt:{state:'closure_unknown',exit:7,signal:null}});
+    const pending = known(state.readHostState(f.journal)).pending;
+    expect(pending).toHaveLength(1);
+    const {process:observed,...owner} = pending[0];
+    expect(observed).toMatchObject({exit:7});
+    expect(recordedClosed(f.journal,owner)).toBe(false);
+    expect(await readFile(owner.streams!.stdout,'utf8')).toBe('known output');
+    deny=false;
+    const a=await activation(f);
+    known(await host.stopRun(a.run,f.ports,a.context));
+    const receipt=known(await state.readEvents(f.journal,0)).findLast(event=>event.payload.type === 'process')!.payload.receipt;
+    expect(receipt).toMatchObject({exit:7,signal:null});
+    expect(await f.text(receipt.stdout)).toBe('known output');
+    expect(known(state.readHostState(f.journal)).pending).toEqual([]);
+    expect(recordedClosed(f.journal,owner)).toBe(true);
+    await expect(access(owner.streams!.stdout)).rejects.toMatchObject({code:'ENOENT'});
+  } finally {
+    deny=false;observation.mockRestore();
+    const pending=known(state.readHostState(f.journal)).pending;
+    for(const {process:_process,...owner} of pending) known(await host.endOperation(owner));
     await f.close();
   }
 });
@@ -715,7 +754,7 @@ const state = await import(${JSON.stringify(new URL('../../dist-rewrite/records/
 const { stateFixture } = await import(${JSON.stringify(new URL('../fixtures/rewrite-state.ts', import.meta.url).href)});
 const { runServices } = await import(${JSON.stringify(new URL('../fixtures/rewrite-run-services.ts', import.meta.url).href)});
 const { operateRun } = await import(${JSON.stringify(new URL('../../dist-rewrite/ops/run.js', import.meta.url).href)});
-const { readRunStatus } = await import(${JSON.stringify(new URL('../../dist-rewrite/ops/status.js', import.meta.url).href)});
+const { parseRunStatusFile } = await import(${JSON.stringify(new URL('../../dist-rewrite/contract/runtime.js', import.meta.url).href)});
 const f = await fixture(), r = await stateFixture(); let owner;
 await r.admit();await mkdir(join(r.root, 'tmp'));
 const services = runServices(r);
@@ -769,7 +808,7 @@ try {
  assert.equal(stopped.state, 'not_confirmed_closed');
  assert(stopped.detail.includes('"pid":' + zombie + ',"state":"Z"'));
  assert.equal((await r.projection()).status, 'cancelled');
- const status = known(readRunStatus(r.location));
+ const status = known(parseRunStatusFile(JSON.parse(await readFile(join(r.journal.root,'status.json'),'utf8'))));
  assert.equal(status.status, 'cancelled');
  assert.equal(status.attention.reason, 'closure_unconfirmed');
  assert.equal(status.attention.detail, stopped.detail);
@@ -817,22 +856,6 @@ sys.exit(code)
     process.stderr.write('Native evidence real-invocation-zombie ' + stdout);
   } finally { await writeFile(releasePath, 'reap'); await f.close(); }
 }, 4 * host.GROUP_DRAIN_MS);
-
-it.each([
-  {ok:false,kind:'unavailable',detail:'Declared launch refused'},
-  {ok:true,value:{state:'not_started',exit:null,signal:null}}
-])('wait consumes a completed supervisor result without waiting for readiness: %j', async outcome => {
-  await expect(wait(async () => false,async () => outcome)).rejects.toThrow(JSON.stringify(outcome));
-});
-
-it('wait preserves a rejected launch Error message and structured cause', async () => {
-  const cause = {ok:false,kind:'unavailable',detail:'Declared launch refused'};
-  const outcome = Error('Launch refused before workload', {cause});
-  const result = wait(async () => false, Promise.reject(outcome));
-  await expect(result).rejects.toThrow('Launch refused before workload');
-  await expect(result).rejects.toThrow(JSON.stringify(cause));
-  await expect(result).rejects.toHaveProperty('cause',outcome);
-});
 
 // The parent holds waitpid until requested, so this observes a real zombie-only group.
 it('reports native zombie-only group observations without treating EPERM as empty', async () => {

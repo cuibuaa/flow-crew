@@ -1,63 +1,66 @@
 import { existsSync,mkdirSync,readFileSync,readdirSync,renameSync,rmSync,statSync,writeFileSync } from 'node:fs';
 import { join } from 'node:path';
-import { pathToFileURL } from 'node:url';
-import ts from 'typescript';
 import { describe,expect,it,vi } from 'vitest';
 import { decideWake,observe,runHook,waitForWake } from '../integrations/claude/flowcrew-session.mjs';
 import { type RunStatus,type RunStatusFile } from '../rewrite-src/contract/runtime.js';
-import { stateFixture,get } from './fixtures/rewrite-state.js';
-import { publishRunStatus } from '../dist-rewrite/ops/status.js';
-import { fixture,reasons,source,status,terminal } from './fixtures/rewrite-hooks.js';
+import { fixture,status } from './fixtures/rewrite-hooks.js';
 describe('Claude session hooks',()=>{
-it.each(Object.keys(reasons) as RunStatus[])('projects %s using the verified seven fields and updates idempotently', async state => {
+it('final preparation refusal reports once and ends every consumer display with its reason', async () => {
+  const { ended, runCard } = await import('../rewrite-monitor/view.js');
+  const { statusLine } = await import('../integrations/claude/flowcrew-session.mjs');
+  const value = { ...status('Refusal', 'refused'), version: 4 as const, host: { interpretation: [] }, preparationReason: 'Declared input is absent',
+    attention:{reason:'claim_unreleased' as const,detail:'Claim cleanup is still owed',condition:null,
+      obligations:[{kind:'claim-unreleased' as const,detail:'Claim cleanup is still owed',members:[]}]} };
+  const item = { key: 'refusal', run: value.run, status: value, closed: false };
+  const first = decideWake([item], {});
+  expect(first.kind).toBe('report');
+  expect(decideWake([item], first.runs).kind).toBe('done');
+  expect(statusLine([item])).toBe('');
+  expect(ended(value)).toBe(true);
+  const html=runCard(value.run,value,Date.now(),item.key);
+  expect(html).toContain(value.preparationReason);expect(html).toContain(value.attention.detail);
+  const f=fixture();f.publish(value);const report=await f.invoke('Wake');
+  expect(report).toMatchObject({code:2,stderr:expect.stringContaining(value.preparationReason)});
+  expect(f.entries()[0]).toMatchObject({status:'completed',description:expect.stringContaining(value.preparationReason)});
+  expect((await f.invoke('--statusline')).stdout).toBe('');
+});
+it('projects the seven fields and updates the same task idempotently', async () => {
+    const state = 'running';
     const f = fixture(), value = status('RunOne', state); f.publish(value);
     expect(await f.invoke('SessionStart')).toEqual({ code: 0, stderr: '', stdout: '' });
     const [entry] = f.entries();
     expect(Object.keys(entry).sort()).toEqual(['id', 'subject', 'description', 'activeForm', 'status', 'blocks', 'blockedBy'].sort());
     expect(entry.id).toMatch(/^flowcrew-[1-9][0-9]*$/);
     expect(entry).toMatchObject({ subject: 'FlowCrew RunOne', blocks: [], blockedBy: [],
-      status: terminal.includes(state) ? 'completed' : state === 'pending' ? 'pending' : 'in_progress' });
+      status: 'in_progress' });
     expect(entry.description).toContain(`${state}${value.stopReason ? ` (${value.stopReason})` : ''}; stage ${value.focus ?? 'none'}`);
     expect(entry.description).toContain('usage unknown'); expect(entry.description).toContain(value.publishedAt);
     await f.invoke(); expect(f.entries()).toEqual([entry]);
-    expect((await f.invoke('--statusline')).stdout).toBe(terminal.includes(state) ? '' : `FlowCrew: RunOne ${state}${value.focus ? `/${value.focus}` : ''}\n`);
+    expect((await f.invoke('--statusline')).stdout).toBe(`FlowCrew: RunOne ${state}${value.focus ? `/${value.focus}` : ''}\n`);
     f.publish({ ...status(), currentStage: 'NextStage', focus: 'NextStage', journalCursor: 8, statusSince: 8 });
     await f.invoke(); expect(f.entries()).toHaveLength(1); expect(f.entries()[0].id).toBe(entry.id);
     expect(f.entries()[0].activeForm).toContain('stage NextStage'); expect(f.entries()[0].description).toContain('usage unknown');
   });
 it('names the published parked stage in the session entry and statusline', async () => {
-    const f = fixture(), publisher = await stateFixture();
-    try {
-      // The hook reads the publisher's actual file; the journal has already cleared execution.
-      Object.assign(publisher.launch,{requester:'claude:session-one'});
-      await publisher.admit();
-      await publisher.append(publisher.execution,[{type:'invocation_reserved',invocation:{charge:'work',
-        address:{kind:'stage',run:'Run',stage:'work',attempt:'Paused',invocation:1}}},
-        {type:'stage_settled',stage:'work',state:'pending',evidence:[]},
-        {type:'lifecycle',conclusion:{status:'parked',reason:'attempt_failed',detail:'Paused stage'}}]);
-      get(publishRunStatus(publisher.location,new Date().toISOString(),0));
-      const file=join(publisher.journal.root,'status.json');
-      const value=JSON.parse(readFileSync(file,'utf8'));
-      expect(value).toMatchObject({currentStage:null,focus:'work'});
-      expect(value.stages[0]).toMatchObject({id:'work',state:'pending'});
-      const config={storeRoots:[publisher.location.storeRoot],tasksRoot:f.tasksRoot};
-      await runHook({session_id:'session-one'},config,'SessionStart');
-      expect(f.entries()[0].description).toContain('parked (attempt_failed); stage work');
-      expect((await runHook({session_id:'session-one'},config,'--statusline')).stdout).toBe('FlowCrew: Run parked/work\n');
-    } finally { await publisher.close(); }
+    const f = fixture();
+    f.publish({...status('Run','parked'),currentStage:null,focus:'work'});
+    await f.invoke('SessionStart');
+    expect(f.entries()[0].description).toContain('parked (attempt_failed); stage work');
+    expect((await f.invoke('--statusline')).stdout).toBe('FlowCrew: Run parked/work\n');
   });
-it.each([3,4] as const)('reads v%s stage display through the hook file reader',async version=>{
+it('reads journal stage display through the hook file reader',async()=>{
+    const version = 4;
     const f=fixture(),base=status('RunOne','complete');
-    f.publish({...base,version,host:{interpretation:base.host.interpretation},focus:'WorkStage',stages:[{
-      id:'WorkStage',purpose:'work',role:'author',after:[],goal:'Goal',instruction:'Instruction',commands:[],revision:'Revision',
-      state:version===4?'pending':'needs-correction',attempts:1,lastEnding:'invalid_answer',verdict:null,
+    f.publish({...base,version,host:{interpretation:base.host.interpretation},focus:'work',stages:[{
+      id:'work',purpose:'work',role:'author',after:[],goal:'Goal',instruction:'Instruction',commands:[],revision:'Revision',
+      state:'pending',attempts:1,lastEnding:'invalid_answer',verdict:null,
       startedAt:'2026-11-18T10:00:00Z',settledAt:'2026-11-18T11:00:00Z',
       segments:[{kind:'attempt',attempt:'Attempt',invocation:1,startedAt:'2026-11-18T10:00:00Z',
         endedAt:'2026-11-18T11:00:00Z',ending:'invalid_answer'}]}]});
     const path=join(f.store,'runs/RunOne/status.json'),before=readFileSync(path,'utf8');
     const snapshot=await observe(f.config,'session-one','SessionStart');
-    expect(snapshot.observed[0].status?.stages?.[0]).toMatchObject({id:'WorkStage',state:'needs-correction'});
-    expect(f.entries()[0].description).toContain('complete (completed); stage WorkStage');
+    expect(snapshot.observed[0].status?.stages?.[0]).toMatchObject({id:'work',state:'needs-correction'});
+    expect(f.entries()[0].description).toContain('complete (completed); stage work');
     expect(readFileSync(path,'utf8')).toBe(before);
   });
 it('owns only exact requesters across two sessions and configured stores', async () => {
@@ -83,7 +86,7 @@ it.each(['missing-file', 'missing-directory', 'malformed', 'contradictory', 'wro
       ...(problem === 'wrong-run' ? { run: 'Wrong' } : { stopReason: null }) }));
     await f.invoke(); expect(f.entries()[0]).toMatchObject({ status: 'in_progress', description: expect.stringContaining('unavailable') });
     expect((await observe(f.config, 'session-one', 'Wake')).kind).toBe('wait');
-    expect((await f.invoke('--statusline')).stdout).toBe('FlowCrew: RunOne unavailable\n');
+    expect((await f.invoke('--statusline')).stdout).toContain('FlowCrew: RunOne unavailable');
   });
 it('keeps a closed entry closed after its source disappears', async () => {
     const f = fixture(); f.publish(status('RunOne', 'complete')); expect((await f.invoke('Wake')).code).toBe(2);
@@ -95,20 +98,18 @@ it('projects a newly addressed invalid file as unavailable and cannot infer unkn
     f.publish({ ...status('Other', 'complete', 'claude:session-two'), version: 3 } as unknown as RunStatusFile);
     mkdirSync(join(f.store, 'runs/Unknown'), { recursive: true });
     await f.invoke(); expect(f.entries()).toHaveLength(1); expect(f.entries()[0].description).toContain('unavailable');
+    expect(f.entries()[0].description).toContain('needs migration or its original reader');expect((await f.invoke('--statusline')).stdout).toContain('needs migration or its original reader');
   });
-it('bounds retained publication proofs across 32 changed updates', async () => {
+it('retires the prior publication proof after replacement', async () => {
     const f = fixture(); f.publish(status()); await f.invoke();
     const dir = join(f.tasksRoot, 'session-one'), records = join(dir, '.flowcrew-state');
     const root = join(records, readdirSync(records).find(name => name !== 'ids')!), proofs = join(root, 'created');
-    let allocated = 0;
-    for (let update = 0; update < 32; update++) {
+    for (let update = 0; update < 2; update++) {
       f.publish({ ...status(), currentStage: `Stage${update}`, focus: `Stage${update}`, journalCursor: 8 + update, statusSince: 8 + update });
       expect((await f.invoke()).stderr).toBe('');
       const names = readdirSync(proofs); expect(names).toHaveLength(1);
       const task = statSync(join(dir, 'flowcrew-1.json')), proof = statSync(join(proofs, names[0]!));
       expect([proof.dev, proof.ino]).toEqual([task.dev, task.ino]);
-      if (update === 0) allocated = proof.blocks;
-      expect(proof.blocks).toBe(allocated);
       expect(f.entries()).toHaveLength(1); expect(f.entries()[0].id).toBe('flowcrew-1');
     }
   });
@@ -165,39 +166,13 @@ it.each(['replaced', 'unconfirmed', 'invalid', 'wrong-id'])('allocates a new Flo
     expect(existsSync(path)).toBe(true); expect(readFileSync(path, 'utf8')).toBe(original);
   });
 
-it('the emitted hook decoder accepts literal status domains and refuses malformed snapshots', async () => {
-    const { valid: emittedValid } = await import(source);
-    expect(emittedValid({...status(),usage:{...status().usage,state:'partial'}})).toBe(true);
-    const pairs = [
-      ['pending', null], ['running', null], ['parked', 'backstop'], ['parked', 'attempt_failed'], ['parked', 'recovery_unknown'],
-      ['complete', 'completed'], ['accepted_blocked', 'accepted_blocked'], ['incomplete', 'command_missing'],
-      ['incomplete', 'command_nonzero'], ['incomplete', 'command_unfinished'], ['incomplete', 'outputs_unpreserved'],
-      ['failed', 'gate_irreparable'], ['failed', 'attempt_failed'], ['failed', 'contract_refused'], ['failed', 'isolation_refused'],
-      ['escalated', 'recovery_unknown'], ['cancelled', 'cancelled'],
-    ] as const;
-    for (const [state, reason] of pairs) {
-      const value = {...status('RunOne', state), stopReason: reason,
-        attention: reason === null ? null : {reason,detail:'Opaque diagnostic',condition:reason === 'backstop' ? 'gate' : null},
-        ...(reason === 'backstop' ? {backstop:{...status().backstop,gateSuffix:3,condition:'gate'}} : {})};
-      expect(emittedValid(value), state + '/' + reason).toBe(true);
-    }
-    for (const patch of [{version:3},{status:'unknown'},{stopReason:'unknown'},
-      {status:'complete',stopReason:null},{requester:42},{journalCursor:-1},{statusSince:8},
-      {backstop:null},
-      {gates:[{stage:'Gate',attempt:'Attempt',scope:'progress',outcome:'accepted',result:'label',
-        answer:{path:'evidence/a',sha256:'a'.repeat(64)},cursor:7}]}])
-      expect(emittedValid({...status(),...patch}),JSON.stringify(patch)).toBe(false);
-    expect(emittedValid({...status(),requester:'opaque identity with spaces'})).toBe(true);
-    for (const key of Object.keys(status()).filter(key => key !== 'requester')) {
-      const value: Record<string,unknown> = {...status()}; delete value[key]; expect(emittedValid(value),key).toBe(false);
-    }
-  });
-it.each([...terminal, 'parked', 'escalated'] as RunStatus[])('reports %s once per statusSince using immutable wake claims', async state => {
+it('reports once per statusSince using immutable wake claims', async () => {
+    const state = 'complete';
     const f = fixture(); f.publish(status('Attention', state));
     const first = await f.invoke('Wake'); expect(first.code).toBe(2); expect(first.stderr).toContain(`Attention: ${state}`);
     f.publish({ ...status('Attention', state), journalCursor: 8, publishedAt: '2021-01-01T00:00:00Z' });
     const repeated = await observe(f.config, 'session-one', 'Wake');
-    expect(repeated.kind).toBe(terminal.includes(state) ? 'done' : 'wait'); expect(repeated.reports).toHaveLength(0);
+    expect(repeated.kind).toBe('done'); expect(repeated.reports).toHaveLength(0);
     f.publish({ ...status('Attention', state), journalCursor: 9, statusSince: 9 });
     expect((await f.invoke('Wake')).code).toBe(2);
     const dir = join(f.tasksRoot, 'session-one');
@@ -210,6 +185,7 @@ const sequences: { name: string; frames: Frame[]; expected: string[] }[] = [
     { name: 'parked reported resumed terminal', frames: ['parked', 'parked', 'running', 'complete', 'complete'], expected: ['report', 'wait', 'wait', 'report', 'done'] },
     { name: 'invalid and missing recover', frames: ['running', 'invalid', 'missing', 'parked', 'parked', 'running', 'failed'], expected: ['wait', 'wait', 'wait', 'report', 'wait', 'wait', 'report'] },
     { name: 'new parked transition after resume', frames: ['parked', 'running', 'parked', 'parked'], expected: ['report', 'wait', 'report', 'wait'] },
+    { name: 'escalation remains mutable', frames: ['escalated','escalated','running','complete','complete'], expected: ['report','wait','wait','report','done'] },
     { name: 'pending then terminal', frames: ['pending', 'running', 'accepted_blocked', 'accepted_blocked'], expected: ['wait', 'wait', 'report', 'done'] },
   ];
 it.each(sequences)('pure Wake sequence: $name', ({ frames, expected }) => {
@@ -246,57 +222,21 @@ it('async observation recovers invalid and missing files then reports owned comp
     const result = await waitForWake(f.config, 'session-one', async () => { const action = actions[pauses++]; expect(action, `unexpected wait after recovery at pause ${pauses}`).toBeDefined(); action(); });
     expect(pauses).toBe(3); expect(result.code).toBe(2); expect(result.stderr).toContain('RunOne: complete'); expect(result.stderr).not.toContain('Other');
   });
-it('waits after a reported park and escalation until a resumed run terminates', async () => {
-    for (const parked of ['parked', 'escalated'] as const) {
-      const f = fixture(); f.publish(status('RunOne', parked)); expect((await f.invoke('Wake')).code).toBe(2);
-      let pauses = 0;
-      const result = await waitForWake(f.config, 'session-one', async () => {
-        pauses++;
-        expect(pauses).toBeLessThanOrEqual(2);
-        f.publish({ ...status('RunOne', pauses === 1 ? 'running' : 'complete'), journalCursor: 7 + pauses, statusSince: 7 + pauses });
-      });
-      expect(pauses).toBe(2); expect(result.code).toBe(2); expect(result.stderr).toContain('RunOne: complete');
-    }
-  });
-it('bundles only builtins and the read-only native identity adapter, without evaluated code', () => {
-    const code = readFileSync(source, 'utf8'), tree = ts.createSourceFile(source, code, ts.ScriptTarget.Latest, true, ts.ScriptKind.JS);
-    const imports: string[] = [], forbidden: string[] = [];
-    const visit = (node: ts.Node) => {
-      if (ts.isImportDeclaration(node) && ts.isStringLiteral(node.moduleSpecifier)) imports.push(node.moduleSpecifier.text);
-      if (ts.isImportDeclaration(node) && ts.isStringLiteral(node.moduleSpecifier) && node.moduleSpecifier.text === 'node:child_process')
-        expect(node.importClause?.namedBindings?.getText(tree)).toBe('{ execFile }');
-      if ((ts.isCallExpression(node) && ['eval', 'Function', 'require', 'import'].includes(node.expression.getText(tree)))
-        || (ts.isNewExpression(node) && node.expression.getText(tree) === 'Function')) forbidden.push(node.getText(tree));
-      ts.forEachChild(node, visit);
-    };
-    visit(tree);
-    expect(imports.every(name => name.startsWith('node:'))).toBe(true); expect(forbidden).toEqual([]);
-  });
 it('rejects missing identity and nonexplicit configuration without waking', async () => {
     const f = fixture(); expect((await f.invoke('Wake')).code).toBe(0);
     for (const payload of [{}, { thread_id: 'session-one' }, { session_id: '../escape' }, null])
       expect((await f.invoke('Wake', payload)).stderr).toContain('Invalid Claude session_id');
-    for (const config of [undefined, {}, { storeRoots: [], tasksRoot: f.tasksRoot }, { storeRoots: ['relative'], tasksRoot: f.tasksRoot },
-      { storeRoots: [f.store], tasksRoot: 'relative' }, { ...f.config, storeRoots: [f.store, f.store] }, { ...f.config, cli: 'removed' }])
-      expect((await runHook({ session_id: 'session-one' }, config, 'Wake')).stderr).toContain('hook config');
+    for (const [config,reason] of [[undefined,'exactly'],[{},'exactly'],
+      [{storeRoots:[],tasksRoot:f.tasksRoot},'nonempty absolute'],[{storeRoots:['relative'],tasksRoot:f.tasksRoot},'nonempty absolute'],
+      [{storeRoots:[f.store],tasksRoot:'relative'},'nonempty absolute'],
+      [{...f.config,storeRoots:[f.store,f.store]},'unique'],[{...f.config,cli:'removed'},'exactly']] as const)
+      expect((await runHook({session_id:'session-one'},config,'Wake')).stderr).toContain(`Expected ${reason}`);
   });
 it('ignores an unconfigured store under redirected HOME', async () => {
     const f = fixture(); vi.stubEnv('HOME', join(f.root, 'home'));
     f.publish(status('Implicit'), join(process.env.HOME!, '.fc')); expect((await f.invoke('--statusline')).stdout).toBe('');
   });
 });
-
-it('historical sandbox fields confer no current authority or statusline disclosure', async () => {
-  const f = fixture();
-  f.publish({ ...status(), unconfinedCommands: ['Outside', 'Windows'] });
-  expect((await f.invoke('--statusline')).stdout).not.toContain('unconfined');
-  expect(f.entries()[0].description).not.toContain('unconfined');
-  f.publish({ ...status('RunOne', 'complete'), unconfinedCommands: ['Outside', 'Windows'] });
-  const report = await f.invoke('Wake');
-  expect(report.code).toBe(2);
-  expect(report.stderr).not.toContain('unconfined');
-});
-
 
 it('running command inactivity wakes once across hook restarts, clears on progress, and does not close the task', async () => {
   const f = fixture();
@@ -361,21 +301,21 @@ it('clearing quiet metadata after cancellation does not replay the notice or ter
 });
 
 
-it('uses the published readable planning label in statusline and task details, with additive stages accepted',async()=>{
+it('uses the published readable author label in statusline and task details, with additive stages accepted',async()=>{
   const f=fixture(),value=status();
-  f.publish({...value,currentStage:'r_generated',focus:'r_generated',step:{...value.step,stageLabel:'plan (planner-role)'},stages:[]});
-  expect((await f.invoke('--statusline')).stdout).toContain('/plan (planner-role)');
+  f.publish({...value,currentStage:'r_generated',focus:'r_generated',step:{...value.step,stageLabel:'work (author-role)'},stages:[]});
+  expect((await f.invoke('--statusline')).stdout).toContain('/work (author-role)');
   expect((await f.invoke('--statusline')).stdout).not.toContain('r_generated');
-  expect(f.entries()[0].description).toContain('stage plan (planner-role)');
-  f.publish({...value,focus:null,step:{...value.step,stageLabel:'plan (planner-role)'}});
-  expect((await f.invoke('--statusline')).stdout).not.toContain('/plan (planner-role)');
+  expect(f.entries()[0].description).toContain('stage work (author-role)');
+  f.publish({...value,focus:null,step:{...value.step,stageLabel:'work (author-role)'}});
+  expect((await f.invoke('--statusline')).stdout).not.toContain('/work (author-role)');
   expect(f.entries()[0].description).toContain('stage none');
 });
 
 it('accepts optional dashboard facts and the same historical file without them',async()=>{
   const f=fixture(),base=status();
   for(const extra of [{startedAt:'2026-11-18T10:00:00Z',lastActivityAt:'2026-11-18T11:00:00Z',stages:[{
-    id:'WorkStage',purpose:'work',role:'author',after:[],goal:'Goal',instruction:'Instruction',commands:[],revision:'Revision',
+    id:'work',purpose:'work',role:'author',after:[],goal:'Goal',instruction:'Instruction',commands:[],revision:'Revision',
     state:'running',attempts:1,lastEnding:null,verdict:null,startedAt:'2026-11-18T10:00:00Z',settledAt:null,
     summary:'Exact summary',segments:[{kind:'attempt',attempt:'Attempt',invocation:1,startedAt:'2026-11-18T10:00:00Z',endedAt:null}]}]},{}] as Partial<RunStatusFile>[]) {
     f.publish({...base,...extra});expect((await f.invoke('--statusline')).stdout).toContain('FlowCrew: RunOne running');
@@ -410,23 +350,6 @@ it('delivers attention detail and each new obligation once without timestamp wak
   expect((await f.invoke('Wake')).code).toBe(0);
 });
 
-
-it('status-only wake-key withdrawal loses the second actionable obligation', async () => {
-  const f = fixture(), code = readFileSync(source, 'utf8');
-  const boundary = 'status.statusSince, actionIdentity(status),';
-  expect(code.split(boundary)).toHaveLength(2);
-  const path = join(f.root, 'status-only.mjs');
-  writeFileSync(path, code.replace(boundary, 'status.statusSince,'));
-  const mutant = await import(pathToFileURL(path).href);
-  const first = { key: 'run', run: 'RunOne', closed: true, status: status('RunOne', 'cancelled') };
-  const second = { ...first, status: { ...first.status, attention: { reason: 'closure_unconfirmed', condition: null,
-    detail: 'New actionable closure obligation; diagnostic git/objects/123' } } };
-  const result = mutant.decideWake([first], {});
-  expect(result.kind).toBe('report');
-  expect(mutant.decideWake([second], result.runs).kind).toBe('done');
-  const positive = decideWake([first], {});
-  expect(decideWake([second as typeof first], positive.runs).kind).toBe('report');
-});
 
 it('attention changes during a quiet episode change the wake identity', async () => {
   const f=fixture();

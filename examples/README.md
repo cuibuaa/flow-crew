@@ -5,7 +5,7 @@ For brief authors checking the current grammar without a model. Build the
 
 ## Check a brief
 
-Save this minimal current declaration as `brief.md` in your selected project:
+Save this declaration outside the selected project in a task folder ([brief location](../guide/getting-started.md#prepare-a-run)); run setup from the project directory with the path to that saved brief.
 
 ```yaml
 ---
@@ -27,16 +27,9 @@ allowBlocked: false
 Describe a concrete goal and what evidence the report must show before live use.
 ```
 
-Then check it from the repository root (or use an installed `flowcrew`):
+From the project directory, run `flowcrew setup <brief>`, where `<brief>` is the saved file outside the project. See [setup](../guide/cli.md#setup-and-start) and [configuration](../guide/configuration.md) for options and defaults.
 
-```bash
-node dist-rewrite/cli.js setup brief.md --config config/runtime.json
-```
-
-Setup checks declarations, input/output facts and effective settings using the selected
-configuration. It prints the brief digest, command IDs and host-rights execution boundary,
-calls no model or provider and executes no declared command. Start rechecks mutable
-content facts on its per-run project copy; execution establishes command feasibility.
+See [setup and start](../guide/cli.md#setup-and-start) for preparation evidence and invocation behavior.
 All authors, providers and commands run with the OS account's ordinary rights. Declared
 paths define evidence and products; they do not prevent writes to other host paths.
 Read the [full execution boundary](../guide/operations.md#platform-boundaries).
@@ -67,12 +60,8 @@ which is the `--project` to select:
 
 In both, `evaluate.sh` and its data files are `frozen: true` inputs, `candidate.txt` is the
 author's output, and the evaluator runs as the `required: true` command `evaluate`. It
-uses only shell built-ins: it finishes in well under a second with no network, GPU or
-model. The criteria require the report to state the measured baseline, the candidate
-measurement and the evaluator receipt. The `results` labels name the allowed outcomes;
-`allowBlocked: true` in the positive example also lets a run end as blocked when the
-evaluator cannot run. The negative control sets `allowBlocked: false`, so the only way to
-finish is a measured result.
+uses only shell built-ins: it finishes in well under a second with no network, GPU or model.
+Both examples require a successful evaluator receipt. If the evaluator cannot run, the run cannot finish accepted; inspect and resolve the failure or cancel it. A negative measured result can finish as `no_improvement`. See [research briefs](../guide/brief-contract.md#research-briefs).
 
 Check both without a model, from the repository root:
 
@@ -96,13 +85,7 @@ node dist-rewrite/cli.js status <run-id>
 `examples/` stay unchanged. Expected outcomes: the positive example ends accepted with
 result `improved` (the best valid candidate keeps only `item-a`, cost 1 against a baseline
 of 7). The negative control ends accepted with `no_improvement`, with the unchanged
-baseline of 7 and the reason in the report. After reviewing, `land <run-id>` preserves
-`candidate.txt` and `report.md` under `deliveries/<run-id>/project/` in the store and then deletes the
-run's project copy, runtime pin, work root and raw evidence. The delivery root also contains
-`manifest.json` and `changes.patch`; absolute outputs use `external/<n>` slots listed in the manifest.
-Until cleanup completes, status shows `heldBytes` or `heldSpacePending` with an incomplete held total.
-Cancel and land refuse unconfirmed controller exit after a 30,758-ms observation window,
-retaining work and giving repeat-cancel/land advice. Remove the disposable directory when done.
+baseline of 7 and the reason in the report. After reviewing, see [preservation](../guide/operations.md#preserve-and-reclaim) for landing and applying the results, [held space](../guide/operations.md#held-space-of-ended-runs) for retention reporting, and [maintenance waits](../guide/operations.md#runtime-pin-and-restart) for refused closure. Remove the disposable directory when done.
 
 A spec checks every `examples/*.brief.md` against its project directory, so a brief the
 current grammar refuses fails the portable suite.

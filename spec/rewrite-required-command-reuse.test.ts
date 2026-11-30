@@ -2,19 +2,19 @@ import { expect, it, vi } from 'vitest';
 import type { CommandReceipt, RunProjection } from '../dist-rewrite/contract/runtime.js';
 import { commandBasis, commandEvidenceLabel } from '../dist-rewrite/contract/runtime.js';
 import { coreProjection } from './fixtures/rewrite-core-projection.js';
-import { baseConclusion, requiredCommandResult, selectedCommandIds, reviewCommandEvidence, decidePublication } from '../dist-rewrite/core/decisions.js';
+import { requiredCommandResult, selectedCommandIds, reviewCommandEvidence, decidePublication } from '../dist-rewrite/core/decisions.js';
 import { commandDeclarationIdentity } from '../dist-rewrite/exec/command.js';
 import { changedTreePaths, frozenInputsMatch } from '../dist-rewrite/records/content.js';
-import { readEvents } from '../dist-rewrite/records/state.js';
+import { readCommandEvents } from '../dist-rewrite/records/state.js';
 const journal = {root:'/synthetic',database:'/synthetic/state.sqlite'};
 vi.mock('../dist-rewrite/records/content.js', () => ({ changedTreePaths:vi.fn(), frozenInputsMatch:vi.fn() }));
-vi.mock('../dist-rewrite/records/state.js', async original => ({...await original<typeof import('../dist-rewrite/records/state.js')>(),readEvents:vi.fn()}));
+vi.mock('../dist-rewrite/records/state.js', async original => ({...await original<typeof import('../dist-rewrite/records/state.js')>(),readCommandEvents:vi.fn()}));
 
 it.each([
   ['undeclared identical tree','satisfied'], ['undeclared then tree-writing command','satisfied'],
   ['undeclared author change','run'], ['undeclared diff','run'], ['undeclared inputs changed','run'],
   ['file dependency','run'], ['directory dependency','run'], ['other paths','satisfied'],
-  ['nonzero','run'], ['nonzero, also fails on the base','satisfied'], ['nonzero, passes on the base','run'],
+  ['nonzero','run'], ['nonzero, also fails on the base','run'], ['nonzero, passes on the base','run'],
   ['nonzero, base run did not complete','run'], ['unfinished','run'], ['different key','run'],
   ['uncommitted','run'], ['restore','run'], ['retired','run'], ['diff unavailable','run'], ['diff throws','run'],
   ['declared inputs equal','satisfied'], ['declared inputs changed','run'],
@@ -72,8 +72,8 @@ it.each([
   const facts: any[] = commands.map((item,index) => ({seq:index+1,payload:{type:'command',receipt:item}}));
   if (scenario === 'restore') facts.push({seq:facts.length+1,payload:{type:'checkpoint_restore_started',checkpoint:'Earlier'}});
   if (interrupted) facts.push({seq:2,payload:{type:'accounting_interrupted'}});
-  vi.mocked(readEvents).mockResolvedValue(scenario === 'unknown history' ? {ok:false,kind:'unknown',detail:'unavailable'} : {ok:true,value:facts});
-  vi.mocked(frozenInputsMatch).mockResolvedValue(true);
+  vi.mocked(readCommandEvents).mockResolvedValue(scenario === 'unknown history' ? {ok:false,kind:'unknown',detail:'unavailable'} : {ok:true,value:facts});
+  vi.mocked(frozenInputsMatch).mockResolvedValue({ok:true,value:true});
   vi.mocked(changedTreePaths).mockClear();
   vi.mocked(changedTreePaths).mockImplementation(async (_, before) => {
     if (scenario === 'diff throws') throw Error('unavailable');
@@ -127,8 +127,8 @@ function gateFixture(dependsOn: string[] | undefined, source: 'earlier attempt' 
     reservations:commands.map(item => ({state:'committed' as const,identity:item.command,key:item.key,receipt:item,invocation:{charge:'command' as const,address}})),
     lineage:[...commands.map(item => ({kind:'command' as const,receipt:item})),{kind:'checkpoint',checkpoint}]};
   const facts: any[] = [...commands.map((item,index) => ({seq:index+1,payload:{type:'command',receipt:item}})),{seq:commands.length+1,payload:{type:'checkpoint',checkpoint}}];
-  vi.mocked(readEvents).mockResolvedValue({ok:true,value:facts});
-  vi.mocked(frozenInputsMatch).mockResolvedValue(true);
+  vi.mocked(readCommandEvents).mockResolvedValue({ok:true,value:facts});
+  vi.mocked(frozenInputsMatch).mockResolvedValue({ok:true,value:true});
   vi.mocked(changedTreePaths).mockResolvedValue({ok:true,value:[]});
   return {p,command,checkpoint,facts,gate:p.plan.plan.stages.find(stage => stage.id === 'gate')!};
 }
@@ -173,26 +173,21 @@ it.each([
   expect(await selectedCommandIds(gate,p,journal,checkpoint,true)).toEqual(outcome === 'complete' ? [] : ['Check']);
 });
 
-// A failing required command is judged against the base tree by the one publication owner: the same measured facts give the same
-// publication result, the same dispatch selection and the same displayed classification.
+// Historical base evidence remains display-only; every required nonzero exit blocks publication and is selected again.
 const treeOf = '0'.repeat(64);
-// What `base` holds is exactly what the executor stored: (a) the receipt measure produced, (b) measure's failure verbatim,
-// (c) the executor's own failure before measure was called. Only a complete non-zero base run is pre-existing; the conclusion is
-// rendered from the stored data alone.
 it.each([
   ['(a) fails on the base too', ref => ({tree:treeOf,ok:true,execution:{state:'complete',exit:2},stdout:ref,stderr:ref,spent:{durationMs:1}}),
-    'complete', 'pre-existing', ''],
+    'command_nonzero', 'pre-existing'],
   ['(a) passes on the base', ref => ({tree:treeOf,ok:true,execution:{state:'complete',exit:0},stdout:ref,stderr:ref,spent:{durationMs:1}}),
-    'command_nonzero', 'introduced', 'passes on the base tree'],
+    'command_nonzero', 'introduced'],
   ['(a) was refused a launch on the base', ref => ({tree:treeOf,ok:true,execution:{state:'not_started',reason:'preparation_failed'},stdout:ref,stderr:ref,
-    spent:{durationMs:0},refusal:{kind:'unavailable',detail:'unsupported'}}), 'command_nonzero', 'introduced',
-    'base run did not complete: not_started: preparation_failed: unavailable: unsupported'],
+    spent:{durationMs:0},refusal:{kind:'unavailable',detail:'unsupported'}}), 'command_nonzero', 'introduced'],
   ['(b) has a base launch that measure refused as unknown', () => ({tree:treeOf,ok:false,kind:'unknown',detail:'closure not confirmed'}),
-    'command_nonzero', 'introduced', 'base run did not complete: unknown: closure not confirmed'],
+    'command_nonzero', 'introduced'],
   ['(c) has a base copy that could not be placed', () => ({tree:treeOf,ok:false,kind:'not_placed',detail:'unavailable: copy refused'}),
-    'command_nonzero', 'introduced', 'base run did not complete: not_placed: unavailable: copy refused'],
-  ['was never measured on the base', () => undefined, 'command_nonzero', undefined, 'exit 7'],
-] as const)('a required command that exits non-zero and %s reaches publication', async (_title, stored, outcome, basis, text) => {
+    'command_nonzero', 'introduced'],
+  ['was never measured on the base', () => undefined, 'command_nonzero', undefined],
+] as const)('a required command that exits non-zero and %s reaches publication', async (_title, stored, outcome, basis) => {
   const {p,command,checkpoint,gate} = gateFixture(['a'],'same delivery','nothing');
   const ref = checkpoint.manifest;
   const failed = (receipt: CommandReceipt): CommandReceipt => ({...receipt,execution:{state:'complete',exit:7},
@@ -201,20 +196,18 @@ it.each([
   const failing: RunProjection = {...p,commands:receipts,
     reservations:p.reservations.map(item => item.state === 'committed' ? {...item,receipt:failed(item.receipt)} : item),
     lineage:p.lineage.map(item => item.kind === 'command' ? {...item,receipt:failed(item.receipt)} : item)};
-  vi.mocked(readEvents).mockResolvedValue({ok:true,value:[...receipts.map((item,index) => ({seq:index+1,payload:{type:'command',receipt:item}})),
+  vi.mocked(readCommandEvents).mockResolvedValue({ok:true,value:[...receipts.map((item,index) => ({seq:index+1,payload:{type:'command',receipt:item}})),
     {seq:receipts.length+1,payload:{type:'checkpoint',checkpoint}}] as any});
   expect((await requiredCommandResult(journal,failing,command,checkpoint)).kind).toBe(outcome === 'complete' ? 'satisfied' : 'run');
   const published = await decidePublication(journal,failing,checkpoint,outputs);
   expect(published).toMatchObject({ok:true,value:outcome === 'complete' ? {status:'complete'} : {status:'incomplete',reason:outcome}});
   // A blocking failure names why in the conclusion; a pre-existing one is data only (`basis`), never prose in the label.
-  if (outcome !== 'complete') expect(published.ok && published.value.detail).toContain(text);
-  // Dispatch withholds a pre-existing failure it need not run again; the gate and author still see the receipt, classified.
+  if (outcome !== 'complete') expect(published.ok && published.value.detail).toContain('exit 7');
+  // Historical basis stays readable while every nonzero exit blocks delivery.
   expect(await selectedCommandIds(gate,failing,journal,checkpoint,true)).toEqual(outcome === 'complete' ? [] : ['Check']);
   const review = await reviewCommandEvidence(journal,failing,gate,true,checkpoint);
   expect(review.commands).toEqual(receipts);
   expect(commandBasis(review.commands[0])).toBe(basis);
-  // The conclusion is derived from the stored base alone, its exit included.
-  if (stored(ref)) expect(baseConclusion(stored(ref)!)).toBe(outcome === 'complete' ? 'fails on the base tree too' : text);
   if (outcome === 'complete') expect(commandEvidenceLabel(review.reusedCommands[0],checkpoint.address).source).not.toMatch(/base/);
 });
 

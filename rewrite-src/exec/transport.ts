@@ -1,10 +1,11 @@
-import { isAbsolute, resolve } from 'node:path';
 import { createHash } from 'node:crypto';
 import type { ActivityKind, LiveHooks } from '../contract/live.js';
 import type { Ref, Result } from '../contract/brief.js';
-import type { BackendRequest, OwnedProgram, ProcessReceipt, Journal } from '../contract/runtime.js';
+import type { BackendReply, BackendRequest, Ending, OwnedProgram, ProcessReceipt, Journal, Usage } from '../contract/runtime.js';
 import { launchInvocation, type ProcessPorts, type InvocationIO } from '../host/process.js';
-import { readEvidence } from '../records/evidence.js';
+import { putEvidence } from '../records/state.js';
+import { usageFromBytes } from './usage.js';
+import { readEvidence, validateRecordRef } from '../records/evidence.js';
 
 /** Explicit private environment; transport never discovers authentication. */
 export interface TransportContext {
@@ -17,6 +18,7 @@ export interface NativeReply {
   readonly process: ProcessReceipt;
   readonly raw: readonly Ref[];
   readonly malformed: boolean;
+  readonly usage: Usage;
 }
 
 /** A line is assembled once, even when a provider fragments a large event across many writes. */
@@ -68,27 +70,41 @@ export function observeActivity(live: LiveHooks | undefined, kind: ActivityKind,
 
 /** Launch the exact provider program once with its invocation context. */
 export async function invokeBackend(request: BackendRequest, program: OwnedProgram, context: TransportContext, stream?: ProviderStream): Promise<Result<NativeReply>> {
-  const same = (a: unknown, b: unknown) => JSON.stringify(a) === JSON.stringify(b);
-  const entries = (env: Readonly<Record<string, string>>) => Object.entries(env).sort(([a], [b]) => a.localeCompare(b));
-  if (typeof request.scratch !== 'string' || !isAbsolute(request.scratch) || resolve(request.scratch) !== request.scratch
-    || program.cwd !== request.project
-    || !same(program.stdin, request.input) || program.durationMs !== request.durationMs
-    || !same(entries(program.env), entries(context.privateEnvironment))
-    || program.argv.length === 0 || program.argv.some(value => value.includes('\0')))
-    return { ok: false, kind: 'invalid', detail: 'Backend program differs from supplied invocation' };
-  const input = await context.process.readEvidence(request.input);
-  if (!input.ok) return input;
   const decoder = protocolDecoder(stream?.event ?? (() => {}));
-  const process = await launchInvocation({ git: request.git },
+  const process = await launchInvocation(
     { ...program, env: { TMPDIR: request.scratch, ...program.env } }, context.process, request.abort, { ...stream, onStdout: bytes => decoder.write(bytes) });
   if (!process.ok) return process;
   const decoded = decoder.finish();
   // Provisional observations are unauthenticated; final acceptance authenticates both retained streams.
-  for (const ref of [process.value.stdout, process.value.stderr]) {
-    const bytes = await readEvidence(context.journal, ref);
-    if (!bytes.ok) return bytes;
-  }
+  const stdout = await readEvidence(context.journal, process.value.stdout);
+  if (!stdout.ok) return stdout;
+  const stderr = await validateRecordRef(context.journal, process.value.stderr);
+  if (!stderr.ok) return stderr;
   if (decoded.sha256 !== process.value.stdout.sha256)
     return { ok: false, kind: 'conflict', detail: 'Observed provider stream differs from retained evidence' };
-  return { ok: true, value: { process: process.value, raw: [process.value.stdout, process.value.stderr], malformed: decoded.malformed } };
+  return { ok: true, value: { process: process.value, raw: [process.value.stdout, process.value.stderr], malformed: decoded.malformed,
+    usage: usageFromBytes(request.role.backend, [process.value.stdout], [stdout]) } };
+}
+
+/** Provider grammar has already selected its terminal result; storage and receipt assembly are shared. */
+export async function completeBackend(request: BackendRequest, context: TransportContext, native: NativeReply,
+  schema: Ref, generationSchema: Ref, commandEvents: readonly string[], answer: string | undefined, ending: Ending): Promise<Result<BackendReply>> {
+  const process = native.process, commands: Ref[] = [];
+  for (const event of commandEvents) {
+    const saved = await putEvidence(context.journal, new TextEncoder().encode(event));
+    if (!saved.ok) return saved; commands.push(saved.value);
+  }
+  let answerBytes: Ref | undefined;
+  if (answer !== undefined) {
+    const saved = await putEvidence(context.journal, new TextEncoder().encode(answer));
+    if (!saved.ok) return saved; answerBytes = saved.value;
+  }
+  if (process.state === 'closure_unknown') ending = 'closure_unknown';
+  else if (request.abort.aborted) ending = 'cancelled';
+  const raw = await putEvidence(context.journal, new TextEncoder().encode(JSON.stringify({
+    attempt: request.attempt, role: request.role, input: request.input, instruction: request.instruction, schema, generationSchema,
+    settings: request.preferences, process, raw: native.raw, nativeCommands: commands, answerBytes,
+  })));
+  return raw.ok ? { ok: true, value: { raw: raw.value, exit: process.exit, signal: process.signal, ending, answerBytes,
+    closure: process.state === 'closure_unknown' ? 'unknown' : 'dead', usage: native.usage, nativeCommands: commands } } : raw;
 }

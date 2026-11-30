@@ -8,21 +8,19 @@ import { parseLaunch } from '../dist-rewrite/contract/runtime.js';
 import { parsePlan } from '../dist-rewrite/contract/plan.js';
 import { ignoreRetired } from '../dist-rewrite/contract/retirement.mjs';
 import { runWorkflow } from '../dist-rewrite/core/loop.js';
-import { appendEvents, openJournal, putEvidence, readEvents, readProjection, withState } from '../dist-rewrite/records/state.js';
+import { appendEvents, openJournal, readEvents, readProjection, statusView, withState } from '../dist-rewrite/records/state.js';
+import { validStatus } from '../dist-rewrite/contract/status.mjs';
 import { publishRunStatus } from '../dist-rewrite/ops/status.js';
-import { currentStatus } from '../dist-rewrite/contract/status.mjs';
-import { validStatus } from '../rewrite-src/contract/status.mjs';
 import { stateFixture, type StateFixture } from './fixtures/rewrite-core-sql.js';
 import { get } from './fixtures/rewrite-sql.js';
 import { workflowFixture } from './fixtures/rewrite-workflow.js';
-import { summary } from '../dist-monitor/rewrite-monitor/view.js';
 
 const OLD = 'Historical planner-written review text';
 let f: StateFixture;
-afterEach(async () => { await f.close(); });
+afterEach(async () => { await f?.close(); });
 /** Emulate bytes written before gates lost their instruction: appending today refuses the key, so edit the stored rows. */
-function writeOldBytes() {
-  const inject = (plan: any) => { for (const stage of plan.stages) if (stage.purpose === 'gate') stage.instruction = OLD; return plan; };
+function writeOldBytes(observations?: unknown) {
+  const inject = (plan: any) => { if (observations !== undefined) plan.observations = observations; for (const stage of plan.stages) { stage.skills = ['RetiredSkill']; if (stage.purpose === 'gate') stage.instruction = OLD; } return plan; };
   get(withState(f.database, true, db => {
     for (const row of db.prepare("SELECT key,value FROM current_rows WHERE root=? AND kind='revision'").all(f.journal.root)) {
       const value = JSON.parse(String(row.value)); inject(value.plan);
@@ -58,6 +56,12 @@ it('loads old admitted and plan_committed payloads and projection rows with the 
     for (const stage of gates.stages.filter((stage: any) => stage.purpose === 'gate')) expect(Object.hasOwn(stage, 'instruction')).toBe(false);
   for (const row of projection.timeline!.stages.filter(row => row.definition.purpose === 'gate')) expect(Object.hasOwn(row.definition, 'instruction')).toBe(false);
   expect(projection.plan.plan.stages.find(stage => stage.purpose === 'work')).toHaveProperty('instruction');
+  for(const stage of projection.plan.plan.stages) expect(stage).not.toHaveProperty('skills');
+  const snapshot = get(withState(f.database,false,db=>statusView(db,f.journal,'2030-01-01T00:00:00.000Z',null)));
+  for(const field of ['goal','instruction']) {
+    const broken=structuredClone(snapshot); delete (broken.stages!.find(stage=>stage.purpose==='work') as any)[field];
+    expect(validStatus(broken),field).toBe(false);
+  }
 });
 
 it('never hands an old gate instruction to model input: the stage and plan given to the attempt port carry none', async () => {
@@ -90,52 +94,23 @@ async function openOldJournal(landed = false) {
     db.prepare('UPDATE runs SET root=?, store=? WHERE root=?').run(to, scratch, from);
   } finally { db.close(); }
   const location = { storeRoot: scratch, run: old.run, database };
-  return { old, location, journal: get(await openJournal(location, 'read')) };
+  return { old, location, journal: { root: join(scratch, 'runs', old.run), database } };
 }
-const shape = (row: any) => ({ id: row.id, purpose: row.purpose, role: row.role, state: row.state, revision: row.revision, replacedBy: row.replacedBy });
+it.each([false,true])('refuses the immutable old model-graph journal (landed=%s)', async landed => {
+  const { location, journal } = await openOldJournal(landed);
+  for (const result of [await readEvents(journal, 0), await readProjection(journal), publishRunStatus(location, '2030-01-01T00:00:00.000Z', 0)])
+    expect(result).toMatchObject({ ok: false });
+});
 
-it.each([false,true])('historical journal (landed=%s; landed writer uses main state.ts with branch modules) retains status and stages without obsolete gate instructions', async landed => {
-  const { old, location, journal } = await openOldJournal(landed);
-  const oldGate = old.stages.find((row: any) => row.purpose === 'gate').instruction as string;
-  const raw = new DatabaseSync(location.database);
-  const bytes = [...raw.prepare('SELECT payload AS v FROM events').all(), ...raw.prepare('SELECT current AS v FROM runs').all(),
-    ...raw.prepare('SELECT value AS v FROM current_rows').all()].map(row => String(row.v)).join('');
-  raw.close();
-  expect(bytes, 'the fixture really holds the old gate instruction').toContain(oldGate);
-  expect(old.stages.filter((row: any) => row.purpose === 'gate').length, 'a current and a replaced gate row').toBeGreaterThan(1);
-
-  const events = get(await readEvents(journal, 0));
-  const projection = get(await readProjection(journal));
-  expect(JSON.stringify([events, projection])).not.toContain(oldGate);
-  expect(projection.timeline!.stages.some(row => row.definition.purpose === 'gate')).toBe(true);
-
-  const published = get(publishRunStatus(location, '2030-01-01T00:00:00.000Z', 0)), status = currentStatus(published);
-  // landed.sqlite: main 2f2a2a7d state.ts plus this branch's other modules; run_reclaimed predates heldSpace/reclaimCompleted.
-  if(landed){expect(published.reclaimed).toEqual({at:'2030-01-01T00:00:00.000Z',delivery:'/fixture/deliveries/landed'});
-    expect(published.heldBytes).toBeUndefined();expect(published.heldSpacePending).toBeUndefined();expect(events.some(e=>e.payload.type==='reclaim_completed')).toBe(false);
-    expect(summary([published],Date.parse(published.publishedAt))).not.toContain('data-held');}
-  else { expect(published.heldSpacePending).toBe(true); expect(summary([published], Date.parse(published.publishedAt))).toContain('incomplete'); }
-  expect(validStatus(status)).toBe(true);
-  expect(JSON.stringify([published, status])).not.toContain(oldGate);
-  // The old engine's own published file is compared with the file published now; `currentStatus` only restates it for a reader.
-  expect(published.stages!.map(shape)).toEqual(old.stages.map(shape));
-  for (const [row, was] of published.stages!.map((row, index) => [row, old.stages[index]] as const)) {
-    if (row.purpose === 'gate') { expect(row).not.toHaveProperty('goal'); expect(row).not.toHaveProperty('instruction'); }
-    else expect(row).toMatchObject({ goal: was.goal, instruction: was.instruction });
-  }
-  // Only a gate may omit them: a work row without either field is not a valid status.
-  for (const field of ['goal', 'instruction']) {
-    const broken = structuredClone(status);
-    delete (broken.stages!.find(stage => stage.purpose === 'work') as any)[field];
-    expect(validStatus(broken), field).toBe(false);
-  }
+it('status refuses the decomposed graph in the immutable old journal', async () => {
+  const { location } = await openOldJournal();
+  expect(publishRunStatus(location, '2030-01-01T00:00:00.000Z', 0).ok).toBe(false);
 });
 
 it('retires the key only from recorded plans: new input still refuses it and the writer refuses it', async () => {
   f = await stateFixture();
   const old = { stages: [{ id: 'g', role: 'author', purpose: 'gate', after: [], commands: [], instruction: OLD }] };
   expect(parsePlan(old, { roleIds: ['author'], commandIds: [], checkpointIds: [] }).ok).toBe(false);
-  expect(parseLaunch({ ...f.launch, plan: old }).ok).toBe(false);
   expect(ignoreRetired({ plan: old }, 'launch').plan.stages[0]).not.toHaveProperty('instruction');
   expect(ignoreRetired({ ...old, stages: [{ ...old.stages[0], purpose: 'work', instruction: OLD }] }, 'recordedPlan').stages[0].instruction).toBe(OLD);
   await f.admit();
@@ -144,49 +119,80 @@ it('retires the key only from recorded plans: new input still refuses it and the
   expect(refused.ok).toBe(false);
 });
 
-/** A receipt that carries a planner answer, so the write path sees the same plan shape a recorded receipt holds. */
-async function planReceipt(plan: unknown) {
-  const address = { run: 'Run', stage: 'work', attempt: 'Planned', invocation: 1 }, before = await f.tree();
-  const answer = { kind: 'plan', answer: { baseRevision: 'Base', plan } };
-  return { address, before, after: before, ending: 'delivered', closure: 'unknown', audit: f.ref, evidence: [], usage: { state: 'unknown', raw: [] }, inputChars: 1,
-    answer, answerRef: get(await putEvidence(f.journal, Buffer.from(JSON.stringify(answer)))) };
-}
-
-it('retires the key only when reading: a new attempt receipt whose plan answer holds a gate instruction is refused, not stripped', async () => {
+it.each(['purpose', 'answer', 'charge', 'ending', 'segment', 'baseCheckpoint', 'replacement', 'replacedBy', 'graph', 'scope', 'criterion'])('the existing record decoder refuses unsupported %s', async element => {
   f = await stateFixture(); await f.admit();
-  const clean = { stages: [f.plan.stages[0], f.plan.stages[1]] }, dirty = { stages: [f.plan.stages[0], { ...f.plan.stages[1], instruction: OLD }] };
-  const reserve = { type: 'invocation_reserved', invocation: { charge: 'work', address: { kind: 'stage', run: 'Run', stage: 'work', attempt: 'Planned', invocation: 1 } } };
-  const cursor = async () => (await f.projection()).cursor;
-  for (const type of ['attempt_received', 'attempt_settled']) {
-    const refused = await appendEvents(f.execution, await cursor(), [reserve, { type, receipt: await planReceipt(dirty) }] as never);
-    expect(refused, type).toMatchObject({ ok: false, kind: 'invalid' });
-    expect(JSON.stringify(get(await readEvents(f.journal, 0)))).not.toContain(OLD);
-  }
-  // The same receipt without the key is accepted, so the refusal above is the key and nothing else.
-  const accepted = await appendEvents(f.execution, await cursor(), [reserve, { type: 'attempt_received', receipt: await planReceipt(clean) }] as never);
-  expect(accepted.ok, JSON.stringify(accepted)).toBe(true);
+  const raw = new DatabaseSync(f.database);
+  let original = '';
+  try {
+    const row = raw.prepare('SELECT current FROM runs WHERE root=?').get(f.journal.root)!;
+    original = String(row.current);
+    const current = JSON.parse(original);
+    const extra: Record<string, unknown> = {
+      scope: {type:'gate_transition',stage:'gate',attempt:'Old',scope:'progress',outcome:'accepted',next:null,evidence:[]},
+      criterion: {kind:'gate',answer:{outcome:'accepted',reason:'Old review',criteria:{correct:{status:'not_assessed',evidence:'Old evidence'}},findings:[],remainingWork:[]}},
+      purpose: { ...f.plan.stages[0], purpose: 'plan' }, answer: { kind: 'plan', answer: {} }, charge: { charge: 'plan', address: {} }, ending: { ending: 'invalid_plan', address: {} },
+      segment: { kind: 'attempt', invocation: 1, ending: 'invalid_plan' },
+      baseCheckpoint: { ...f.plan.stages[0], baseCheckpoint: 'Old' }, replacement: { kind: 'guide', address: null, content: f.ref, replacement: {} }, replacedBy: { definition: f.plan.stages[0], replacedBy: 'Next' },
+      graph: { stages: [{ id: 'other', purpose: 'work', role: 'author', after: [], instruction: 'Old graph' }] },
+    };
+    const value = extra[element];
+    if (['purpose', 'baseCheckpoint'].includes(element)) current.plan.plan.stages[0] = value;
+    else if (element === 'graph') current.plan.plan = value;
+    else if (['segment', 'replacedBy'].includes(element)) {
+      if (element === 'segment') current.timeline.stages[0].segments = [value];
+      else Object.assign(current.timeline.stages[0], value);
+    }
+
+    const kind = ['answer', 'criterion', 'ending'].includes(element) ? 'attempt' : element === 'charge' ? 'invocation'
+      : element === 'replacement' ? 'intent' : element === 'scope' ? 'transition' : null;
+    if (kind) raw.prepare('INSERT INTO current_rows VALUES(?,?,?,?,?)').run(f.journal.root, kind, 'Unsupported',
+      JSON.stringify(kind === 'attempt' && element !== 'ending' ? { answer: value }
+        : kind === 'intent' ? { kind: 'guide', intervention: value } : value), 6);
+    raw.prepare('UPDATE runs SET current=? WHERE root=?').run(JSON.stringify(current), f.journal.root);
+  } finally { raw.close(); }
+  expect(await readProjection(f.journal)).toMatchObject({ ok: false });
+  const cleanup = new DatabaseSync(f.database);
+  try { cleanup.prepare('UPDATE runs SET current=? WHERE root=?').run(original, f.journal.root); cleanup.prepare("DELETE FROM current_rows WHERE root=? AND key='Unsupported'").run(f.journal.root); } finally { cleanup.close(); }
 });
 
-it('hands no gate instruction to model input from an old journal: receipts, intents and operations are retired where model input reads them', async () => {
-  const { old, location, journal } = await openOldJournal();
-  const oldGate = old.stages.find((row: any) => row.purpose === 'gate').instruction as string;
-  const raw = new DatabaseSync(location.database);
-  const held = (kind: string) => raw.prepare("SELECT count(*) AS n FROM current_rows WHERE kind=? AND instr(value,?)>0").get(kind, oldGate)!.n as number;
-  // The fixture really holds the text in each record kind the checks below name; otherwise they would prove nothing.
-  const kinds = { receipt: 'received', attempt: 'attempt', intent: 'intent', operation: 'operation' } as const;
-  for (const [name, kind] of Object.entries(kinds)) expect(held(kind), `the old journal's ${name} rows hold the gate text`).toBeGreaterThan(0);
-  const events = new Set(raw.prepare('SELECT payload FROM events').all().filter(row => String(row.payload).includes(oldGate))
-    .map(row => JSON.parse(String(row.payload)).type));
-  raw.close();
-  for (const type of ['attempt_received', 'attempt_settled', 'control_intent', 'control_settled']) expect(events.has(type), type).toBe(true);
+it('refuses additional stored revisions through the row decoder', async () => {
+  f = await stateFixture(); await f.admit();
+  const raw = new DatabaseSync(f.database);
+  try {
+    const row = raw.prepare("SELECT value FROM current_rows WHERE root=? AND kind='revision'").get(f.journal.root)!;
+    const value = {...JSON.parse(String(row.value)),revision:'Extra'};
+    raw.prepare('INSERT INTO current_rows VALUES(?,?,?,?,?)').run(f.journal.root,'revision','Extra',JSON.stringify(value),6);
+  } finally { raw.close(); }
+  expect(await readProjection(f.journal)).toMatchObject({ok:false});
+});
 
-  // `composeInput` serialises the projection's command history, the correction's prior attempt, the guides and the plan; each collection it reads is checked.
-  const projection = get(await readProjection(journal));
-  const modelInput = { plan: projection.plan, revisions: projection.revisions, timeline: projection.timeline, commands: projection.commands, lineage: projection.lineage,
-    received: projection.received, attempts: projection.attempts, intents: projection.intents, operations: projection.operations,
-    guideDeliveries: projection.guideDeliveries };
-  for (const [name, value] of Object.entries(modelInput)) expect(JSON.stringify(value), name).not.toContain(oldGate);
-  for (const name of ['received', 'attempts', 'intents', 'operations'] as const) expect(modelInput[name].length, name).toBeGreaterThan(0);
-  expect(JSON.stringify(get(await readEvents(journal, 0)).filter(event => ['attempt_received', 'attempt_settled', 'control_intent', 'control_settled']
-    .includes(event.payload.type)))).not.toContain(oldGate);
+it.each([
+  {purpose:'plan',kind:'plan',charge:'plan',ending:'invalid_plan',replacement:'value',baseCheckpoint:'value',replacedBy:'value'},
+  {kind:'plan',answer:'opaque'},
+  {charge:'plan',address:'opaque'},
+  {ending:'invalid_plan',address:'opaque'},
+  {kind:'guide',content:'opaque',replacement:'opaque'},
+  {kind:'attempt',ending:'invalid_plan',invocation:'1'},
+  {definition:'opaque',replacedBy:'opaque'},
+  {kind:'gate',answer:'opaque',scope:'progress',outcome:'accepted',stages:'opaque',after:'opaque',purpose:'plan',baseCheckpoint:'opaque'},
+])('keeps opaque command environment values out of graph decoding: %j', async env => {
+  f = await stateFixture({commands:[{id:'Opaque',argv:['inert'],env,inputs:[],required:false}]});
+  await expect(f.admit()).resolves.toBeDefined();
+  expect((await f.projection()).brief.declaration.commands[0].env).toEqual(env);
+  expect(get(await readEvents(f.journal, 0)).find(event=>event.payload.type==='admitted')?.payload)
+    .toMatchObject({launch:{brief:{declaration:{commands:[{env}]}}}});
+  expect(publishRunStatus(f.location, '2030-01-01T00:00:00.000Z', 0).ok).toBe(true);
+});
+
+
+it.each([
+  { stages: [null] },
+  { stages: [{ purpose: 'plan', after: [] }], answer: { kind: 'plan', answer: {} } },
+  { nested: { charge: 'plan', address: {}, replacement: {}, ending: 'invalid_plan' } },
+])('discards retired opaque metadata before decoding record owners: %j', async observations => {
+  f = await stateFixture(); await f.admit();
+  writeOldBytes(observations);
+  expect(await readEvents(f.journal, 0)).toMatchObject({ ok: true });
+  expect(await readProjection(f.journal)).toMatchObject({ ok: true });
+  expect(publishRunStatus(f.location, '2030-01-01T00:00:00.000Z', 0)).toMatchObject({ ok: true });
 });

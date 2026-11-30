@@ -12,8 +12,8 @@ import type { BackendRequest, ProcessReceipt, OwnedProgram } from '../dist-rewri
 import { answerSchema } from '../dist-rewrite/contract/answers.js';
 import { launchInvocation, type ProcessPorts } from '../dist-rewrite/host/process.js';
 import { readEvidence, putEvidence } from '../dist-rewrite/records/evidence.js';
-import { createCodexAdapter } from '../dist-rewrite/exec/codex.js';
-import { createClaudeAdapter } from '../dist-rewrite/exec/claude.js';
+import { createCodexAdapter, generationSchema as codexSchema } from '../dist-rewrite/exec/codex.js';
+import { createClaudeAdapter, generationSchema as claudeSchema } from '../dist-rewrite/exec/claude.js';
 import { invokeBackend, protocolDecoder, type TransportContext } from '../dist-rewrite/exec/transport.js';
 import { readUsage } from '../dist-rewrite/exec/usage.js';
 vi.mock('../dist-rewrite/host/process.js', async (original) => ({ ...await original<typeof import('../dist-rewrite/host/process.js')>(),
@@ -63,7 +63,7 @@ beforeEach(async () => {
     preferences: { model: 'operator-model', effort: 'operator-effort', source: { model: 'role', effort: 'role' } },
     input: await put('exact stdin'), instruction: 'exact instruction', schema: schema.json, project: join(root, 'project'), scratch: join(root, 'scratch'),
 durationMs: 10000, abort: new AbortController().signal };
-  vi.mocked(launchInvocation).mockImplementation(async (_context, _program, _ports, _abort, io) => {
+  vi.mocked(launchInvocation).mockImplementation(async (_program, _ports, _abort, io) => {
     io?.onReady?.({ write: async () => true, end() {} });
     const stdout = blobs.get(processReceipt.stdout.path);
     if (stdout) for (let offset = 0; offset < stdout.length; offset += 7) io?.onStdout?.(stdout.subarray(offset, offset + 7));
@@ -85,7 +85,7 @@ describe.each(['codex', 'claude'] as const)('%s native adapter', backend => {
     expect(result).toMatchObject({ ending: 'delivered', exit: 0, closure: 'dead' });
     expect(JSON.parse(await text(result.answerBytes!))).toEqual(workAnswer);
     expect(launchInvocation).toHaveBeenCalledTimes(1);
-    const program = vi.mocked(launchInvocation).mock.calls[0][1];
+    const program = vi.mocked(launchInvocation).mock.calls[0][0];
     expect(program).toMatchObject({ cwd: request.project, env: { ...context.privateEnvironment, TMPDIR: request.scratch },
      stdin: request.input, durationMs: request.durationMs });
     expect(program.env).toEqual({ ...context.privateEnvironment, TMPDIR: request.scratch });
@@ -109,7 +109,7 @@ describe.each(['codex', 'claude'] as const)('%s native adapter', backend => {
     request = { ...request, instruction };
     await stream(success(backend));
     const result = get(await adapter(backend).invoke(request));
-    const program = vi.mocked(launchInvocation).mock.calls[0][1];
+    const program = vi.mocked(launchInvocation).mock.calls[0][0];
     if (backend === 'claude') {
       expect(program.argv[program.argv.indexOf('--append-system-prompt') + 1]).toBe(instruction);
       expect(program.argv).not.toContain('--system-prompt');
@@ -127,7 +127,7 @@ describe.each(['codex', 'claude'] as const)('%s native adapter', backend => {
       SSL_CERT_FILE: 'explicit.pem', HTTPS_PROXY: 'explicit-proxy', CLAUDE_CODE_TMPDIR: 'explicit-temp', TMPDIR: root } };
     await stream(success(backend));
     get(await adapter(backend).invoke(request));
-    expect(vi.mocked(launchInvocation).mock.calls[0][1].env).toEqual(context.privateEnvironment);
+    expect(vi.mocked(launchInvocation).mock.calls[0][0].env).toEqual(context.privateEnvironment);
   });
   it('isolates settings and uses builtin defaults when fixture settings are absent', async () => {
     request = { ...request, role: { ...request.role, backend, model: 'default', effort: 'default' } };
@@ -135,7 +135,7 @@ describe.each(['codex', 'claude'] as const)('%s native adapter', backend => {
     request = { ...request, preferences: get(await providerSettings(request.role, context.privateEnvironment)) };
     await stream(success(backend));
     get(await adapter(backend).invoke(request));
-    const argv = vi.mocked(launchInvocation).mock.calls[0][1].argv;
+    const argv = vi.mocked(launchInvocation).mock.calls[0][0].argv;
     expect(argv).not.toContain('--model');
     expect(argv).not.toContain('--effort');
     expect(argv.join(' ')).not.toContain('model_reasoning_effort=');
@@ -159,7 +159,7 @@ describe.each(['codex', 'claude'] as const)('%s native adapter', backend => {
     request = { ...request, preferences: get(await providerSettings(request.role, context.privateEnvironment)) };
     await stream(success(backend));
     const result = get(await adapter(backend).invoke(request));
-    const argv = vi.mocked(launchInvocation).mock.calls[0][1].argv;
+    const argv = vi.mocked(launchInvocation).mock.calls[0][0].argv;
     expect(argv).toContain('fixture-model');
     expect(argv.join(' ')).toContain(backend === 'codex' ? 'model_reasoning_effort="high"' : '--effort high');
     expect(argv.join(' ')).not.toContain('never inherit');
@@ -335,11 +335,13 @@ it('both wire translators enforce literal progress/final result boundaries', asy
       ...(result === undefined ? {} : { result }) } };
     expect(live.parse(value).ok).toBe(expected);
     for (const backend of ['codex', 'claude'] as const) {
-      await stream(success(backend));
+      const wire = backend === 'codex' ? codexSchema(live.json) : claudeSchema(live.json);
+      await stream(success(backend, value));
       get(await adapter(backend).invoke(request));
-      const program = vi.mocked(launchInvocation).mock.calls.at(-1)![1];
-      const wire = backend === 'codex' ? JSON.parse(await readFile(program.argv[program.argv.indexOf('--output-schema') + 1], 'utf8'))
-        : JSON.parse(program.argv[program.argv.indexOf('--json-schema') + 1]);
+      const argv = vi.mocked(launchInvocation).mock.calls.at(-1)![0].argv;
+      const emitted = backend === 'codex' ? await readFile(argv[argv.indexOf('--output-schema') + 1], 'utf8')
+        : argv[argv.indexOf('--json-schema') + 1];
+      expect(JSON.parse(emitted)).toEqual(wire);
       expect(Boolean(new Ajv().compile(wire)(value))).toBe(expected);
     }
   }
@@ -353,32 +355,29 @@ it('retains partial lower counts when a later native usage record is missing one
     { type: 'turn.completed', usage: { input_tokens: 2 } }].map(value => JSON.stringify(value)).join('\n'));
   expect(await readUsage(context.journal, 'codex', [ref])).toMatchObject({ state: 'partial', input: 7, output: 3 });
 });
-it('native schema translations preserve optional checkpoint, repair and commandEvidence fields', async () => {
+it('native schema translations preserve optional commandEvidence fields', async () => {
   const ajv = new Ajv();
-  for (const purpose of ['plan', 'work', 'gate'] as const) {
+  for (const purpose of ['work', 'gate'] as const) {
     const live = answerSchema({ purpose, criterionIds: ['criterion'], resultIds: ['label'], commandIds: ['command'],
      checkpointIds: ['checkpoint'], roleIds: ['role'], allowBlocked: true, final: true, revision: 'revision', briefTexts: ['Deliver the requested work.'] });
     request = { ...request, schema: live.json };
-    const work = { id: 'work', purpose: 'work', role: 'role', after: [], instruction: 'goal', baseCheckpoint: 'checkpoint' };
-    const gate = { id: 'gate', purpose: 'gate', role: 'role', after: ['work'], commands: ['command'],
-     repair: { stage: 'work', returnsTo: 'gate' } };
-    const plan = { kind: 'plan', answer: { baseRevision: 'revision', plan: { stages: [work, gate] } } };
     const finding = { id: 'finding', paths: ['literal.txt'], reason: 'observed', criterionIds: ['criterion'], class: 'criterion_unmet', briefQuote: 'Deliver the requested work.',
      commandEvidence: request.input };
     const gateAnswer = { kind: 'gate', answer: { outcome: 'rejected_repairable', reason: 'observed', criteria: { criterion: {
      status: 'fail', evidence: 'observed', briefQuote: 'Deliver the requested work.' } }, findings: [finding], remainingWork: [], result: 'label' } };
     for (const backend of ['codex', 'claude'] as const) {
-      await stream(success(backend));
-      get(await adapter(backend).invoke(request));
-      const program = vi.mocked(launchInvocation).mock.calls.at(-1)![1];
-      const wire = backend === 'codex' ? JSON.parse(await readFile(program.argv[program.argv.indexOf('--output-schema') + 1], 'utf8'))
-        : JSON.parse(program.argv[program.argv.indexOf('--json-schema') + 1]);
+      const wire = backend === 'codex' ? codexSchema(live.json) : claudeSchema(live.json);
       const validate = ajv.compile(wire);
-      const candidate = purpose === 'plan' ? plan : purpose === 'work' ? workAnswer : gateAnswer;
+      const candidate = purpose === 'work' ? workAnswer : gateAnswer;
+      await stream(success(backend, candidate));
+      get(await adapter(backend).invoke(request));
+      const argv = vi.mocked(launchInvocation).mock.calls.at(-1)![0].argv;
+      const emitted = backend === 'codex' ? await readFile(argv[argv.indexOf('--output-schema') + 1], 'utf8')
+        : argv[argv.indexOf('--json-schema') + 1];
+      expect(JSON.parse(emitted)).toEqual(wire);
       expect(live.parse(candidate).ok).toBe(true);
       expect(Boolean(validate(candidate))).toBe(true);
-      const invalid = purpose === 'plan' ? { ...plan, answer: { ...plan.answer, baseRevision: 'stale' } }
-        : purpose === 'work' ? { ...workAnswer, answer: { ...workAnswer.answer, status: 'invented' } }
+      const invalid = purpose === 'work' ? { ...workAnswer, answer: { ...workAnswer.answer, status: 'invented' } }
         : { ...gateAnswer, answer: { ...gateAnswer.answer, result: 'unknown' } };
       expect(live.parse(invalid).ok).toBe(false);
       expect(Boolean(validate(invalid))).toBe(false);
@@ -386,12 +385,13 @@ it('native schema translations preserve optional checkpoint, repair and commandE
   }
 });
 it('Codex wire schema obeys strict native object syntax without weakening optional-field grammar', async () => {
-  request = { ...request, schema: answerSchema({ purpose: 'plan', criterionIds: ['criterion'], commandIds: ['check'], checkpointIds: ['base'],
+  request = { ...request, schema: answerSchema({ purpose: 'gate', criterionIds: ['criterion'], commandIds: ['check'], checkpointIds: ['base'],
       resultIds: ['result'], roleIds: ['role'], allowBlocked: true, final: false, revision: 'revision', briefTexts: ['Deliver the requested work.'] }).json };
+  const wire = codexSchema(request.schema);
   await stream(success('codex'));
-  await adapter('codex').invoke(request);
-  const argv = vi.mocked(launchInvocation).mock.calls[0][1].argv;
-  const wire = JSON.parse(await readFile(argv[argv.indexOf('--output-schema') + 1], 'utf8'));
+  get(await adapter('codex').invoke(request));
+  const argv = vi.mocked(launchInvocation).mock.calls.at(-1)![0].argv;
+  expect(JSON.parse(await readFile(argv[argv.indexOf('--output-schema') + 1], 'utf8'))).toEqual(wire);
   function inspect(value: unknown): void {
     if (!value || typeof value !== 'object')
       return;
@@ -457,118 +457,25 @@ it.each(['codex', 'claude'] as const)('%s emits bounded protocol activity from f
   expect(JSON.stringify(activities)).not.toContain('secret synthetic value');
   expect(activities.every(event => (event.summary?.length ?? 0) <= 200)).toBe(true);
 });
-const echo = (content: string) => JSON.stringify({ type: 'user', message: { role: 'user', content }, parent_tool_use_id: null, isReplay: true }) + '\n';
-const result = (answer: string) => JSON.stringify({ type: 'result', subtype: 'success', is_error: false, structured_output: { answer } }) + '\n';
-it('Claude: a written guide is delivered at its echo; a result with a guide still unechoed is not terminal; the last result answers', async () => {
-  const end = vi.fn(); let live: import('../dist-rewrite/contract/live.js').LiveInvocation | undefined;
-  request = { ...request, live: { onLive(value) { live = value; } } };
-  await stream([]);
-  vi.mocked(launchInvocation).mockImplementation(async (_context, _program, _ports, _abort, io) => {
-    io!.onReady!({ write: async () => true, end });
-    const steering = live!.steer('late guide');
-    io!.onStdout!(bytes.encode(result('first')));
-    expect(end).not.toHaveBeenCalled();
-    io!.onStdout!(bytes.encode(echo('late guide')));
-    expect(await steering).toBe('delivered');
-    expect(end).not.toHaveBeenCalled();
-    io!.onStdout!(bytes.encode(result('second')));
-    expect(end).toHaveBeenCalledOnce();
-    return { ok: true, value: { ...processReceipt, stdout: await put(result('first') + echo('late guide') + result('second')) } };
-  });
-  const reply = get(await adapter('claude').invoke(request));
-  expect(reply.ending).toBe('delivered');
-  expect(JSON.parse(await text(reply.answerBytes!))).toEqual({ answer: 'second' });
-});
-it('Claude: a written guide with no echo when the invocation ends is not delivered, and the first result still answers', async () => {
-  const end = vi.fn(); let live: import('../dist-rewrite/contract/live.js').LiveInvocation | undefined;
-  request = { ...request, live: { onLive(value) { live = value; } } };
-  await stream([]);
-  let steering: Promise<string> | undefined;
-  vi.mocked(launchInvocation).mockImplementation(async (_context, _program, _ports, _abort, io) => {
-    io!.onReady!({ write: async () => true, end });
-    steering = live!.steer('unconsumed guide');
-    io!.onStdout!(bytes.encode(result('first')));
-    expect(end).not.toHaveBeenCalled();
-    return { ok: true, value: { ...processReceipt, stdout: await put(result('first')) } };
-  });
-  const reply = get(await adapter('claude').invoke(request));
-  expect(await steering).toBe('ended');
-  expect(reply.ending).toBe('delivered');
-  expect(JSON.parse(await text(reply.answerBytes!))).toEqual({ answer: 'first' });
-});
-it('Claude: at most one guide message is outstanding; guides steered meanwhile are held, then sent as one message whose echo delivers all of them', async () => {
-  const writes: string[] = [], end = vi.fn(); let live: import('../dist-rewrite/contract/live.js').LiveInvocation | undefined;
-  request = { ...request, live: { onLive(value) { live = value; } } };
-  await stream([]);
-  const tick = () => new Promise(resolve => setTimeout(resolve, 0));
-  const sent = () => writes.map(line => JSON.parse(line).message.content);
-  vi.mocked(launchInvocation).mockImplementation(async (_context, _program, _ports, _abort, io) => {
-    io!.onReady!({ write: async value => { writes.push(new TextDecoder().decode(value)); return true; }, end });
-    const settled: string[] = [], fed: string[] = [];
-    const feed = (line: string) => { fed.push(line); io!.onStdout!(bytes.encode(line)); };
-    const steer = (text: string) => live!.steer(text).then(outcome => { settled.push(text + ':' + outcome); });
-    const all = [steer('A'), steer('B'), steer('C')]; await tick();
-    expect(sent()).toEqual(['A']);
-    feed(result('mid'));          // a result with a guide outstanding or held is not terminal
-    expect(end).not.toHaveBeenCalled();
-    feed(echo('A')); await tick();
-    expect(settled).toEqual(['A:delivered']);
-    expect(sent()).toEqual(['A', 'B\n\nC']);             // the held guides go out as one message, after the echo
-    feed(echo('B'));              // an echo of anything but the outstanding message delivers nothing
-    await tick(); expect(settled).toEqual(['A:delivered']);
-    feed(result('still outstanding'));
-    expect(end).not.toHaveBeenCalled();
-    feed(echo('B\n\nC')); await Promise.all(all);
-    expect(settled).toEqual(['A:delivered', 'B:delivered', 'C:delivered']);
-    expect(end).not.toHaveBeenCalled();
-    feed(result('done'));
-    expect(end).toHaveBeenCalledOnce();
-    expect(sent()).toHaveLength(2);
-    return { ok: true, value: { ...processReceipt, stdout: await put(fed.join('')) } };
-  });
-  const reply = get(await adapter('claude').invoke(request));
-  expect(reply.ending).toBe('delivered');
-  expect(JSON.parse(await text(reply.answerBytes!))).toEqual({ answer: 'done' });
-}, 5000);
-it('Claude: held guides are not delivered when the invocation ends before their message is echoed', async () => {
-  const end = vi.fn(); let live: import('../dist-rewrite/contract/live.js').LiveInvocation | undefined;
-  request = { ...request, live: { onLive(value) { live = value; } } };
-  await stream([]);
-  let steering: Promise<string>[] = [];
-  vi.mocked(launchInvocation).mockImplementation(async (_context, _program, _ports, _abort, io) => {
-    io!.onReady!({ write: async () => true, end });
-    steering = [live!.steer('A'), live!.steer('B')];
-    io!.onStdout!(bytes.encode(result('first')));
-    return { ok: true, value: { ...processReceipt, stdout: await put(result('first')) } };
-  });
-  get(await adapter('claude').invoke(request));
-  expect(await Promise.all(steering)).toEqual(['ended', 'ended']);
-}, 5000);
-it('Claude wraps the authenticated prompt, writes steering into the open session and ends stdin only on root result', async () => {
-  const writes: Uint8Array[] = [], end = vi.fn();
-  let live: import('../dist-rewrite/contract/live.js').LiveInvocation | undefined;
-  request = { ...request, live: { onLive(value) { live = value; } } };
+it('Claude wraps the authenticated prompt and ends stdin only on a root result', async () => {
+  const end = vi.fn(), onLive = vi.fn();
+  request = { ...request, live: { onLive } };
   await stream(success('claude'));
-  vi.mocked(launchInvocation).mockImplementation(async (_context, program, _ports, _abort, io) => {
+  vi.mocked(launchInvocation).mockImplementation(async (program, _ports, _abort, io) => {
     expect(program.argv).toEqual(expect.arrayContaining(['--input-format', 'stream-json']));
     expect(JSON.parse(new TextDecoder().decode(io!.input!(bytes.encode('exact stdin'))))).toEqual({
       type: 'user', message: { role: 'user', content: 'exact stdin' }
     });
-    io!.onReady!({ write: async value => { writes.push(value); return true; }, end });
-    const steering = live!.steer('operator guidance');
-    expect(end).not.toHaveBeenCalled();
-    io!.onStdout!(bytes.encode(echo('operator guidance')));
-    expect(await steering).toBe('delivered');
-    expect(end).not.toHaveBeenCalled();
-    io!.onStdout!(bytes.encode(JSON.stringify({ type: 'result', parent_tool_use_id: 'nested' }) + '\n'));
+    io!.onReady!({ write: async () => true, end });
+    const nested = JSON.stringify({ type: 'result', parent_tool_use_id: 'nested' }) + '\n';
+    io!.onStdout!(bytes.encode(nested));
     expect(end).not.toHaveBeenCalled();
     io!.onStdout!(blobs.get(processReceipt.stdout.path)!);
     expect(end).toHaveBeenCalledOnce();
-    expect(await live!.steer('too late')).toBe('ended');
-    return { ok: true, value: { ...processReceipt, stdout: await put(echo('operator guidance') + JSON.stringify({ type: 'result', parent_tool_use_id: 'nested' }) + '\n' + await text(processReceipt.stdout)) } };
+    return { ok: true, value: { ...processReceipt, stdout: await put(nested + await text(processReceipt.stdout)) } };
   });
   expect(get(await adapter('claude').invoke(request)).ending).toBe('delivered');
-  expect(JSON.parse(new TextDecoder().decode(writes[0])).message.content).toBe('operator guidance');
+  expect(onLive).not.toHaveBeenCalled();
 });
 it('the one incremental decoder preserves split UTF-8 and rejects malformed bytes/lines', () => {
   const events: unknown[] = [], decoder = protocolDecoder(event => events.push(event));
@@ -582,7 +489,7 @@ it('the one incremental decoder preserves split UTF-8 and rejects malformed byte
 });
 it('live decoding cannot authenticate different retained stdout', async () => {
   await stream(success('codex'));
-  vi.mocked(launchInvocation).mockImplementation(async (_context, _program, _ports, _abort, io) => {
+  vi.mocked(launchInvocation).mockImplementation(async (_program, _ports, _abort, io) => {
     io!.onStdout!(bytes.encode('different provisional bytes'));
     return { ok: true, value: processReceipt };
   });
@@ -612,7 +519,7 @@ it.each([
 it('Claude closes the session when a root result arrives before the ready callback', async () => {
   const end = vi.fn(), onLive = vi.fn(); request = { ...request, live: { onLive } };
   await stream(success('claude'));
-  vi.mocked(launchInvocation).mockImplementation(async (_context, _program, _ports, _abort, io) => {
+  vi.mocked(launchInvocation).mockImplementation(async (_program, _ports, _abort, io) => {
     io!.onStdout!(blobs.get(processReceipt.stdout.path)!);
     io!.onReady!({ write: async () => true, end });
     return { ok: true, value: processReceipt };
@@ -631,7 +538,7 @@ it('Claude observes child-session tools/messages without accepting a child answe
     { parent_tool_use_id, type: 'result', subtype: 'success', is_error: false, structured_output: { child: 'not root answer' } }
   ];
   await stream([...childEvents, ...success('claude')]);
-  vi.mocked(launchInvocation).mockImplementation(async (_context, _program, _ports, _abort, io) => {
+  vi.mocked(launchInvocation).mockImplementation(async (_program, _ports, _abort, io) => {
     io!.onReady!({ write: async () => true, end });
     io!.onStdout!(bytes.encode(childEvents.map(event => JSON.stringify(event)).join('\n') + '\n'));
     expect(end).not.toHaveBeenCalled();
@@ -661,7 +568,7 @@ it('Claude closes stdin when final decoding flushes an unterminated result line'
   const end = vi.fn();
   await stream(success('claude'));
   processReceipt = { ...processReceipt, stdout: await put((await text(processReceipt.stdout)).trimEnd()) };
-  vi.mocked(launchInvocation).mockImplementation(async (_context, _program, _ports, _abort, io) => {
+  vi.mocked(launchInvocation).mockImplementation(async (_program, _ports, _abort, io) => {
     io!.onReady!({ write: async () => true, end });
     io!.onStdout!(blobs.get(processReceipt.stdout.path)!);
     expect(end).not.toHaveBeenCalled();

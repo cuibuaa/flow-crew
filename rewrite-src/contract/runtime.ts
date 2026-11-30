@@ -6,9 +6,9 @@ import {
   admittedBriefSchema, ignoreRetired, declaredPathSchema, hashSchema, idSchema, refSchema, parseValue,
   type Immutable, type AdmittedBrief, type Hash, type Id, type Ref, type Result,
 } from './brief.js';
-import { parsePlan, type Plan, type AdmittedPlan, type Stage } from './plan.js';
+import { type Plan, type AdmittedPlan, type Stage } from './plan.js';
 import type { AnswerContext, AnswerSchema, GateOutcome, StageAnswer } from './answers.js';
-import type { LiveHooks } from './live.js';
+import type { LiveHooks, ExecutionActivity, GuideDelivery, GuideStatus } from './live.js';
 
 // Runtime values describe observations. Only the decision owner interprets
 // an observation against the operator's declaration and current run state.
@@ -57,7 +57,7 @@ export interface Conclusion {
   readonly cause?: 'resume_refused';
 }
 
-export type Ending = 'delivered' | 'invalid_answer' | 'invalid_plan' | 'work_failed'
+export type Ending = 'delivered' | 'invalid_answer' | 'work_failed'
   | 'technical_failure' | 'auth' | 'refused' | 'input_too_large' | 'quota' | 'duration'
   | 'cancelled' | 'isolation_failure' | 'closure_unknown' | 'provider_unknown';
 
@@ -74,7 +74,7 @@ export type InvocationSite =
   | { readonly kind: 'final'; readonly run: Id };
 
 export type Invocation = (
-  | { readonly charge: 'work' | 'technical' | 'correction' | 'plan' | 'continuation'; readonly address: Extract<InvocationSite, { kind: 'stage' }> }
+  | { readonly charge: 'work' | 'technical' | 'correction' | 'continuation'; readonly address: Extract<InvocationSite, { kind: 'stage' }> }
   | { readonly charge: 'command'; readonly address: InvocationSite }
 );
 
@@ -100,7 +100,7 @@ export interface AttemptRequest {
   readonly evidence: readonly Ref[];
   readonly guidance?: readonly { readonly intent: Id; readonly cursor: number; readonly intervention: Intervention }[];
   readonly context: AnswerContext;
-  /** Live steering and activity hooks for this invocation (contract/live.ts). */
+  /** Provider activity hooks; guidance is consumed through the next author input. */
   readonly live?: LiveHooks;
 }
 
@@ -191,7 +191,7 @@ export interface CommandReceipt {
   readonly unpinned?: { readonly detail: string };
   readonly spent: { readonly durationMs: number };
   readonly owner?: Owner;
-  /** Measured when a required command exited non-zero; absent for any other receipt. */
+  /** Historical base measurement; current execution never creates one. */
   readonly base?: BaseRun;
 }
 /** What a non-zero exit means against the base: `pre-existing` only when a complete base run exits non-zero too; everything else
@@ -203,8 +203,7 @@ export function commandBasis(receipt: CommandReceipt): CommandBasis | undefined 
 }
 /** The complete immutable evidence carried by one command receipt. */
 export function commandRefs(receipt: CommandReceipt): readonly Ref[] {
-  return [...new Map([receipt.stdout, receipt.stderr, ...(receipt.delta ? [receipt.delta] : []), ...(receipt.key.generation ? [receipt.key.generation] : []),
-    ...(receipt.base?.ok ? [receipt.base.stdout, receipt.base.stderr] : [])].map(ref => [JSON.stringify([ref.path, ref.sha256]), ref])).values()];
+  return [...new Map([receipt.stdout, receipt.stderr, ...(receipt.delta ? [receipt.delta] : []), ...(receipt.key.generation ? [receipt.key.generation] : [])].map(ref => [JSON.stringify([ref.path, ref.sha256]), ref])).values()];
 }
 
 export type Reservation = {
@@ -283,15 +282,6 @@ export interface ProcessReceipt {
 /** Both a completed native exit and a retained start barrier require confirmed group closure. */
 export const processClosed = (receipt: Pick<ProcessReceipt, 'state'>): boolean => receipt.state !== 'closure_unknown';
 
-/** Invocation-local Git metadata; it separates normal refs/index from engine evidence, without denying host access. */
-export interface GitContext {
-  readonly worktree: string;
-  readonly commonDir: string;
-  readonly privateDir: string;
-  readonly baseCommit: string | null;
-}
-export interface InvocationContext { readonly git?: GitContext; }
-
 const roleSchema = z.strictObject({
   id: idSchema,
   description: z.string(),
@@ -327,9 +317,8 @@ export interface BackendRequest {
   readonly project: string;
   readonly scratch: string;
   readonly abort: AbortSignal;
-  readonly git?: GitContext;
   readonly durationMs?: number;
-  /** Live steering and activity hooks for this invocation (contract/live.ts). */
+  /** Provider activity hooks; guidance is consumed through the next author input. */
   readonly live?: LiveHooks;
 }
 
@@ -380,19 +369,13 @@ export const commandExecutionSchema = z.union([
   z.strictObject({ state: z.literal('unfinished'), reason: z.literal('signalled'), signal: z.string().min(1) }),
   z.strictObject({ state: z.literal('not_started'), reason: z.literal('preparation_failed') }),
 ]);
-const baseRunSchema = z.union([
-  z.strictObject({ tree: hashSchema, ok: z.literal(true), execution: commandExecutionSchema, stdout: refSchema, stderr: refSchema,
-    spent: z.strictObject({ durationMs: natural }), refusal: z.strictObject({ kind: z.string().min(1), detail: z.string() }).optional(),
-    detail: z.string().optional() }),
-  z.strictObject({ tree: hashSchema, ok: z.literal(false), kind: z.string().min(1), detail: z.string() }),
-]);
 export const commandReceiptSchema = z.preprocess(value => ignoreRetired(value, 'commandReceipt'), z.strictObject({
   key: commandKeySchema,
   command: idSchema,
   execution: commandExecutionSchema,
   stdout: refSchema, stderr: refSchema, before: hashSchema, after: hashSchema.optional(),
   delta: refSchema.optional(), unpinned: z.strictObject({ detail: z.string() }).optional(),
-  spent: z.strictObject({ durationMs: natural }), owner: ownerSchema.optional(), base: baseRunSchema.optional(),
+  spent: z.strictObject({ durationMs: natural }), owner: ownerSchema.optional(),
 }).refine(receipt => (receipt.after === undefined) === (receipt.delta === undefined) && (receipt.after === undefined) === (receipt.unpinned !== undefined),
   'A receipt pins its after-tree or records why not'));
 const setupRequestSchema = z.strictObject({
@@ -424,23 +407,15 @@ const launchSchema = z.strictObject({
   requester: requesterSchema.optional(), run: idSchema, project: declaredPathSchema, brief: admittedBriefSchema,
   roles: z.array(roleSchema).min(1), runtime: refSchema, setup: setupEvidenceSchema,
   // `plan` is only read from journals admitted before setup decided the graph: no current writer sets it (`initialPlan` decides, `plan_committed`
-  // records). The bootstrap rule (`decisions.ts`, `admission.ts`) and the status label read its absence; the strict schema keeps those journals readable.
-  unit: runRefSchema, plan: z.unknown().optional(),
+  // records). Old fixed-graph journals may still carry it.
+  unit: runRefSchema, plan: z.custom<Plan>().optional(),
 }).transform((launch, context) => {
   const fail = (message: string) => context.addIssue({ code: 'custom', message });
   if (launch.setup.backend && launch.backend !== launch.setup.backend) fail('Backend differs from prepared setup');
   if (launch.run !== launch.unit.run || !sameRef(launch.runtime, launch.unit.runtime)) fail('Launch unit identity mismatch');
   if (launch.project !== launch.setup.target || launch.brief.digest !== launch.setup.brief) fail('Setup identity mismatch');
   if (new Set(launch.roles.map(role => role.id)).size !== launch.roles.length) { fail('Duplicate role'); return z.NEVER; }
-  let plan: Plan | undefined;
-  if (launch.plan !== undefined) {
-    const parsed = parsePlan(launch.plan, {
-      roleIds: launch.roles.map(role => role.id),
-      commandIds: launch.brief.declaration.commands.map(command => command.id), checkpointIds: []
-    });
-    if (parsed.ok) plan = parsed.value; else fail(parsed.detail);
-  }
-  return { ...launch, roles: launch.roles.map(role => launch.backend ? { ...role, backend: launch.backend } : role), plan };
+  return { ...launch, roles: launch.roles.map(role => launch.backend ? { ...role, backend: launch.backend } : role), plan: launch.plan };
 });
 
 export type Launch = Immutable<z.infer<typeof launchSchema>>;
@@ -449,7 +424,6 @@ export function parseLaunch(value: unknown): Result<Launch> { return parseValue(
 const interventionSchema = z.strictObject({
   address: z.strictObject({ run: idSchema, stage: idSchema, attempt: idSchema, invocation: positive }).nullable(),
   kind: z.literal('guide'), content: refSchema,
-  replacement: z.strictObject({ baseRevision: idSchema, plan: z.unknown() }).optional(),
 });
 
 export type Intervention = Immutable<z.infer<typeof interventionSchema>>;
@@ -495,9 +469,9 @@ export interface CommandActivity {
 /** Published from the admitted graph and existing execution facts; absent in older snapshots. */
 export interface RunStageStatus {
   readonly id: Id; readonly purpose: Stage['purpose']; readonly role: Id; readonly after: readonly Id[];
-  /** Present for work and plan stages; a gate has no instruction. */
+  /** Present for work stages; a gate has no instruction. */
   readonly goal?: string; readonly instruction?: string; readonly commands: readonly Id[];
-  readonly revision: Id; readonly replacedBy?: Id;
+  readonly revision: Id;
   /** File: journal disposition. Observed read: displayed state after controller availability. */
   readonly state: 'pending' | 'dormant' | 'running' | 'settled' | 'skipped' | 'parked' | 'needs-correction' | 'interrupted' | 'unknown';
   readonly attempts: number; readonly lastEnding: Ending | null; readonly verdict: GateOutcome | null;
@@ -515,7 +489,7 @@ export interface StageSegment {
   readonly attempt?: Id; readonly invocation?: number; readonly ending?: Ending;
 }
 export interface StageHistory {
-  readonly definition: Stage; readonly revision: Id; readonly replacedBy?: Id;
+  readonly definition: Stage; readonly revision: Id;
   readonly state: StageState['state']; readonly startedAt: string | null; readonly settledAt: string | null;
   readonly segments: readonly StageSegment[];
 }
@@ -528,6 +502,8 @@ export interface RunTimeline {
 
 // Shared status fields; status.mjs owns the separate file and public-output decoders.
 export interface RunStatusFile {
+  readonly guidance?: readonly GuideStatus[];
+  readonly activity?: readonly ExecutionActivity[];
   /** Declared brief title, otherwise its first level-one heading; absent on historical files. */
   readonly title?: string;
   /** The recorded brief's SHA-256 and the project directory setup read it for; absent on historical files. */
@@ -551,14 +527,15 @@ export interface RunStatusFile {
   readonly usage: Usage & { readonly invocations: number; readonly activeDurationMs: number | null };
   readonly attention: { readonly cause?: 'resume_refused'; readonly reason: StopReason | 'command_limit'; readonly cursor?: number; readonly detail: string; readonly condition: 'gate' | 'failure' | null; readonly obligations?: readonly RunObligation[] } | null;
   readonly reclaimed?: { readonly at: string; readonly delivery: string };
-  /** Bytes an ended, unlanded run still holds, measured once when first published after it ended. */
+  /** Historical retained-byte observation; new endings leave space unmeasured. */
   readonly heldBytes?: number;
   readonly heldSpacePending?: true;
+  readonly retainedPaths?: { readonly run: string; readonly project: string; readonly work: string; readonly pin: string };
   readonly interruption?: { readonly detail: 'interrupted by restart' | 'interrupted'; readonly resume: string };
   readonly host: { readonly activation?: { readonly owner: Owner | null; readonly state: 'active' | 'inactive' | 'unknown'; readonly checkedAt: string | null }; readonly boot?: string; readonly readiness?: 'applied' | 'unavailable' | 'refused'; readonly interpretation: readonly string[] };
   readonly notification: { readonly session: 'bound' | 'unbound';
     readonly scope: 'persistent-status; optional bound-session wake'; readonly transport: 'unobserved' };
-  readonly gates: readonly { readonly stage: Id; readonly attempt: Id; readonly scope: 'progress' | 'delivery'; readonly result?: string;
+  readonly gates: readonly { readonly stage: Id; readonly attempt: Id; readonly scope: 'delivery'; readonly result?: string;
     readonly outcome: GateOutcome; readonly answer: Ref; readonly cursor: number }[];
 }
 
@@ -653,6 +630,7 @@ export interface Writer {
 }
 
 export interface RunProjection {
+  readonly guideDeliveries?: readonly GuideDelivery[];
   readonly timeline?: RunTimeline;
   readonly reclaimed?: { readonly at: string; readonly delivery: string };
   readonly delivery?: { readonly at: string; readonly delivery: string };
@@ -723,6 +701,3 @@ export interface ActiveInterval {
   /** null without this marker is open; an interrupted measurement remains unknown forever. */
   readonly closed?: 'unmeasured';
 }
-
-/** Share one skeleton-only Error instance; never represents a typed engine refusal or product outcome. */
-export const NotImplemented = new Error('FlowCrew rewrite interface is not implemented');

@@ -1,5 +1,5 @@
 import { outputAdmission } from '../exec/policy.js';
-import { activityRecorder, commandActivityObserver } from './activity.js';
+import { recorderFactory, workflowPorts } from './ports.js';
 import { ownIdentity, performOperation } from '../host/process.js';
 import { parseArgs } from 'node:util';
 import { randomUUID } from 'node:crypto';
@@ -7,10 +7,10 @@ import { createHash } from 'node:crypto';
 import { parseBrief, executionBoundary } from '../contract/brief.js';
 import { identifyEvidence, initializeEvidence } from '../records/evidence.js';
 import { pinRuntime } from '../records/pin.js';
-import { preparationPaths } from './preparation.js';
+import { preparationPaths } from './setup.js';
 import { initialPlan } from '../core/admission.js';
 import type { AdmittedPlan } from '../contract/plan.js';
-import { putEvidence, storeEvidence, recordOperation } from '../records/state.js';
+import { putEvidence, readIntent } from '../records/state.js';
 import { createPreparation, readPreparation, endPreparation, listRuns } from '../records/state.js';
 import type { Creation } from '../records/state.js';
 import * as fs from 'node:fs/promises';
@@ -18,19 +18,15 @@ import { join, resolve, dirname } from 'node:path';
 import { z } from 'zod';
 import { idSchema, parseValue, type Ref, type Result } from '../contract/brief.js';
 import { readEvidence } from '../records/evidence.js';
-import { openJournal, appendEvents, readEvents, readHostState } from '../records/state.js';
+import { openJournal, readHostState } from '../records/state.js';
 import { readProjection } from '../records/state.js';
 import { verifyRuntime } from '../records/content.js';
-import type { ProcessPortsFactory, RunContext } from '../host/process.js';
-import { runAttempt } from '../exec/attempt.js';
-import { runDeclaredCommand } from '../exec/command.js';
-import { createCodexAdapter } from '../exec/codex.js';
-import { createClaudeAdapter } from '../exec/claude.js';
+import type { RunContext } from '../host/process.js';
 import { admitRun, operateRun, runUnitEntry, underControl, type RunServices } from './run.js';
 import { setup } from './setup.js';
 import { land, controlPreparation } from './land.js';
-import { publishRunStatus, refreshRunStatus } from './status.js';
-import { parseControlIntent, parseLaunch, parseRuntime, parseSetupRequest, parseRunRef, type Writer, type RunLocation, type ControlIntent, type RuntimeConfig }
+import { refreshRunStatus } from './status.js';
+import { parseControlIntent, parseLaunch, parseRuntime, parseSetupRequest, parseRunRef, type RunLocation, type ControlIntent, type RuntimeConfig }
   from '../contract/runtime.js';
 
 /**  Explicit CLI environment and byte streams. */
@@ -55,18 +51,18 @@ export const HELP = `Usage: flowcrew <command>
   monitor [--port N] [--host H] [--store-root DIR ...]
                                             Watch the read-only dashboard (127.0.0.1:8795)
   status [<run-id> [--brief]]                Read one run (--brief prints its stored brief) or list; never rewrite status.json
-  guide <run-id> <text> [--plan <file>]       Queue author guidance; never interrupt
+  guide <run-id> <text>                       Queue author guidance; never interrupt
   cancel <run-id>                            Request exit and reconcile; 30,758-ms wait, retained-work refusal; repeat safely
   resume <run-id>                            Continue using the original runtime pin
   land <run-id> [--accept-unmet C3=reason ...]
-                                            Record human acceptance of unmet criteria, preserve outputs and manifest.json, then reclaim
+                                            Record human acceptance of unmet criteria, preserve outputs, selected project changes and manifest.json, then reclaim
   --help                                    Show this help
 
 Project defaults to the current directory. Backend defaults to the configured first role.
 Storage defaults to $XDG_STATE_HOME/flowcrew (or $HOME/.local/state/flowcrew).
 FC_HOME overrides the database directory; FLOWCREW_STORE_ROOT overrides its store directory.
 FLOWCREW_RUNTIME_ROOT overrides the installed package used for new runs.
-Setup prepares and admits a run but starts nothing; start reads no brief file or option. Unmeasured ended runs report heldSpacePending; the held total is incomplete.
+Setup prepares and admits a run but starts nothing; start reads no brief file or option. Unmeasured ended runs report heldSpacePending and retainedPaths; no byte measurement is scheduled.
 `;
 
 /** The public shell interface owns generated addresses and translates to the existing operation primitive. */
@@ -74,7 +70,7 @@ export async function main(argv: readonly string[], context: MainContext): Promi
   if (argv[0] === 'unit-entry') return execute(argv, context); // Only host supervisor consumes this internal protocol.
   const json = (value: unknown) => Buffer.from(JSON.stringify(value));
   let preparationJournal: import('../contract/runtime.js').Journal | undefined;
-  let creation: Creation = { state: 'not_attempted' };
+  let creation: Creation | undefined = argv[0] === 'setup' ? { state: 'not_attempted' } : undefined;
   try {
     if (!argv.length || argv.length === 1 && ['--help', '-h'].includes(argv[0])) {
       await context.stdout(Buffer.from(HELP)); return 0;
@@ -84,7 +80,7 @@ export async function main(argv: readonly string[], context: MainContext): Promi
     const grammar: Record<string, Record<string, { type: 'string' | 'boolean'; multiple?: boolean }>> = {
       setup: { project: { type: 'string' }, backend: { type: 'string' }, config: { type: 'string' }, requester: { type: 'string' } }, start: {},
       monitor: { port: { type: 'string' }, host: { type: 'string' }, 'store-root': { type: 'string', multiple: true } },
-      status: { brief: { type: 'boolean' } }, guide: { plan: { type: 'string' } }, cancel: {}, resume: {},
+      status: { brief: { type: 'boolean' } }, guide: {}, cancel: {}, resume: {},
       land: { 'accept-unmet': { type: 'string', multiple: true } }
     };
     if (!Object.hasOwn(grammar, command)) throw new InputError('Unknown command; use flowcrew --help');
@@ -94,8 +90,8 @@ export async function main(argv: readonly string[], context: MainContext): Promi
     let storeRoot = resolve(context.cwd, context.storeRoot), home = resolve(context.cwd, context.home);
     if (command === 'monitor') {
       const port = String(values.port ?? '8795');
-      if (!/^[0-9]+$/.test(port) || Number(port) > 65535) throw new InputError('Port must be 0..65535');
-      const { startMonitor } = await import(new URL('../../dist-monitor/rewrite-monitor/server.js', import.meta.url).href);
+      const { startMonitor, validMonitorPort } = await import(new URL('../../dist-monitor/rewrite-monitor/server.js', import.meta.url).href);
+      if (!/^[0-9]+$/.test(port) || !validMonitorPort(Number(port))) throw new InputError('Port must be 0..65535');
       const server: import('node:http').Server = await startMonitor({
         storeRoots: values['store-root'] as string[] | undefined ?? [storeRoot],
         host: String(values.host ?? '127.0.0.1'), port: Number(port) });
@@ -130,7 +126,7 @@ export async function main(argv: readonly string[], context: MainContext): Promi
       if (backend !== 'codex' && backend !== 'claude') throw new InputError('Backend must be codex or claude');
       const selected: RuntimeConfig = { ...configuration, roles: values.backend ? configuration.roles.map(role => ({ ...role, backend })) : configuration.roles };
       // Operand validity precedes the record; content admission still belongs to the completed copy.
-      const plan = get(initialPlan(declaration, selected.roles, selected.roles[0].id));
+      const plan = get(initialPlan(declaration, selected.roles));
       if (!(await operand(() => fs.stat(project))).isDirectory()) throw new InputError('Project is not a directory');
       for (const item of [...declaration.inputs, ...declaration.outputs.filter(output =>
         outputAdmission(output.existing) === 'present')]) await operand(() => fs.lstat(resolve(project, item.path)));
@@ -205,9 +201,7 @@ export async function main(argv: readonly string[], context: MainContext): Promi
     // Start reads its cursor from the journal inside the operation, so it carries none.
     const intent = { id: command + '_' + randomUUID(), kind: command, run, unit, ...(command === 'start' ? {} : { expectedCursor: projection.cursor }),
       ...(command === 'guide' ? { intervention: { kind: 'guide', address: projection.invocations.flatMap(item => item.address.kind === 'stage'
-        ? [{ run: item.address.run, stage: item.address.stage, attempt: item.address.attempt, invocation: item.address.invocation }] : []).at(-1) ?? null,
-      ...(values.plan ? { replacement: { baseRevision: projection.plan.revision,
-        plan: parseJSON(await operand(() => fs.readFile(resolve(context.cwd, String(values.plan)), 'utf8'))) } } : {}) } } : {}) };
+        ? [{ run: item.address.run, stage: item.address.stage, attempt: item.address.attempt, invocation: item.address.invocation }] : []).at(-1) ?? null } } : {}) };
     return await entry([command, '--run', run, '--intent', JSON.stringify(intent), ...(command === 'guide' ? ['--guidance', '-'] : [])],
       { ...context, runtimeRoot: dirname(join(storeRoot, unit.runtime.path)), stdin: Buffer.from(positionals[1] ?? ''),
         stdout: command !== 'start' ? context.stdout : async result => context.stdout(json({ run, briefDigest: projection.brief.digest, executionBoundary,
@@ -272,7 +266,6 @@ export async function executeOperation(argv: readonly string[] | DecodedEntry, c
       }
     };
     const processFactory = recorderFactory();
-    if (command !== 'status') await fs.mkdir(join(storeRoot, 'work', options.get('run') ?? 'control', 'tmp'), { recursive: true });
     const advisories: string[] = [];
     const advisory = (line: string) => { if (command === 'setup') advisories.push(line); };
     let result: Result<unknown>;
@@ -300,12 +293,10 @@ export async function executeOperation(argv: readonly string[] | DecodedEntry, c
         if (command === 'start' || command === 'guide') {
           const opened = get(await openJournal(location, 'read'));
           if (command === 'start') {
-            const events = get(await readEvents(opened, 0));
+            const current = get(readIntent(opened, String(input.id)));
             // Preserve a committed intent's original boundary on a lost-response retry.
-            const prior = events.find(event => event.payload.type === 'control_intent' && event.payload.intent.id === input.id);
             intent = get(parseControlIntent({
-              ...input, expectedCursor: prior?.payload.type === 'control_intent'
-                ? prior.payload.intent.expectedCursor : events.at(-1)?.seq ?? 0
+              ...input, expectedCursor: current.intent?.expectedCursor ?? current.cursor
             }));
           } else {
             const source = required('guidance');
@@ -324,23 +315,7 @@ export async function executeOperation(argv: readonly string[] | DecodedEntry, c
       const configRoot = join(pinnedRoot, 'config');
       const services: RunServices = {
         configuration, unitContext, configRoot, privateEnvironment: context.environment, process: processFactory,
-        workflowPorts: (scope, writer, process, abort) => {
-          const observeActivity = commandActivityObserver(writer);
-          return ({
-          recordActivity: activityRecorder(writer.journal),
-          now: () => ({ at: new Date().toISOString(), monotonicMs: performance.now() }),
-          publishStatus: async (clock, elapsed) => {
-            const activity = await observeActivity(Date.parse(clock.at));
-            const published = publishRunStatus(scope.layout.location, clock.at, elapsed);
-            return published.ok ? { ok: true, value: { ...published.value, commandActivity: activity } } : published;
-          },
-          command: request => runDeclaredCommand(request, { scope, writer, process, abort }),
-          attempt: request => {
-            const transport = { journal: writer.journal, process, privateEnvironment: context.environment };
-            const adapter = request.role.backend === 'codex' ? createCodexAdapter(transport) : createClaudeAdapter(transport);
-            return runAttempt(request, { scope, adapter, process, configRoot, privateEnvironment: context.environment, abort });
-          },
-        }); }
+        workflowPorts: (scope, writer, process, abort) => workflowPorts(scope, writer, process, abort, configRoot, context.environment)
       };
       if (command === 'setup') {
         const backend = get(parseValue(z.enum(['codex', 'claude']), required('backend')));
@@ -410,9 +385,10 @@ function successExit(result: unknown, reads = false): 0 | 1 | 2 | 3 {
   return value.state === 'unknown' || value.state === 'not_confirmed_closed' || value.status === 'parked' ? 3 : 0;
 }
 /** An untyped exception inside main is an unknown outcome (exit 3); only an exception escaping main exits 2 (cli.ts). */
-export async function reportFailure(error: unknown, context: MainContext, creation: Creation = { state: 'not_attempted' }): Promise<1 | 2 | 3> {
+export async function reportFailure(error: unknown, context: MainContext, creation?: Creation): Promise<1 | 2 | 3> {
   const cause = error instanceof FailureError ? error.failure : { kind: 'unknown' as const, detail: String(error) };
-  const failure = { ok: false, ...preparationFailure({ kind: cause.kind, detail: cause.detail }, creation) };
+  const failure = { ok: false, ...(creation ? preparationFailure({ kind: cause.kind, detail: cause.detail }, creation)
+    : { kind: cause.kind, detail: cause.detail }) };
   const line = Buffer.from(JSON.stringify(failure) + '\n');
   if ('run' in failure) await context.stdout(line).catch(() => undefined);
   await context.stderr(line).catch(() => undefined);
@@ -433,46 +409,6 @@ function decodeOptions(argv: readonly string[], options: Record<string, { type: 
     throw new InputError('Unknown, repeated or missing option');
   return parsed;
 }
-export function recorderFactory(): ProcessPortsFactory {
-  return (writer: Writer) => {
-    let serial: Promise<unknown> = Promise.resolve();
-    return {
-      recordController: async owner => {
-        const projection = await readProjection(writer.journal); if (!projection.ok) return projection;
-        const events = await readEvents(writer.journal, 0); if (!events.ok) return events;
-        return appendEvents(writer, events.value.at(-1)?.seq ?? 0, [{ type: 'run_observed', observation: { unit: projection.value.launch.unit,
-          state: 'active', owner, evidence: [], detail: 'Controller group and package helpers recorded' } }]);
-      },
-      operation: request => recordOperation(writer.journal, 'construct', request),
-      streamRoot: writer.journal.root,
-      scratch: join(dirname(dirname(writer.journal.root)), 'work', writer.journal.root.split('/').at(-1)!, 'tmp'),
-      storeEvidence: source => storeEvidence(writer.journal, source),
-      putEvidence: bytes => putEvidence(writer.journal, bytes),
-      readEvidence: ref => readEvidence(writer.journal, ref),
-      recordProcess: payload => {
-        const work = serial.then(async (): Promise<Result<number>> => {
-          const events = await readEvents(writer.journal, 0);
-          if (!events.ok) return events;
-          const cursor = events.value.at(-1)?.seq ?? 0;
-          const appended = await appendEvents(writer, cursor, [payload]);
-          if (appended.ok) {
-            const projection = await readProjection(writer.journal);
-            if (projection.ok) {
-              const location = { database: writer.journal.database, storeRoot: dirname(dirname(writer.journal.root)), run: projection.value.run };
-              // Publication is an observation; its failure cannot retract the committed process fact.
-              publishRunStatus(location, new Date().toISOString(), null);
-            } else if (projection.kind !== 'unavailable') return projection;
-          }
-          return appended;
-        }).catch((error): Result<number> => { return { ok: false, kind: 'unknown',
-          detail: error instanceof Error ? error.message : String(error) }; });
-        serial = work;
-        return work;
-      },
-    };
-  };
-}
-
 /** Trusted local composition through the existing host operation loader; only the verified run pin supplies code. */
 async function enterPinned(runtime: Ref, argv: readonly string[] | DecodedEntry, context: MainContext): Promise<PinnedResult> {
   const verified = await verifyRuntime(resolve(context.cwd, context.storeRoot), runtime);
@@ -482,9 +418,9 @@ async function enterPinned(runtime: Ref, argv: readonly string[] | DecodedEntry,
 }
 type PinnedResult = Result<unknown> & { readonly legacyExit?: 0 | 1 | 2 | 3 };
 /** Decode older runtimes' already-reported numeric exits once, at the operation boundary. */
-export function decodePinnedResult(result: Result<unknown>): PinnedResult {
-  if (!result.ok || typeof result.value !== 'number') return result;
-  const code = result.value;
+export function decodePinnedResult(result: Result<unknown> | number): PinnedResult {
+  if (typeof result !== 'number') return result;
+  const code = result;
   switch (code) {
     case 0: return { ok: true, value: {}, legacyExit: code };
     case 1: case 2: case 3: return { ok: false, kind: code === 1 ? 'conflict' : code === 2 ? 'invalid' : 'unknown',

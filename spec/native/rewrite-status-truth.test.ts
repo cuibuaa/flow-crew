@@ -1,3 +1,4 @@
+import { readStatusFile } from '../fixtures/rewrite-status.js';
 import {observeStatus} from '../../rewrite-src/host/identity.mjs';
 import {spawn} from 'node:child_process';
 import {get as request} from 'node:http';
@@ -7,7 +8,7 @@ import {expect,it} from 'vitest';
 import {stateFixture,get} from '../fixtures/rewrite-state.js';
 import {identity,groupState} from '../../dist-rewrite/host/process.js';
 import {main} from '../../dist-rewrite/ops/main.js';
-import {publishRunStatus,refreshRunStatus,readRunStatus} from '../../dist-rewrite/ops/status.js';
+import {publishRunStatus,refreshRunStatus} from '../../dist-rewrite/ops/status.js';
 import {statusLabel,parsePublicRunStatus} from '../../rewrite-src/contract/status.mjs';
 import {startMonitor} from '../../dist-monitor/rewrite-monitor/server.js';
 import {runHook,observe} from '../../dist-rewrite/flowcrew-session.mjs';
@@ -57,7 +58,7 @@ it('one controller identity drives CLI single/list, published v4, monitor and ho
       }
       get(publishRunStatus(f.location,new Date().toISOString(),null)); // The fixture owns the SQL writes above.
       const beforeCli=await readFile(join(f.journal.root,'status.json'),'utf8');
-      const single=await cli(true),list=await cli(false),file=get(readRunStatus(f.location));
+      const single=await cli(true),list=await cli(false),file=get(readStatusFile(f.location));
       expect(await readFile(join(f.journal.root,'status.json'),'utf8')).toBe(beforeCli);
       const observedFile=await observeStatus(file);
       expect(file).toMatchObject({status:'running',currentStage:'work',focus:'work'});

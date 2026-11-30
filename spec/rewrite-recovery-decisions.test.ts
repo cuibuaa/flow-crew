@@ -1,7 +1,6 @@
 import { expect, it } from 'vitest';
 import type { AttemptReceipt, RunProjection } from '../dist-rewrite/contract/runtime.js';
-import { nextLifecycle, acceptsGuidance, workAdmission, pendingReceipts, attemptOpen, planStageStates, appendEvents } from '../dist-rewrite/records/state.js';
-import { admitPlan } from '../dist-rewrite/core/admission.js';
+import { nextLifecycle, acceptsGuidance, workAdmission, pendingReceipts, attemptOpen, appendEvents } from '../dist-rewrite/records/state.js';
 import { decideNext } from '../dist-rewrite/core/decisions.js';
 import { decideRetry, outcomeFacts } from '../dist-rewrite/core/retry.js';
 import { sqlFixture, get } from './fixtures/rewrite-sql.js';
@@ -17,34 +16,22 @@ it.each([
   ['pending', 'claim-unreleased', false, 'refuse'],
   ['pending', 'accounting-unsettled', false, 'admit'],
   ['running', null, true, 'refuse'],
+  ['parked', 'accounting-unsettled', false, 'retain'],
+  ['parked', 'closure-unconfirmed', false, 'refuse'],
+  ['parked', 'claim-unreleased', false, 'refuse'],
+  ...(['complete','accepted_blocked','incomplete','failed','escalated','cancelled'] as const).flatMap(status =>
+    ([null,'closure-unconfirmed','claim-unreleased'] as const).map(obligation => [status,obligation,false,'retain'] as const)),
 ] as const)('work admission: status=%s obligation=%s cancel=%s → %s', (status, obligation, cancel, expected) => {
   const p = coreProjection();
   p.status = status;
-  p.conclusion = status === 'parked' ? {status, reason:'backstop', detail:'C2 failure suffix reached 4'} : undefined;
+  p.conclusion = status === 'parked' ? {status, reason:'backstop', detail:'C2 failure suffix reached 4'}
+    : status === 'pending' || status === 'running' ? undefined : {status,reason:status==='complete'?'completed':status==='cancelled'?'cancelled':'attempt_failed',detail:'Retained conclusion'};
   p.obligations = obligation ? [{kind:obligation, detail:'Unresolved ownership', members:[]}] : [];
   p.intents = cancel ? [{id:'Cancel',kind:'cancel',run:p.run,unit:p.launch.unit,expectedCursor:p.cursor}] : [];
   const result = workAdmission(p);
   expect(result).toEqual(expected === 'refuse'
     ? {ok:false,kind:'conflict',detail:'Run cannot start work before lifecycle and obligations permit it'}
     : {ok:true,value:expected === 'retain' ? p.conclusion : null});
-});
-
-it.each([
-  ['pending', ['replacement','review'], 'skipped'],
-  ['settled', ['work','review'], 'settled'],
-] as const)('human plan replacement: previousState=%s → stages=%j retiredState=%s',
- async (previousState, expectedStages, expectedState) => {
-  const p = coreProjection();
-  if (previousState === 'settled') p.stageStates = p.stageStates.map(s => s.stage === 'work' ? {...s,state:'settled',completed:true} : s);
-  const proposal = {stages:[
-    ...(previousState === 'settled' ? [] : [{id:'replacement',role:'author',purpose:'work' as const,after:[],instruction:'New pending work',skills:[]}]),
-    {id:'review',role:'author',purpose:'gate' as const,after:[previousState === 'settled' ? 'work' : 'replacement'],commands:[]},
-  ]};
-  const intent = {id:'Guide',kind:'guide' as const,run:p.run,unit:p.launch.unit,expectedCursor:p.cursor,
-    intervention:{kind:'guide' as const,address:null,content:p.brief.bytes,replacement:{baseRevision:p.plan.revision,plan:proposal}}};
-  const admitted = get(await admitPlan({root:'/synthetic',database:'/synthetic/state.sqlite'}, proposal, 'Next', p, undefined, intent));
-  expect(admitted.plan.stages.map(s=>s.id)).toEqual(expectedStages);
-  expect(planStageStates(p.stageStates, admitted).find(s=>s.stage==='work')?.state).toBe(expectedState);
 });
 
 it('cancelled lifecycle stops scheduling', () => {
@@ -75,7 +62,14 @@ it.each([
     }
     if (obligation) await f.append(f.control,[{type:'obligation',open:true,obligation:{kind:obligation,detail:'Unresolved owner',members:[]}}]);
     if (conclusion) await f.append(f.execution,[{type:'lifecycle',conclusion:{...conclusion,detail:'Retained stop'}}]);
+    const beforeGuide=await f.projection();
+    await f.append(f.control,[{type:'control_intent',intent:{id:'Guide',kind:'guide',run:'Run',unit:f.launch.unit,
+      expectedCursor:beforeGuide.cursor,intervention:{kind:'guide',address:null,content:f.ref}}}]);
     const before=await f.projection();
+    expect(before.backstop).toEqual(beforeGuide.backstop);
+    expect(before.status).toBe(beforeGuide.status);
+    expect(before.attempts).toEqual(beforeGuide.attempts);
+    expect(before.stageStates).toEqual(beforeGuide.stageStates);
     expect(before).toMatchObject({status:'parked',conclusion:{reason},obligations:obligation?[expect.objectContaining({kind:obligation})]:[]});
     const resume = async () => appendEvents(f.control,null,[{type:'control_intent',intent:{
       id:'Resume',kind:'resume',run:'Run',unit:f.launch.unit,expectedCursor:(await f.projection()).cursor}}]);
@@ -87,7 +81,10 @@ it.each([
       get(await resume());
       expect((await f.projection()).backstop).toEqual(before.backstop);
     }
-    expect((await f.projection()).status).toBe('pending');
+    const after=await f.projection();
+    expect(after.status).toBe('pending');
+    expect(after.attempts).toEqual(before.attempts);
+    expect(after.stageStates.map(s=>[s.obligation,s.completed])).toEqual(before.stageStates.map(s=>[s.obligation,s.completed]));
   } finally { await f.close(); }
 });
 
@@ -114,7 +111,7 @@ it.each([
   expect(attemptOpen(p,raw)).toBe(open);
 });
 
-it.each(['invalid_plan','invalid_answer'] as const)('C2 ending=%s failure disposition is a settled outcome', ending => {
+it.each(['invalid_answer'] as const)('C2 ending=%s failure disposition is a settled outcome', ending => {
   const p=coreProjection(), raw={...receipt(p),ending};
   p.backstop.failureSuffix=3;
   const facts=outcomeFacts(p,raw,p.stageStates[0],false);

@@ -35,10 +35,7 @@ interface Scenario {
 async function sequence<T>(scenario: Scenario, inspect: (ctx: { f: Awaited<ReturnType<typeof stateFixture>>; result: unknown }) => Promise<T>): Promise<T> {
   const command = { id: 'visible-1', argv: [process.execPath, '-e', "require('node:fs').writeFileSync('command.txt','ran')"], env: {}, inputs: [], required: true };
   const declared = [command];
-  const plan = { stages: [
-    { id: 'work', role: 'author', purpose: 'work', after: [], instruction: 'Deliver' },
-    { id: 'gate', role: 'author', purpose: 'gate', after: ['work'], commands: declared.map(value => value.id) }] };
-  const f = await stateFixture({ commands: declared, inputs: scenario.inputs ?? [] }, plan as never);
+  const f = await stateFixture({ commands: declared, inputs: scenario.inputs ?? [] });
   try {
     await writeFile(join(f.project, 'source.txt'), 'original\n');
     await f.admit();
@@ -164,7 +161,7 @@ it('settlement binds every declared input into its checkpoints', async () => {
 });
 
 it('a recorded tree hash names the evidence published for it, authenticated against that hash; a hash nothing published is unavailable', async () => {
-  const f = await stateFixture({}, { stages: [{ id: 'work', role: 'author', purpose: 'work', after: [], instruction: 'Deliver' }] } as never);
+  const f = await stateFixture();
   try {
     await writeFile(join(f.project, 'source.txt'), 'bytes');
     const sha = get(await content.captureTree(f.scope));
@@ -176,7 +173,7 @@ it('a recorded tree hash names the evidence published for it, authenticated agai
 });
 
 it('a tree that already is the base checkpoint is not rewritten, and both restore events are still journalled', async () => {
-  const f = await stateFixture({}, { stages: [{ id: 'work', role: 'author', purpose: 'work', after: [], instruction: 'Deliver' }] } as never);
+  const f = await stateFixture();
   try {
     await f.admit();
     await writeFile(join(f.project, 'source.txt'), 'base\n');
@@ -199,7 +196,7 @@ it('a tree that already is the base checkpoint is not rewritten, and both restor
 });
 
 it('a capture stores its new objects in one pack, however many there are', async () => {
-  const f = await stateFixture({}, { stages: [{ id: 'work', role: 'author', purpose: 'work', after: [], instruction: 'Deliver' }] } as never);
+  const f = await stateFixture();
   try {
     const repository = evidenceRepository(f.journal);
     for (let i = 0; i < 40; i++) await writeFile(join(f.project, 'file' + i + '.txt'), 'content ' + i);
@@ -220,7 +217,7 @@ it('a capture stores its new objects in one pack, however many there are', async
 });
 
 it('a file above core.bigFileThreshold, which git streams into a pack of its own, is kept as well', async () => {
-  const f = await stateFixture({}, { stages: [{ id: 'work', role: 'author', purpose: 'work', after: [], instruction: 'Deliver' }] } as never);
+  const f = await stateFixture();
   try {
     const repository = evidenceRepository(f.journal), size = 600 * 1024 * 1024;
     await writeFile(join(f.project, 'small.txt'), 'small');
@@ -247,7 +244,7 @@ it.each([
     return false;
   }, true],
 ] as const)('a capture killed %s leaves nothing to repair', async (_when, seen, wholeGroup) => {
-  const f = await stateFixture({}, { stages: [{ id: 'work', role: 'author', purpose: 'work', after: [], instruction: 'Deliver' }] } as never);
+  const f = await stateFixture();
   try {
     const repository = evidenceRepository(f.journal);
     for (let i = 0; i < 200; i++) await writeFile(join(f.project, 'file' + i + '.bin'), randomBytes(200_000));
@@ -330,7 +327,7 @@ const objectIn = (repository: string) => async () => {
 };
 
 it('a capture killed while it is writing objects blocks no later capture, and the next one removes what the dead one left', async () => {
-  const f = await stateFixture({}, { stages: [{ id: 'work', role: 'author', purpose: 'work', after: [], instruction: 'Deliver' }] } as never);
+  const f = await stateFixture();
   try {
     const repository = evidenceRepository(f.journal);
     for (let i = 0; i < 200; i++) await writeFile(join(f.project, 'file' + i + '.bin'), randomBytes(200_000));
@@ -356,7 +353,7 @@ it('a capture killed while it is writing objects blocks no later capture, and th
 }, 120_000);
 
 it('a restore killed while it is staging a tree blocks no later restore, and the next one removes what the dead one left', async () => {
-  const f = await stateFixture({}, { stages: [{ id: 'work', role: 'author', purpose: 'work', after: [], instruction: 'Deliver' }] } as never);
+  const f = await stateFixture();
   try {
     const repository = evidenceRepository(f.journal);
     await f.admit();
@@ -391,7 +388,7 @@ it('a restore killed while it is staging a tree blocks no later restore, and the
 }, 120_000);
 
 it('a capture that starts while another is alive does not remove the live one\'s private directory', async () => {
-  const f = await stateFixture({}, { stages: [{ id: 'work', role: 'author', purpose: 'work', after: [], instruction: 'Deliver' }] } as never);
+  const f = await stateFixture();
   try {
     const repository = evidenceRepository(f.journal);
     for (let i = 0; i < 100; i++) await writeFile(join(f.project, 'file' + i + '.bin'), randomBytes(200_000));

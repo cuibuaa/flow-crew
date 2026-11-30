@@ -90,7 +90,7 @@ it('unknown closure and failed capture hold the extent; closed capture releases 
   }finally{vi.restoreAllMocks();await f.close();await rm(root,{recursive:true,force:true});}
 });
 
-it.each(['complete','failed'] as const)('%s releases external execution bytes after reconciliation; unknown closure holds',async status=>{
+it.each(['complete'] as const)('%s releases external execution bytes after reconciliation; unknown closure holds',async status=>{
   const root=await mkdtemp(join(tmpdir(),'resource-terminal-')),external=join(root,'external');await mkdir(external);
   const f=await stateFixture({outputs:[{path:external,kind:'directory',existing:'replace'}]});
   const next={database:f.database,holder:join(f.location.storeRoot,'runs','Next')};

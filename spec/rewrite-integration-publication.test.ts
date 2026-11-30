@@ -40,9 +40,9 @@ it.each([
   ['stale-input-history', 'invalid_answer', null, null],
 ] as const)('SQL settlement/publication requires the latest applicable receipt on intact lineage: %s', async (fault, ending, status, reason) => {
   const command = { id: 'Evaluate', argv: ['inert-authored-command'], env: {}, inputs: [], required: true };
-  const graph = { stages: [{ id: 'gate', purpose: 'gate' as const, role: 'author', after: [], commands: [] }] };
-  f = await sqlFixture({ commands: [command] }, graph);
+  f = await sqlFixture({ commands: [command] });
   await f.admit();
+  await f.append(f.execution,[{type:'stage_settled',stage:'work',state:'settled',evidence:[]}]);
   const address = { run: 'Run', stage: 'gate', attempt: 'Attempt', invocation: 1 };
   const generation = put('generation');
   const key: CommandKey = { tree: generation.sha256, declaration: commandDeclarationIdentity(command), inputHashes: [], context: 'c'.repeat(64), execution:commandContext(f.scope.authority,command,'AuthoredExecution'), generation };

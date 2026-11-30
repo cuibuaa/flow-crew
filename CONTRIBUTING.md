@@ -21,7 +21,7 @@ npm run build
 The build compiles `rewrite-src/` to `dist-rewrite/`, `rewrite-monitor/` to `dist-monitor/` and
 bundles the session hook. Tests need that output: the test runner's global setup stops with
 "Build is missing or stale" if any source is newer than `dist-rewrite/.built`, so rebuild after
-every source change. `npm run build:clean` deletes both output directories first.
+every source change. This mtime convenience does not authenticate artifacts or detect missing outputs. `npm run build:clean` deletes both output directories first.
 
 The test commands, all from [package.json](package.json):
 
@@ -29,13 +29,11 @@ The test commands, all from [package.json](package.json):
 |---|---|
 | `npm run lint` | ESLint over `rewrite-src/`, `rewrite-monitor/`, the Claude hook, the hook spec, `scripts/package-install.mjs` and two native test files |
 | `npm run typecheck` | `tsc --noEmit` for `tsconfig.rewrite.json` and `rewrite-monitor/tsconfig.json` |
-| `npm run test:portable` | The `portable` Vitest project: every `spec/**/*.test.ts` except `spec/native/`, `spec/private/` and `spec/benchmark/`. No network, no agent CLIs, synthetic fixtures |
+| `npm run test:portable` | The `portable` Vitest project: every `spec/**/*.test.ts` except `spec/native/`. Synthetic fixtures; ordinary tests are not a network or filesystem sandbox |
 | `npm run test:native` | The `native` project: `spec/native/**/*.test.ts`, which start real child processes, Git, rsync and Unix sockets |
 | `npm test` | `test:portable`, then `test:native` |
 | `npm run test:isolation` | The portable suite in a `node:22.22.2-bookworm` container with no network, a clean home and no agent CLIs (needs Docker; fetches the image if absent) |
 | `npm run test:package` | Exports the Git index (stage new files first), builds it, installs the packed tarball and the source tree into private prefixes and runs the public CLI against both (uses the public npm registry) |
-| `npm run test:private` | The `private` project, `spec/private/`: fixtures supplied through `FLOWCREW_PRIVATE_FIXTURES`, read-only; for maintainers |
-| `npm run test:benchmark` | The content-measurement baseline in `spec/benchmark/` (no provider or network); takes an optional absolute directory for its evidence files |
 
 Before sending a change run at least `npm run build`, `npm run lint`, `npm run typecheck` and
 `npm run test:portable`. Run `npm run test:native` too when you touch process handling, records,
@@ -74,11 +72,15 @@ Sources: [package scripts](package.json), [builder](scripts/build.ts),
 
 Public specs use deterministic fixtures and explicit state isolation. They must not depend
 on personal files, agent CLIs, live network, private run history or installation-specific
-paths. [The purity check](spec/spec-purity.test.ts) enforces that boundary and names the
-file, line and rule. The test runner's global setup also fails on tracked text that contains
-a path under a user's home directory (Linux, macOS, WSL drive mounts or a Windows user
-profile) or a run identifier, and on tracked files that match Git ignore rules. Keep
-environment-specific harnesses outside the public repository.
+paths. Review enforces this authoring requirement. Ordinary portable tests are not a network
+or filesystem sandbox: `spec/setup.ts` and `scripts/test-environment.ts` provide invocation-owned
+homes, while `test:isolation` supplies the actual no-network, empty-home, empty-passwd and
+no-provider container boundary. Keep environment-specific harnesses outside the public repository.
+
+Before any commit or push it makes, `scripts/release.sh` checks the publication index for
+tracked ignored files and the retained private-looking home-path/run-id text patterns.
+Test startup does not run these publication checks. The text patterns are a limited policy
+check, not a proof that arbitrary text contains no private information; review staged bytes.
 Research review checks candidate properties. Engine-owned measurements and structured guards judge numbers;
 [brief contract](guide/brief-contract.md#research-briefs) describes the single contract.
 

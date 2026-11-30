@@ -1,7 +1,7 @@
 import { expect, it } from 'vitest';
 import { publicAcceptance, publicTestTimeoutMs } from './fixtures/public-cli.mjs';
 
-it('public guidance reaches the next real author after explicit continuation', async ({ signal, onTestFinished }) => {
+it('public text guidance reaches the next fixed-workflow author after explicit continuation', async ({ signal, onTestFinished }) => {
   const running = publicAcceptance({ signal, packageRoot: process.cwd(), scenario: 'matrix-unknown-work-text' });
   onTestFinished(async () => { await running.catch(() => {}); });
   const result = await running;

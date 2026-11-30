@@ -62,7 +62,6 @@ A research brief works the same way: freeze the evaluator, and name the possible
 ```mermaid
 flowchart LR
   B[Brief: the destination] --> W[Crew works]
-  B -. decompose .-> P[Plan the route] --> W
   W --> G{Independent check}
   G -- try again --> R[Repair] --> G
   G -- landed --> D[Result + recorder]
@@ -73,25 +72,23 @@ flowchart LR
 
 | On a flight deck | In FlowCrew |
 | --- | --- |
-| No flight plan from the passenger | The brief states the destination. By default one author works toward it and a reviewer checks it; with `decompose: true` a planner draws the stages first. |
+| No flight plan from the passenger | The brief states the destination. The [brief contract](guide/brief-contract.md) defines the workflow; [operations](guide/operations.md#runtime-pin-and-restart) covers upgrades. |
 | Pilot flying | Your existing agent CLIs, Codex or Claude Code, do the work. |
 | Pilot monitoring | A separate review judges the result against your criteria. Nobody grades their own work. |
 | Go-around | Rejected work is repaired and returns to the same review. |
 | Frozen instruments | Frozen tests, evaluators and data are checked against their original bytes at the end of every attempt. Changes are put back; if the original can't be proven back, the run stops and keeps the evidence. |
-| Holding pattern | When two more rejections fail to beat the best attempt so far, or after four failures without a completion, the crew pauses and asks you. Nothing is thrown away. |
+| Holding pattern | When progress stalls, the crew pauses and asks you, retaining its work. See [holding pattern](guide/operations.md#inspect-guide-and-stop). |
 
 ## Permissions the agents run with
 
-Agents run with approval prompts turned off: Claude Code with `--permission-mode bypassPermissions`, Codex with `--sandbox danger-full-access`.
-FlowCrew does not load your own Claude Code or Codex settings, allow/deny rules or hooks for these calls and offers no setting to restrict them, so the agent never stops to ask for approval.
-What guards your work is the project copy, the frozen-input check and the review, not a sandbox.
+Provider approval prompts are disabled. Setup may read native model and effort defaults; invocation rules, hooks and other settings are isolated. See [configuration](guide/configuration.md#precedence-and-adapters).
 
 ## Cost and what limits a run
 
 FlowCrew has no billing of its own: every model call goes through your own Codex or Claude Code CLI and its login, so it counts against that subscription or API account.
 There is no cap on total spend, tokens or time, and FlowCrew cannot predict what a run will cost.
-The hard limit is on unproductive tries: after four failed tries without a completed one, or two more rejected reviews that fail to beat the best attempt, the run pauses and makes no more model calls until you resume it.
-When a command passes its declared `durationMs`, FlowCrew records a notice and asks for attention while the command keeps running; you can let it finish or cancel the run.
+Unproductive tries pause the run under the [holding pattern](guide/operations.md#inspect-guide-and-stop).
+Command timing and attention notices follow the [command rules](guide/brief-contract.md#inputs-outputs-and-validation).
 Each call's token counts are recorded in the run's status and shown on the dashboard; when Claude Code reports a dollar cost, that is recorded too.
 
 ## Stopping a run and getting results back
@@ -99,33 +96,32 @@ Each call's token counts are recorded in the run's status and shown on the dashb
 To stop a run, or resume one the crew paused, ask the session that launched it. Stopping closes every process an author or command started: on Linux with a systemd user session a cgroup guarantees this; elsewhere FlowCrew kills processes carrying FlowCrew's environment marker, and processes that clear their environment can escape. Effects outside the machine, such as remote jobs, are yours to clean up.
 The agent works in the run's own project copy, not in your repository, and FlowCrew does not merge, commit or push to your repository.
 The copy, its saved checkpoints and the evidence stay until you land the run.
-Landing preserves declared outputs and `changes.patch` under `deliveries/<run-id>/` in FlowCrew’s store, labelled as a reviewed, accepted delivery or not, then deletes the copy. Relative outputs go under `project/<path>` and absolute outputs under `external/<n>`; `manifest.json` lists each path and archive slot. The patch uses the preserved outputs against setup's base; an unknown base is stated explicitly. Review the delivery and use `git apply` for Git-representable changes; the full archive keeps everything else. See [preservation](guide/operations.md#preserve-and-reclaim).
+Landing preserves declared outputs and selected project changes, then reclaims the run's working bytes. See [preservation](guide/operations.md#preserve-and-reclaim) for the delivery layout, patch selection and applying results.
 
-Ended runs report `heldBytes`, or `heldSpacePending` with an incomplete dashboard total until
-reconciliation measures them. Status only reads. Cancel and land wait up to 30,758 ms for
-controller exit, then refuse with work retained and repeat-command advice if exit is unconfirmed.
+See [held space](guide/operations.md#held-space-of-ended-runs) for retained paths and [restart and closure](guide/operations.md#runtime-pin-and-restart) for maintenance waits.
 
 ## Watching a run: the dashboard
 
 Ask `/fc-status` (Codex `$fc-status`) to open the dashboard; it gives you the URL, normally **http://127.0.0.1:8795**.
 
-<picture>
-  <source media="(prefers-color-scheme: dark)" srcset="assets/dashboard-dark.png" />
-  <img src="assets/dashboard-light.png" width="1100" alt="FlowCrew dashboard: a run paused at its limit, an engineering author using a tool during repair, and an ended research run, with stage timelines and evidence details" />
-</picture>
+```text
+Needs you             Running              Ended · 24h
+Paused at run limit   Author using a tool   Completed run
+Claude Code · abcd… — session bound; delivery unobserved
+```
 
 The page groups attention into **Needs you**, **Running** and **Ended** (the header counts endings in the last 24 hours).
 Each run has one time track showing where time went and the current stage.
 Expand a run to see tries, review results, saved checkpoints and why it stopped.
 It shows each author's live tool activity and flags a tool or command with no observed progress for 10 minutes.
-In Claude Code, if the run was started bound to your session, the installed session hook wakes that session when the run ends or needs you; Codex has no such hook, so check with `$fc-status`.
+For bound Claude Code sessions, see [session binding and wake limits](guide/session-push.md). Codex users inspect runs with `$fc-status`.
 
 The dashboard is **read-only**; act in the session that launched the run.
 [Operations and controls](guide/operations.md#inspect-guide-and-stop).
 
 ## Why trust the landing?
 
-- **The engine runs the checks, not the agent.** Required commands run on the final code, supervised by the engine.
+- **The engine runs the checks.** Delivery needs applicable passing evidence under the [command rules](guide/brief-contract.md#inputs-outputs-and-validation).
 - **The instruments are frozen.** The engine compares frozen inputs with their original bytes at the end of every attempt and puts changed ones back. This is detection and restore, not a lock: see [platform boundaries](guide/operations.md#platform-boundaries).
 - **Someone else signs off.** An independent review judges every result against your criteria, in its own invocation, without your guidance. Any change a reviewer makes to the project is rejected. Rejected work goes around.
 - **The recorder keeps everything.** Command output, verdicts and file history stay in a private Git repository for each run until you land it. Run events stay in SQLite.

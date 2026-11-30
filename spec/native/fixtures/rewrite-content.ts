@@ -28,7 +28,7 @@ export async function checkpoint(state: Checkpoint['state'] = 'safe') {
 }
 let f: Awaited<ReturnType<typeof stateFixture>>;
 beforeEach(async () => {
-  f = await stateFixture({}, { stages: [{ id: 'work', purpose: 'work', role: 'author', after: [], instruction: 'Work',  }] });
+  f = await stateFixture();
   await f.admit();
   root = f.root;
   scope = f.scope;

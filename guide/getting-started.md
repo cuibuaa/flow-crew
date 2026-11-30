@@ -24,8 +24,9 @@ to confirm the checkout selected. `npm unlink -g flowcrew` removes the command l
 
 Write a self-contained brief using the [contract](brief-contract.md). Save it outside the
 project in a separate folder per task, for example `<briefs-dir>/<task>/brief.md`, and use
-a new filename for each revision. Setup copies the entire project except `.git`, including
+a new filename for each revision. Setup copies the entire project, including
 ignored files, so keeping briefs outside it avoids copying unrelated tasks into every run.
+See [preparation](operations.md#preparation-and-command-evidence) for copied bytes and source Git handling.
 From your project directory:
 
 ```bash
@@ -61,10 +62,7 @@ flowcrew monitor
 flowcrew status <run-id>
 ```
 
-Monitor prints its URL, by default `http://127.0.0.1:8795`. It reads the CLI's selected
-store and serves GET only. Use `--port N`, `--host H` or repeated `--store-root DIR`
-to select another listener or stores. Expand run details to inspect tries, checkpoints
-and stop reasons; act in the owning coding-agent session. See [operations](operations.md#inspect-guide-and-stop).
+Monitor opens the read-only dashboard. See [monitor options](cli.md#read-and-steer) and [operations](operations.md#inspect-guide-and-stop) for inspection and action.
 
 Use the [controls](cli.md#read-and-steer) to guide, cancel or resume a run; recovery after
 host restart needs explicit resume. After review, `flowcrew land <run-id>` preserves its

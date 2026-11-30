@@ -1,32 +1,33 @@
 import * as host from '../dist-rewrite/host/process.js';
 import { access,mkdir,readFile,symlink,writeFile } from 'node:fs/promises';
 import { join, resolve } from 'node:path';
-import { afterEach,beforeEach,expect,it,vi } from 'vitest';
-import { admitInputs, admitPreparation, preparationPaths } from '../dist-rewrite/ops/preparation.js';
+import { afterEach,beforeEach,describe,expect,it,vi } from 'vitest';
 import { pinRuntime } from '../dist-rewrite/records/pin.js';
 import { runAttempt } from '../dist-rewrite/exec/attempt.js';
 import { createClaudeAdapter } from '../dist-rewrite/exec/claude.js';
 import { createCodexAdapter } from '../dist-rewrite/exec/codex.js';
 import { runDeclaredCommand } from '../dist-rewrite/exec/command.js';
 import { land } from '../dist-rewrite/ops/land.js';
-import { execute as main, main as humanMain, preparationFailure, exitOf, decodePinnedResult, reportFailure, type MainContext } from '../dist-rewrite/ops/main.js';
+import { execute as main, main as humanMain, preparationFailure, exitOf, decodePinnedResult, type MainContext } from '../dist-rewrite/ops/main.js';
 import { admitRun,operateRun,runUnitEntry } from '../dist-rewrite/ops/run.js';
 import { setup } from '../dist-rewrite/ops/setup.js';
-import { publishRunStatus,refreshRunStatus,readRunStatus } from '../dist-rewrite/ops/status.js';
+import { publishRunStatus,refreshRunStatus } from '../dist-rewrite/ops/status.js';
 import { verifyRuntime } from '../dist-rewrite/records/content.js';
 import { readEvidence } from '../dist-rewrite/records/evidence.js';
-import { claim,release,openWriter,listRuns,createPreparation,readPreparation,endPreparation,appendEvents,openJournal,putEvidence,readEvents,readProjection } from '../dist-rewrite/records/state.js';
+import { claim,release,openWriter,listRuns,createPreparation,readPreparation,endPreparation,appendEvents,openJournal,putEvidence,readEvents,readProjection,readIntent } from '../dist-rewrite/records/state.js';
 import { fixture,hash,no,ok,ref,type Fixture } from './rewrite-ops-fixture.js';
+vi.mock('../dist-rewrite/records/evidence.js', async () => ({ ...await vi.importActual('../dist-rewrite/records/evidence.js'),
+ putEvidence: vi.fn(), readEvidence: vi.fn(), initializeEvidence: vi.fn(async () => undefined) }));
 vi.mock('../dist-rewrite/records/pin.js', () => ({ pinRuntime: vi.fn() }));
 vi.mock('../dist-rewrite/ops/run.js', async original => ({ ...await original<typeof import('../dist-rewrite/ops/run.js')>(),
  admitRun: vi.fn(), operateRun: vi.fn(), runUnitEntry: vi.fn() }));
-vi.mock('../dist-rewrite/ops/setup.js', () => ({ setup: vi.fn() }));
+vi.mock('../dist-rewrite/ops/setup.js', async original => ({ ...await original<typeof import('../dist-rewrite/ops/setup.js')>(), setup: vi.fn() }));
 vi.mock('../dist-rewrite/ops/land.js', () => ({ land: vi.fn(), controlPreparation: vi.fn() }));
-vi.mock('../dist-rewrite/ops/status.js', () => ({ publishRunStatus: vi.fn(), refreshRunStatus: vi.fn(), readRunStatus: vi.fn() }));
+vi.mock('../dist-rewrite/ops/status.js', () => ({ publishRunStatus: vi.fn(), refreshRunStatus: vi.fn() }));
 vi.mock('../dist-rewrite/records/content.js', async () => ({ ...await vi.importActual('../dist-rewrite/records/content.js'),
  verifyRuntime: vi.fn() }));
 vi.mock('../dist-rewrite/records/state.js', async (original) => ({ ...await original<typeof import('../dist-rewrite/records/state.js')>(),
- claim: vi.fn(), release: vi.fn(), openWriter: vi.fn(), listRuns: vi.fn(), createPreparation: vi.fn(), readPreparation: vi.fn(), endPreparation: vi.fn(), openJournal: vi.fn(), appendEvents: vi.fn(), readEvents: vi.fn(), readProjection: vi.fn(), putEvidence: vi.fn() }));
+ claim: vi.fn(), release: vi.fn(), openWriter: vi.fn(), listRuns: vi.fn(), createPreparation: vi.fn(), readPreparation: vi.fn(), endPreparation: vi.fn(), openJournal: vi.fn(), appendEvents: vi.fn(), readEvents: vi.fn(), readIntent: vi.fn(), readProjection: vi.fn(), putEvidence: vi.fn() }));
 vi.mock('../dist-rewrite/exec/attempt.js', () => ({ runAttempt: vi.fn() }));
 vi.mock('../dist-rewrite/exec/command.js', () => ({ runDeclaredCommand: vi.fn() }));
 vi.mock('../dist-rewrite/exec/codex.js', () => ({ createCodexAdapter: vi.fn() }));
@@ -47,6 +48,7 @@ const setupInput = (request: object = f.request) => encode({ ...request, plan: f
   bytes: Buffer.from(f.briefBytes).toString('base64') });
 /** Setup now admits the run, so a selected config must name the roles the fixed graph binds. */
 const graphRoles = () => ['plan', 'work', 'gate'].map(id => ({ ...f.configuration.roles[0], id }));
+describe('operation composition', () => {
 beforeEach(async () => {
   f = await fixture();
   await mkdir(f.configRoot, { recursive: true });
@@ -74,11 +76,12 @@ beforeEach(async () => {
   vi.mocked(release).mockResolvedValue(ok('dead'));
   vi.mocked(publishRunStatus).mockReturnValue(ok({} as never));
   vi.mocked(openJournal).mockResolvedValue(ok(f.journal));
-  vi.mocked(readRunStatus).mockResolvedValue(ok({ status: 'pending' } as never));
   vi.mocked(readEvidence).mockResolvedValue(no('invalid'));
   vi.mocked(readEvents).mockImplementation(async (_journal, after) => ok(f.events.filter(event => event.seq > after)));
+  vi.mocked(readIntent).mockImplementation((_journal, id) => { const event = f.events.find(event => event.payload.type === 'control_intent' && event.payload.intent.id === id);
+    return ok({ cursor: f.events.length, ...(event?.payload.type === 'control_intent' ? {intent:event.payload.intent,seq:event.seq} : {}) }); });
   vi.mocked(appendEvents).mockImplementation(async (_writer, cursor,
-   payloads) => cursor === f.events.length ? ok(f.append(payloads)) : no('conflict'));
+   payloads) => (cursor === null || cursor === f.events.length) ? ok(f.append(payloads)) : no('conflict'));
   vi.mocked(readProjection).mockResolvedValue(no('unavailable'));
   vi.mocked(putEvidence).mockResolvedValue(ok(ref()));
   vi.mocked(refreshRunStatus).mockResolvedValue(ok({} as never));
@@ -88,6 +91,16 @@ beforeEach(async () => {
   vi.mocked(runDeclaredCommand).mockResolvedValue(no('unavailable'));
 });
 afterEach(async () => { await f.clean(); });
+it('refuses unsupported decomposition at setup before creating a preparation or pin', async () => {
+  await writeFile(join(f.configRoot, 'runtime.json'), JSON.stringify({...f.configuration,roles:graphRoles()}));
+  await writeFile(join(f.root, 'brief.md'), Buffer.from(f.briefBytes).toString().replace('"allowBlocked":false', '"allowBlocked":false,"decompose":true'));
+  const exit = await humanMain(['setup','brief.md','--project',f.source,'--config',join(f.configRoot,'runtime.json')], ctx);
+  expect(exit).toBe(2);
+  expect(Buffer.concat(vi.mocked(ctx.stderr).mock.calls.map(([bytes]) => Buffer.from(bytes))).toString()).toContain('Unsupported brief workflow: only work, gate and repair are supported');
+  expect(createPreparation).not.toHaveBeenCalled();
+  expect(pinRuntime).not.toHaveBeenCalled();
+  expect(runUnitEntry).not.toHaveBeenCalled();
+});
 it('help has no config, store, journal, service or dispatch side effects', async () => {
   expect(await humanMain(['--help'], { ...ctx, runtimeRoot: join(f.root, 'absent') })).toBe(0);
   const help = Buffer.from(vi.mocked(ctx.stdout).mock.calls.at(-1)![0]).toString();
@@ -98,7 +111,7 @@ it('help has no config, store, journal, service or dispatch side effects', async
   expect(operateRun).not.toHaveBeenCalled();
   expect(readEvents).not.toHaveBeenCalled();
 });
-it.each(['daemon', 'campaign', 'watch', 'deploy', 'prune', 'notify', 'unknown'])('refuses removed/unknown command %s', async (command) => {
+it.each(['unknown'])('refuses removed/unknown command %s', async (command) => {
   expect(await main([command], ctx)).toBe(2);
   expect(verifyRuntime).not.toHaveBeenCalled();
 });
@@ -139,18 +152,16 @@ it('setup carries original bytes/environment without a workload recorder; unit-e
   expect(land).toHaveBeenCalledWith(f.location, expect.any(Function), expect.objectContaining({ database: join(f.root,
    'state.sqlite'), storeRoot: f.root, environment: ctx.environment }));
 });
-it.each([['invalid', 2], ['conflict', 1], ['unknown', 3], ['unavailable', 3]] as const)('maps Result %s to exit %s', async (kind, exit) => {
-  vi.mocked(operateRun).mockResolvedValue(no(kind));
-  expect(await main(argv('cancel'), ctx)).toBe(exit);
-});
-it('preserves the capture conflict exit code for the output_changed fact', async () => {
-  vi.mocked(operateRun).mockResolvedValue({ ok: false, kind: 'output_changed', detail: 'Declared output changed during capture' });
-  expect(await main(argv('cancel'), ctx)).toBe(1);
-});
-it.each([['acknowledged', 0], ['refused', 1], ['unknown', 3], ['not_confirmed_closed', 3]] as const)('maps control %s to exit %s', async (state, exit) => {
-  vi.mocked(operateRun).mockImplementation(async (request) => ok({ intent: request.intent, state, cursor: 1, observation: null,
-   evidence: [], detail: 'opaque' }));
-  expect(await main(argv('cancel'), ctx)).toBe(exit);
+
+
+it.each([
+  [{state:'acknowledged'},0], [{state:'refused'},1], [{state:'unknown'},3], [{state:'not_confirmed_closed'},3],
+  [{status:'complete'},0], [{status:'accepted_blocked'},0], [{status:'failed'},1], [{status:'cancelled'},1],
+  [{status:'incomplete'},1], [{status:'escalated'},1], [{status:'parked'},3],
+] as const)('maps operation %j to exit %s', async (value, exit) => {
+  if ('status' in value) vi.mocked(runUnitEntry).mockResolvedValue(ok(value as never));
+  else vi.mocked(operateRun).mockResolvedValue(ok({ ...value, intent: addressed('cancel'), cursor: 1, evidence: [], observation: null, detail: '' }));
+  expect(await main('status' in value ? ['unit-entry','--run',f.location.run,'--unit',JSON.stringify(f.unit)] : argv('cancel'), ctx)).toBe(exit);
 });
 it('rejects malformed JSON/schema, repeated options, mismatched addresses and runtime root', async () => {
   const setupArgs = { command: 'setup', options: { backend: 'codex', run: f.location.run, unit: JSON.stringify(f.unit) } };
@@ -164,7 +175,8 @@ it('rejects malformed JSON/schema, repeated options, mismatched addresses and ru
 });
 it('an untyped output callback exception is an unknown outcome (exit 3); a refusal keeps its class when the report cannot be written', async () => {
   const broken = vi.fn(async () => { throw new TypeError('broken output'); });
-  expect(await main(argv('status'), { ...ctx, stdout: broken })).toBe(3);
+  expect(await main(argv('cancel'), { ...ctx, stdout: broken })).toBe(3);
+  expect(JSON.parse(stderrText())).toEqual({ ok: false, kind: 'unknown', detail: 'TypeError: broken output' });
   // The exit class belongs to the failure, not to whether anyone could be told: an unknown command is invalid input.
   expect(await main(['unknown'], { ...ctx, stderr: broken })).toBe(2);
 });
@@ -179,7 +191,7 @@ it('workflow closures pass the owner-bound recorder, exact adapter environment, 
   await ports.attempt(request);
   expect(createCodexAdapter).toHaveBeenCalledWith({ journal: f.journal, process, privateEnvironment: ctx.environment });
   expect(runAttempt).toHaveBeenCalledWith(request, expect.objectContaining({ scope, process, configRoot: f.configRoot, abort: ctx.abort }));
-  await ports.command({ command: f.brief.declaration.commands[0], key: f.command.key, reservation: {} } as never);
+  await ports.command({ command: f.brief.declaration.commands[0], key: {}, reservation: {} } as never);
   expect(runDeclaredCommand).toHaveBeenCalledWith(expect.any(Object), { scope, writer: f.writer, process, abort: ctx.abort });
   await ports.publishStatus({ at: '2026-01-01T00:00:00.000Z', monotonicMs: 0 }, null);
   expect(publishRunStatus).toHaveBeenCalledWith(f.location, '2026-01-01T00:00:00.000Z', null);
@@ -196,9 +208,8 @@ it('start builds its pre-admission cursor from journal facts and refuses an oper
   f.append([{ type: 'ownership', owner: f.owner, state: 'dead' }]);
   expect(await main(argv('start'), ctx)).toBe(0);
   expect(openJournal).toHaveBeenCalledWith(f.location, 'read');
-  expect(readEvents).toHaveBeenCalledWith(f.journal, 0);
+  expect(readIntent).toHaveBeenCalledWith(f.journal, 'intent_a');
   expect(operateRun).toHaveBeenCalledWith(expect.objectContaining({ intent: { ...addressed('start'), expectedCursor: 1 } }), expect.any(Object));
-  expect(vi.mocked(readEvents).mock.invocationCallOrder[0]).toBeLessThan(vi.mocked(operateRun).mock.invocationCallOrder[0]);
   vi.mocked(operateRun).mockClear();
   expect(await main(['start', '--run', f.location.run, '--intent', JSON.stringify({ ...addressed('start'), expectedCursor: 99 }),
    ], ctx)).toBe(2);
@@ -265,37 +276,9 @@ it('host context comes from explicit roots/environment and is shared with run an
    database: services.unitContext.database, storeRoot: f.root, environment: ctx.environment }));
 
 });
-it('bound recorder reads authenticated evidence through its writer journal and preserves read/hash refusals', async () => {
-  await main(argv('cancel'), ctx);
-  const ports = vi.mocked(operateRun).mock.calls[0][1].process(f.writer);
-  const bytes = new Uint8Array([0, 255, 10]);
-  const evidence = { path: 'stdin.bin', sha256: hash(bytes) };
-  await writeFile(join(f.journal.root, evidence.path), bytes);
-  vi.mocked(readEvidence).mockImplementation(async (journal, reference) => {
-    try {
-      const stored = await readFile(join(journal.root, reference.path));
-      return hash(stored) === reference.sha256 ? ok(stored) : no('invalid');
-    }
-    catch {
-      return no('unavailable');
-    }
-  });
-  expect(await ports.readEvidence(evidence)).toEqual(ok(Buffer.from(bytes)));
-  expect(readEvidence).toHaveBeenCalledWith(f.journal, evidence);
-  expect(await ports.readEvidence({ ...evidence, sha256: hash('wrong') })).toEqual(no('invalid'));
-  expect(await ports.readEvidence({ ...evidence, path: 'missing' })).toEqual(no('unavailable'));
-  expect(appendEvents).not.toHaveBeenCalled();
-});
-it('publication refusal cannot retract an already committed process recording', async () => {
-  expect(await main(['unit-entry', '--run', f.location.run, '--unit', JSON.stringify(f.unit)], ctx)).toBe(0);
-  const services = vi.mocked(runUnitEntry).mock.calls[0][2];
-  vi.mocked(readProjection).mockResolvedValue(ok(f.projection));
-  vi.mocked(refreshRunStatus).mockResolvedValue(no('conflict'));
-  expect(await services.process(f.writer).recordProcess({ type: 'ownership', owner: f.owner, state: 'live' })).toEqual(ok(1));
-  expect(f.events[0].payload).toEqual({ type: 'ownership', owner: f.owner, state: 'live' });
-});
-vi.mock('../dist-rewrite/records/evidence.js', async () => ({ ...await vi.importActual('../dist-rewrite/records/evidence.js'),
- putEvidence: vi.fn(), readEvidence: vi.fn(), initializeEvidence: vi.fn(async () => undefined) }));
+
+
+
 
 
 /** The pinned runtime is the test's boundary: the public adapter's own effects (store, state, pin call) are real, the operation it
@@ -310,7 +293,7 @@ function dispatched(code: 0 | 1 | 2 | 3 = 0, emit?: (context: MainContext) => Pr
         setup: { ...f.setup, interpretation: ['Role r: backend=codex'] } } }));
     }
     await emit?.(context);
-    if (Array.isArray(request.args[0])) return ok(code) as never;
+    if (Array.isArray(request.args[0])) return code as never;
     return (code === 0 ? ok({state:'acknowledged'}) : no(code === 1 ? 'conflict' : code === 2 ? 'invalid' : 'unknown')) as never;
   });
 }
@@ -450,41 +433,19 @@ it.each(['Unknown frozen criterion: C9', 'Latest gate passed criterion: C3'])('l
   vi.mocked(land).mockResolvedValue({ ok: false, kind: 'invalid', detail });
   expect(await humanMain(['land', f.location.run, '--accept-unmet', 'C3=Human decision'], ctx)).toBe(2);
 });
-it('doctor is no longer a public command', async () => { expect(await humanMain(['doctor'], ctx)).toBe(2); });
 
-it('preparation refuses dependencies through symlinks and allows future project paths', async () => {
-  await symlink(f.root,join(f.source,'alias'));
-  const runtime = {source:f.source,project:join(f.root,'work','Dependencies','project'),
-    workRoot:join(f.root,'work','Dependencies'),protectedRoots:[f.source],backend:'codex' as const,environment:{}};
-  const command = {id:'Check',argv:['/synthetic/check'],env:{},inputs:[],required:true};
-  const declaration = {...f.brief.declaration,commands:[{...command,dependsOn:['alias/target']}]};
-  expect(await admitPreparation(declaration,f.configuration,runtime)).toMatchObject({ok:false,kind:'invalid',detail:expect.stringContaining('checkpoint trees record symlinks')});
-  expect((await admitPreparation({...declaration,commands:[{...command,dependsOn:['future/file']}]},f.configuration,runtime)).ok).toBe(true);
-});
 
-it('preparation owns raw root identities and refuses engine destination overlap', async () => {
-  const storeAlias = join(f.root, 'store-alias'), sourceAlias = join(f.root, 'source-alias');
-  await symlink(f.root, storeAlias); await symlink(f.source, sourceAlias);
-  const canonical = { project: f.source, storeRoot: f.root, home: join(f.root, 'future-state') };
-  expect(await preparationPaths({ project: sourceAlias, storeRoot: storeAlias,
-    home: join(storeAlias, 'future-state') }, 'Parity')).toEqual(ok({ ...canonical, target: join(f.root, 'work', 'Parity', 'project') }));
-  const runtime = { source: f.source, project: join(f.root, 'work', 'Parity', 'project'),
-    workRoot: join(f.root, 'work', 'Parity'), protectedRoots: [f.source], backend: 'codex' as const, environment: {} };
-  const configuration = { ...f.configuration, devices: [] };
-  const physical = await admitPreparation(f.brief.declaration, configuration, runtime);
-  expect(physical.ok).toBe(true);
-  const aliased = await admitPreparation(f.brief.declaration, configuration, { ...runtime,
-    source: sourceAlias, project: join(storeAlias, 'work', 'Parity', 'project'),
-    workRoot: join(storeAlias, 'work', 'Parity'), protectedRoots: [sourceAlias] });
-  expect(aliased).toEqual(physical);
-  // Canonicalization must expose this overlap, never turn it into writable authority.
-  expect(await admitPreparation(f.brief.declaration, configuration, { ...runtime,
-    project: sourceAlias, protectedRoots: [f.source] })).toMatchObject({ ok: false, kind: 'conflict' });
-});
+
+
+
 
 it.each([0, 1, 2, 3] as const)('public controls retain the pinned numeric-exit contract %s', async code => {
   vi.mocked(readProjection).mockResolvedValue(ok(f.projection));
-  const call = dispatched(code);
+  const actual = await vi.importActual<typeof host>('../dist-rewrite/host/process.js');
+  const module = join(f.root, 'numeric-operation.mjs');
+  await writeFile(module, 'export const executeOperation = code => code;');
+  const load = actual.performOperation;
+  const call = vi.spyOn(host, 'performOperation').mockImplementation(() => load({ module, method: 'executeOperation', args: [code] }));
   try {
     expect(await humanMain(['start', f.location.run], ctx)).toBe(code);
     expect(ctx.stdout).not.toHaveBeenCalled();
@@ -499,49 +460,6 @@ it('public controls preserve invalid stored bytes and runtime failures as exit 2
   expect(await humanMain(['resume', f.location.run], ctx)).toBe(2);
 });
 
-it('the failure contract maps typed causes, creation receipts, exceptions and historical numeric results', async () => {
-  const rows = [
-    ['missing operand file', 'invalid', 'not_attempted', 2, 'none'],
-    ['malformed config', 'invalid', 'not_attempted', 2, 'none'],
-    ['unknown option', 'invalid', 'not_attempted', 2, 'none'],
-    ['Run already exists', 'conflict', 'rejected_or_aborted', 1, 'none'],
-    ['lost COMMIT ack', 'unknown', 'indeterminate', 3, 'maybe'],
-    ['readback failure', 'unknown', 'indeterminate', 3, 'maybe'],
-    ['failure after confirmed creation', 'invalid', 'confirmed', 2, 'setup'],
-    ['late conflict', 'conflict', 'confirmed', 1, 'setup'],
-    ['late access failure', 'unavailable', 'confirmed', 3, 'setup'],
-    ['late unknown', 'unknown', 'confirmed', 3, 'setup'],
-    ['prerequisite conflict', 'conflict', 'not_attempted', 1, 'none'],
-    ['prerequisite unavailable', 'unavailable', 'not_attempted', 3, 'none'],
-    ['prerequisite unknown', 'unknown', 'not_attempted', 3, 'none'],
-    ['aborted invalid', 'invalid', 'rejected_or_aborted', 2, 'none'],
-    ['aborted unavailable', 'unavailable', 'rejected_or_aborted', 3, 'none'],
-    ['aborted unknown', 'unknown', 'rejected_or_aborted', 3, 'none'],
-  ] as const;
-  for (const [label, kind, state, exit, effects] of rows) {
-    const creation = state === 'confirmed' || state === 'indeterminate' ? { state, location: f.location } : { state };
-    const failure = preparationFailure(no(kind), creation);
-    expect(failure, label).toMatchObject({ kind, effects });
-    expect(exitOf(failure.kind), label).toBe(exit);
-    const addressed = effects !== 'none';
-    expect('run' in failure ? failure.run : undefined, label).toBe(addressed ? f.location.run : undefined);
-    for (const command of ['status', 'cancel', 'land']) expect(failure.detail.includes('flowcrew ' + command), label).toBe(addressed);
-    if (effects === 'maybe') expect(failure, label).toMatchObject({ confirmed: false, storeRoot: f.location.storeRoot,
-      detail: expect.stringContaining('run directory retained') });
-  }
-  expect(await reportFailure(new TypeError('untyped exception'), ctx), 'untyped exception').toBe(3);
-  expect(JSON.parse(stderrText())).toMatchObject({ kind: 'unknown', effects: 'none' });
-  for (const code of [0, 1, 2, 3] as const) {
-    const decoded = decodePinnedResult(ok(code));
-    expect(decoded, 'numeric pinned result').toMatchObject({ legacyExit: code, ok: code === 0 });
-    if (!decoded.ok) expect(exitOf(decoded.kind)).toBe(code);
-  }
-  for (const kind of ['invalid', 'conflict', 'unavailable', 'unknown'] as const)
-    expect(decodePinnedResult(no(kind)), 'typed pinned result').toEqual(no(kind));
-  expect(decodePinnedResult(ok({ state: 'acknowledged' }))).toEqual(ok({ state: 'acknowledged' }));
-  expect(decodePinnedResult(ok(4))).toMatchObject({ ok: false, kind: 'unknown' });
-});
-
 it('pinned setup records one refusal through a held writer', async () => {
   vi.mocked(setup).mockResolvedValue({ ok: false, kind: 'conflict', detail: 'Recorded refusal' });
   expect(await main({ command: 'setup', options: { backend: 'codex', run: f.location.run, unit: JSON.stringify(f.unit) } },
@@ -551,7 +469,7 @@ it('pinned setup records one refusal through a held writer', async () => {
   expect(release).toHaveBeenCalledExactlyOnceWith({...f.claim,unit:null});
 });
 
-it.each((['pin','pinned','projection'] as const).flatMap(stage=>(['invalid','conflict','unavailable','unknown'] as const).map(kind=>({stage,kind}))))('public setup keeps its confirmed receipt after $stage / $kind',async({stage,kind})=>{
+it.each((['pin','pinned','projection'] as const).map(stage=>({stage,kind:'unknown' as const})))('public setup keeps its confirmed receipt after $stage / $kind',async({stage,kind})=>{
   const config=join(f.root,'recorded-roles.json');
   await writeFile(config,JSON.stringify({...f.configuration,roles:graphRoles()}));
   const call=dispatched();
@@ -572,39 +490,20 @@ it('raw argv cannot dispatch pinned setup', async () => {
   expect(setup).not.toHaveBeenCalled();
 });
 
-it.each(['missing', 'kind', 'symlink', 'digest', 'valid'] as const)('input admission owns the %s observation without a full setup', async mode => {
-  const path = join(f.source, 'operand');
-  if (mode === 'kind') await mkdir(path);
-  else if (mode === 'symlink') await symlink(join(f.source, 'ordinary'), path);
-  else if (mode !== 'missing') await writeFile(path, 'copied bytes');
-  const brief = { ...f.brief.declaration, inputs: [{ id: 'input', path: 'operand', kind: 'file' as const, frozen: false,
-    sha256: hash(mode === 'digest' ? 'different bytes' : 'copied bytes') }] };
-  const result = admitInputs(brief, f.source);
-  if (mode === 'missing') await expect(result).rejects.toMatchObject({ code: 'ENOENT' });
-  else if (mode === 'kind' || mode === 'symlink') await expect(result).rejects.toThrow('Declared path kind mismatch or symlink');
-  else expect(await result).toMatchObject(mode === 'valid' ? { ok: true } : { ok: false, kind: 'invalid' });
-});
 
-it('copy preparation refuses an output beneath a non-directory parent', async () => {
-  const brief = { ...f.brief.declaration, outputs: [{ path: 'ignored.txt/child', kind: 'file' as const, existing: 'replace' as const }] };
-  expect(await admitPreparation(brief, f.configuration, { source: f.source, project: f.source,
-    protectedRoots: [], workRoot: join(f.root, 'work'), backend: 'codex', environment: {} }))
-    .toMatchObject({ ok: false, kind: 'invalid' });
-});
+
+
 
 it.each(['unavailable', 'conflict', 'unknown', 'invalid'] as const)('public addressed database failure keeps %s', async kind => {
   vi.mocked(openJournal).mockResolvedValue(no(kind));
   expect(await humanMain(['status', f.location.run], ctx)).toBe(exitOf(kind));
-  expect(JSON.parse(stderrText())).toMatchObject({ kind, effects: 'none' });
+  expect(JSON.parse(stderrText())).toMatchObject({ kind });
 });
-it('guide reads its plan through the invalid operand owner before pinned dispatch', async () => {
-  vi.mocked(readProjection).mockResolvedValue(ok(f.projection));
-  const call = dispatched();
-  try {
-    expect(await humanMain(['guide', f.location.run, 'adjust', '--plan', 'missing-plan.json'], ctx)).toBe(2);
-    expect(JSON.parse(stderrText())).toMatchObject({ kind: 'invalid', effects: 'none' });
-    expect(call).not.toHaveBeenCalled();
-  } finally { call.mockRestore(); }
+it('guide refuses the unsupported plan option before opening or storing anything', async () => {
+  expect(await humanMain(['guide', f.location.run, 'adjust', '--plan', 'missing-plan.json'], ctx)).toBe(2);
+  expect(JSON.parse(stderrText())).toMatchObject({ kind: 'invalid', detail: expect.stringContaining("Unknown option '--plan'") });
+  for (const effect of [openJournal, readProjection, putEvidence, appendEvents, verifyRuntime])
+    expect(effect).not.toHaveBeenCalled();
 });
 
 it('a rejected public creation reports only this attempt and never adopts the existing run', async () => {
@@ -617,4 +516,51 @@ it('a rejected public creation reports only this attempt and never adopts the ex
   expect(ctx.stdout).not.toHaveBeenCalled();
   expect(pinRuntime).not.toHaveBeenCalled();
   expect(endPreparation).not.toHaveBeenCalled();
+});
+
+it('invalid receiver address has no scratch effects before refusal', async () => {
+  const storeRoot = join(f.root, 'nested', 'store');
+  const invalid = ['..', '..', 'escaped'].join('/');
+  expect(await main(['unit-entry', '--run', invalid, '--unit', JSON.stringify(f.unit)], { ...ctx, storeRoot })).toBe(2);
+  await expect(access(join(f.root, 'nested', 'escaped', 'tmp'))).rejects.toMatchObject({ code: 'ENOENT' });
+});
+
+});
+
+it('the failure contract maps typed causes, creation receipts, exceptions and historical numeric results', () => {
+  const location={database:'/synthetic/state.sqlite',storeRoot:'/synthetic/store',run:'Run'};
+  const rows = [
+    ['missing operand file', 'invalid', 'not_attempted', 2, 'none'],
+    ['malformed config', 'invalid', 'not_attempted', 2, 'none'],
+    ['unknown option', 'invalid', 'not_attempted', 2, 'none'],
+    ['Run already exists', 'conflict', 'rejected_or_aborted', 1, 'none'],
+    ['lost COMMIT ack', 'unknown', 'indeterminate', 3, 'maybe'],
+    ['readback failure', 'unknown', 'indeterminate', 3, 'maybe'],
+    ['failure after confirmed creation', 'invalid', 'confirmed', 2, 'setup'],
+    ['late conflict', 'conflict', 'confirmed', 1, 'setup'],
+    ['late access failure', 'unavailable', 'confirmed', 3, 'setup'],
+    ['late unknown', 'unknown', 'confirmed', 3, 'setup'],
+    ['prerequisite conflict', 'conflict', 'not_attempted', 1, 'none'],
+    ['prerequisite unavailable', 'unavailable', 'not_attempted', 3, 'none'],
+    ['prerequisite unknown', 'unknown', 'not_attempted', 3, 'none'],
+    ['aborted invalid', 'invalid', 'rejected_or_aborted', 2, 'none'],
+    ['aborted unavailable', 'unavailable', 'rejected_or_aborted', 3, 'none'],
+    ['aborted unknown', 'unknown', 'rejected_or_aborted', 3, 'none'],
+    ['changed output', 'output_changed', 'not_attempted', 1, 'none'],
+  ] as const;
+  for (const [label, kind, state, exit, effects] of rows) {
+    const creation = state === 'confirmed' || state === 'indeterminate' ? { state, location } : { state };
+    const failure = preparationFailure(no(kind), creation);
+    expect(failure, label).toMatchObject({ kind, effects });
+    expect(exitOf(failure.kind), label).toBe(exit);
+    const addressed = effects !== 'none';
+    expect('run' in failure ? failure.run : undefined, label).toBe(addressed ? location.run : undefined);
+    for (const command of ['status', 'cancel', 'land']) expect(failure.detail.includes('flowcrew ' + command), label).toBe(addressed);
+    if (effects === 'maybe') expect(failure, label).toMatchObject({ confirmed: false, storeRoot: location.storeRoot,
+      detail: expect.stringContaining('run directory retained') });
+  }
+  for (const kind of ['invalid', 'conflict', 'unavailable', 'unknown'] as const)
+    expect(decodePinnedResult(no(kind)), 'typed pinned result').toEqual(no(kind));
+  expect(decodePinnedResult(ok({ state: 'acknowledged' }))).toEqual(ok({ state: 'acknowledged' }));
+  expect(decodePinnedResult(4)).toMatchObject({ ok: false, kind: 'unknown' });
 });

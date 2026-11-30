@@ -1,7 +1,7 @@
 import { describe, expect, it, vi } from 'vitest';
 import { chmod, mkdir, rm, symlink, writeFile, readFile } from 'node:fs/promises';
 import { join } from 'node:path';
-import { hashInputs, preserveOutputs, retainOutputs, verifyRuntime } from "../../dist-rewrite/records/content.js";
+import { captureTree, hashInputs, preserveOutputs, retainOutputs, verifyRuntime } from "../../dist-rewrite/records/content.js";
 import { root, scope, hash, known, declarations, checkpoint, setScope, record } from './fixtures/rewrite-content.js';
 describe('records content output preservation and runtime pin', () => {
   it.each(['create', 'update', 'append', 'replace'] as const)('archives %s output and retains current bytes independently of its checkpoint', async (existing) => {
@@ -126,4 +126,24 @@ it('output capture remains quiescent while its owning run unit is active',async(
   declarations([],[{path:'out',kind:'file',existing:'create'}]);
   await writeFile(join(scope.layout.project,'out'),'active snapshot');
   expect(known(await retainOutputs(scope))).toMatchObject({preserved:true,artifacts:[expect.any(Object)]});
+});
+
+it('disposition compares delivered products: ignored post-gate bytes stay reviewed, product edits do not', async () => {
+  const { stateFixture, get } = await import('../fixtures/rewrite-state.js');
+  const f = await stateFixture({ outputs: [{ path: 'out', kind: 'directory', existing: 'replace' }] });
+  try {
+    await writeFile(join(f.project, '.gitignore'), 'ignored\n');
+    f.launch = { ...f.launch, setup: { ...f.launch.setup, tree: get(await captureTree(f.scope)) } };
+    await f.admit();
+    await mkdir(join(f.project, 'out'));
+    await writeFile(join(f.project, 'out', 'result'), 'reviewed');
+    await f.append(f.execution, [{ type: 'outputs_preserved', receipt: get(await retainOutputs(f.scope)) },
+      { type: 'lifecycle', conclusion: { status: 'complete', reason: 'completed', detail: 'Accepted' } }]);
+    await writeFile(join(f.project, 'out', 'ignored'), 'post-gate byproduct');
+    await f.append(f.execution, [{ type: 'outputs_preserved', receipt: get(await retainOutputs(f.scope)) }]);
+    expect((await f.projection()).outputs.at(-1)?.disposition).toBe('reviewed');
+    await writeFile(join(f.project, 'out', 'result'), 'unreviewed change');
+    await f.append(f.execution, [{ type: 'outputs_preserved', receipt: get(await retainOutputs(f.scope)) }]);
+    expect((await f.projection()).outputs.at(-1)?.disposition).toBe('unreviewed');
+  } finally { await f.close(); }
 });

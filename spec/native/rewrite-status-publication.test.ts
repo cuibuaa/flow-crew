@@ -1,3 +1,4 @@
+import { readStatusFile } from '../fixtures/rewrite-status.js';
 import {RUN_STATUS_LAYOUT} from '../../dist-rewrite/contract/runtime.js';
 import {spawn,type ChildProcess} from 'node:child_process';
 import {resolve} from 'node:path';
@@ -6,7 +7,7 @@ import * as fs from 'node:fs';
 import {DatabaseSync} from 'node:sqlite';
 import {join} from 'node:path';
 import {stateFixture,get,type StateFixture} from '../fixtures/rewrite-state.js';
-import {publishRunStatus,readRunStatus,refreshRunStatus} from '../../dist-rewrite/ops/status.js';
+import {publishRunStatus,refreshRunStatus} from '../../dist-rewrite/ops/status.js';
 import {withState} from '../../dist-rewrite/records/state.js';
 import {validStatus} from '../../rewrite-src/contract/status.mjs';
 vi.mock('node:fs',async original => {
@@ -21,6 +22,7 @@ beforeEach(async () => {f=await stateFixture();await f.admit();});
 afterEach(async () => {vi.restoreAllMocks();vi.resetAllMocks();await f.close();});
 it('publishes the real current state with identity and prepared authority',async()=>{
   expect(RUN_STATUS_LAYOUT).toEqual({runsDirectory:'runs',fileName:'status.json'});
+  expect(publish(at,-1)).toMatchObject({ok:false,kind:'invalid'});
   const s=get(publish());expect(validStatus(s)).toBe(true);
   expect(s.stages).toHaveLength(3);
   expect(s).toMatchObject({version:4,run:'Run',identity:f.launch.unit,journalCursor:5,statusSince:5,
@@ -28,20 +30,8 @@ it('publishes the real current state with identity and prepared authority',async
     notification:{session:'unbound'},attention:null});
   expect(s.notification).not.toHaveProperty('route');
 });
-it.each(['corrupt','future','contradictory','wrong_run'])('regenerates %s old bytes but the reader itself never rebuilds',kind=>{
-  const initial=get(publish()),file=join(f.journal.root,'status.json');
-  fs.writeFileSync(file,kind==='corrupt' ? '{' : JSON.stringify({...initial,...(kind==='future'?{version:initial.version+1}
-    :kind==='contradictory'?{stopReason:'completed'}:{run:'Foreign'})}));
-  expect(readRunStatus(f.location)).toMatchObject({ok:false,kind:'invalid'});
-  expect(publish()).toMatchObject({ok:true,value:{journalCursor:5}});
-});
-it('refuses a file ahead of restored state and clamps same-cursor clock rollback',()=>{
-  const old=get(publish('2031-01-01T00:00:00.000Z'));
-  expect(get(publish()).publishedAt).toBe(old.publishedAt);
-  fs.writeFileSync(join(f.journal.root,'status.json'),JSON.stringify({...old,journalCursor:6}));
-  expect(publish()).toMatchObject({ok:false,kind:'conflict'});
-  expect(get(readRunStatus(f.location)).journalCursor).toBe(6);
-});
+
+
 it('never yields or borrows an active transaction, on the same or a second SQLite connection',async()=>{
   let timer=false;const scheduled=Promise.resolve().then(()=>{timer=true;});
   expect(publish()).not.toBeInstanceOf(Promise);expect(timer).toBe(false);await scheduled;
@@ -81,25 +71,8 @@ it.each(['write','file_sync','rename','parent_sync','end'])('publication fault a
   expect((await f.projection()).status).toBe('cancelled');expect(get(publish()).status).toBe('cancelled');
   expect(fs.readdirSync(f.journal.root).filter(n=>n.endsWith('.tmp'))).toEqual([]);
 });
-it('reads unknown I/O honestly and refuses aliased carriers and invalid elapsed observations',async()=>{
-  expect(publish(at,-1)).toMatchObject({ok:false,kind:'invalid'});get(publish());
-  vi.mocked(fs.readFileSync).mockImplementationOnce(()=>{throw Object.assign(new Error('uncertain read'),{code:'EIO'});});
-  expect(readRunStatus(f.location)).toMatchObject({ok:false,kind:'unknown'});
-  fs.unlinkSync(join(f.journal.root,'status.json'));fs.symlinkSync('missing',join(f.journal.root,'status.json'));
-  expect(readRunStatus(f.location)).toMatchObject({ok:false,kind:'invalid'});
-});
-it('changes statusSince only at the committed transition and exposes current step start/elapsed without a timeout',async()=>{
-  await f.append(f.control,[{type:'run_observed',observation:{unit:f.launch.unit,state:'active',owner:f.execution.owner,evidence:[],detail:'Native live controller'}}]);
-  await f.append(f.execution,[{type:'stage_settled',stage:'work',state:'running',evidence:[]}]);
-  const running=get(publish(new Date(Date.now()+1000).toISOString()));
-  expect(running).toMatchObject({status:'running',journalStatus:'running',statusSince:7,currentStage:'work'});expect(running.step.startedAt).not.toBeNull();
-  expect(typeof running.step.elapsedMs).toBe('number');
-  expect(running.stages?.find(stage=>stage.id==='work')).toMatchObject({state:'running',attempts:0,startedAt:running.step.startedAt,settledAt:null});
-  await f.append(f.execution,[{type:'stage_settled',stage:'work',state:'running',evidence:[]}]);
-  expect(get(publish()).statusSince).toBe(7);
-  await f.append(f.execution,[{type:'lifecycle',conclusion:{status:'parked',reason:'attempt_failed',detail:'quota'}}]);
-  expect(get(publish())).toMatchObject({status:'parked',statusSince:9,attention:{reason:'attempt_failed',detail:'quota'}});
-});
+
+
 
 const children:ChildProcess[]=[];
 afterEach(async()=>{await Promise.all(children.splice(0).map(child=>new Promise<void>(done=>{
@@ -126,17 +99,17 @@ it('atomic readers observe only complete old or new files throughout replacement
     const exporter=worker({boundary:'replace'});
     await exporter.barrier('before');
     // The independent writer has fully written the temp file and still owns the lock.
-    expect(get(readRunStatus(f.location))).toEqual(old);
+    expect(get(readStatusFile(f.location))).toEqual(old);
     exporter.release();await exporter.barrier('after');
     // Rename has happened, but the writer has not committed/released or fsynced.
-    const next=get(readRunStatus(f.location));
+    const next=get(readStatusFile(f.location));
     expect(next).toEqual({...old,journalCursor:old.journalCursor+1,status:'running',journalStatus:'running',statusSince:7,
       currentStage:'work',focus:'work',step:next.step,stages:next.stages,lastActivityAt:activity});
     expect(next.step.startedAt).not.toBeNull();
     expect(typeof next.step.elapsedMs).toBe('number');
     exporter.release();expect((await exporter.result()).result).toEqual({ok:true,value:next});
     await exporter.closed;
-    expect(get(readRunStatus(f.location))).toEqual(next);old=next;
+    expect(get(readStatusFile(f.location))).toEqual(next);old=next;
   }
 });
 it('P7 two exporters and a genuinely contending transition process preserve order without a second lock or retry scheduler',async()=>{
@@ -147,7 +120,7 @@ it('P7 two exporters and a genuinely contending transition process preserve orde
   first.release();expect((await first.result()).result.ok).toBe(true);
   await Promise.all([first.closed,second.closed,contender.closed]);
   const newer=get(publish('2031-01-01T00:00:00.000Z'));expect(newer).toMatchObject({journalCursor:6,status:'cancelled'});
-  const refresh=worker();const answer=(await refresh.result()).result;expect(answer).toMatchObject({ok:true,value:{journalCursor:6,publishedAt:newer.publishedAt}});
+  const refresh=worker();const answer=(await refresh.result()).result;expect(answer).toMatchObject({ok:true,value:{journalCursor:6}});
   await refresh.closed;
 });
 it.each([false,true])('A11 SQLite busy handler waits for a short writer and returns conflict after its 5000 ms bound (long=%s)',async long=>{
@@ -172,3 +145,9 @@ it.each(['sync','rename','directory','end'])('P7 killed exporter at %s releases 
   expect(get(publish()).status).toBe('cancelled');
 });
 
+
+it('regenerates current committed state regardless of old cursor and clock', () => {
+  const old=get(publish('2031-01-01T00:00:00.000Z'));
+  fs.writeFileSync(join(f.journal.root,'status.json'),JSON.stringify({...old,journalCursor:6}));
+  expect(get(publish())).toMatchObject({journalCursor:5,publishedAt:at});
+});

@@ -5,8 +5,7 @@ import type { StageAnswer } from '../../dist-rewrite/contract/answers.js';
 import type { WorkflowPorts } from '../../dist-rewrite/core/loop.js';
 import { putEvidence, commitCommand } from '../../dist-rewrite/records/state.js';
 import { captureTree } from '../../dist-rewrite/records/content.js';
-import { activityRecorder } from '../../dist-rewrite/ops/activity.js';
-import { publishRunStatus } from '../../dist-rewrite/ops/status.js';
+import { statusView, withState } from '../../dist-rewrite/records/state.js';
 import { get, type StateFixture } from './rewrite-state.js';
 export function workflowFixture(f: StateFixture) {
   const seen: AttemptRequest[] = [];
@@ -15,8 +14,8 @@ export function workflowFixture(f: StateFixture) {
    outcome: 'accepted', reason: 'Independent full-map review', criteria: Object.fromEntries(f.brief.declaration.criteria.map(item => [item.id,
    { status: 'pass' as const, evidence: 'Fixture bytes and direct facts' }])), findings: [], remainingWork: [] } } : { kind: 'work', answer: {
    status: 'delivered', summary: 'Work ready', caveats: [], remainingWork: [], blocks: null } };
-  const ports: WorkflowPorts = { recordActivity: activityRecorder(f.journal), now: () => ({ at: new Date().toISOString(), monotonicMs: ++clock }),
-    publishStatus: async (c, elapsed) => publishRunStatus(f.location, c.at, elapsed),
+  const ports: WorkflowPorts = { recordActivity: () => undefined, now: () => ({ at: new Date().toISOString(), monotonicMs: ++clock }),
+    publishStatus: async (c, elapsed) => withState(f.database,false,db=>statusView(db,f.journal,c.at,elapsed)),
     attempt: async (request) => {
       seen.push(request);
       const before = get(await captureTree(f.scope));

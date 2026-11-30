@@ -29,10 +29,7 @@ export async function answerReceipt(receipt: AttemptReceipt, answer: StageAnswer
  answerRef: get(await putEvidence(f.journal, Buffer.from(JSON.stringify(answer)))) }; }
 export async function resetFixture(patch: Parameters<typeof stateFixture>[0] = {}, graph?: Parameters<typeof stateFixture>[1]) { await f.close();
  f = await stateFixture(patch, graph); await f.admit(); }
-export const stage = (id: string, purpose: 'plan' | 'work' | 'gate' = 'work', after: string[] = []) => ({ id, role: 'author', purpose, after,
+export const stage = (id: string, purpose: 'work' | 'gate' = 'work', after: string[] = []) => ({ id, role: 'author', purpose, after,
  ...(purpose === 'gate' ? { commands: [] } : { instruction: 'Finite declared obligation' }) });
 vi.mock('../../../dist-rewrite/host/process.js', async (original) => ({ ...await original<typeof import('../../../dist-rewrite/host/process.js')>(),
  observeRun: vi.fn(), startRun: vi.fn() }));
-export const repairGraph = () => ({ stages: [stage('work'), { ...stage('progress', 'gate', ['work']), purpose: 'gate' as const, commands: [],
- repair: { stage: 'planner', returnsTo: 'progress' } }, stage('later', 'work', ['progress']), { ...stage('gate', 'gate', ['later']),
- purpose: 'gate' as const, commands: [] }, stage('planner', 'plan')] });

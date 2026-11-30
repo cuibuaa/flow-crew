@@ -1,7 +1,14 @@
 import './fixtures/rewrite-core-sql.js'; // Register authored effects before importing production consumers.
+import {mkdir,writeFile,readFile} from 'node:fs/promises';
+import {join} from 'node:path';
+import {composeInput} from '../dist-rewrite/exec/input.js';
+import type {AttemptRequest} from '../dist-rewrite/contract/runtime.js';
+import {fixedPlan} from '../dist-rewrite/core/admission.js';
 import { reconstructBackstop } from '../dist-rewrite/core/retry.js';
+import * as content from '../dist-rewrite/records/content.js';
+import {putAuthored,evidenceBytes} from './fixtures/rewrite-bytes.js';
 // Register authored effects before loading the real workflow/settlement modules.
-import { afterEach,beforeEach,expect,it } from 'vitest';
+import { afterEach,beforeEach,expect,it,vi } from 'vitest';
 import type { StageAnswer } from '../dist-rewrite/contract/answers.js';
 import { gateReview, type AttemptReceipt } from '../dist-rewrite/contract/runtime.js';
 import { runWorkflow } from '../dist-rewrite/core/loop.js';
@@ -37,11 +44,11 @@ async function answerReceipt(receipt: AttemptReceipt, answer: StageAnswer) {
 async function resetFixture(patch: Parameters<typeof stateFixture>[0] = {}, graph?: Parameters<typeof stateFixture>[1]) {
   await f.close(); f = await stateFixture(patch, graph); await f.admit();
 }
-const stage = (id: string, purpose: 'plan' | 'work' | 'gate' = 'work', after: string[] = []) => ({ id, role: 'author', purpose, after,
+const stage = (id: string, purpose: 'work' | 'gate' = 'work', after: string[] = []) => ({ id, role: 'author', purpose, after,
  ...(purpose === 'gate' ? { commands: [] } : { instruction: 'Finite declared obligation' }) });
 it('settles four native answer failures once before parking', async () => {
   const { ports, seen } = workflowFixture(f), native = ports.attempt;
-  const endings = ['invalid_answer', 'invalid_plan', 'invalid_answer', 'invalid_plan'] as const;
+  const endings = ['invalid_answer', 'invalid_answer', 'invalid_answer', 'invalid_answer'] as const;
   ports.attempt = async (request) => { const receipt = get(await native(request)); return { ok: true, value: { ...receipt,
    ending: endings[seen.length - 1], answer: undefined, answerRef: undefined } }; };
   expect(get(await runWorkflow({ writer: f.execution, scope: f.scope, ports, abort: new AbortController().signal }))).toMatchObject({
@@ -62,62 +69,23 @@ it('settles four native answer failures once before parking', async () => {
   get(await reconstructBackstop(f.execution));
   expect((await f.projection()).backstop).toEqual(committed);
 });
-it('an unresolved criterion map parks without inventing a zero score or clearing known state', async () => {
-  const { ports } = workflowFixture(f), native = ports.attempt;
-  ports.attempt = async (request) => { const r = get(await native(request)); if (request.stage.purpose !== 'gate')
-    return { ok: true, value: r }; return { ok: true, value: await answerReceipt(r, { kind: 'gate', answer: {
-     outcome: 'rejected_repairable', reason: 'Unresolvable map', criteria: {}, findings: [], remainingWork: [] } }) }; };
-  expect(get(await runWorkflow({ writer: f.execution, scope: f.scope, ports, abort: new AbortController().signal }))).toMatchObject({
-   status: 'parked', reason: 'recovery_unknown' });
-  expect((await f.projection()).backstop).toMatchObject({ gateSuffix: 0, bestPassCount: null });
-});
-it('retains a malformed delivered plan as invalid_plan without committing its nondispatchable frontier', async () => {
-  const commands = Array.from({ length: 23 }, (_, i) => ({ id: 'check_' + i, argv: ['synthetic-check', String(i)],
-    env: {}, inputs: [], required: false }));
-  await resetFixture({ commands }, 'bootstrap');
-  const initial = await f.projection(), { ports, seen } = workflowFixture(f);
-  const references = [commands.slice(0, 5), [], [], [], [], [], commands.slice(5, 12), commands.slice(0, 11), [], commands.slice(1), commands.slice(1)];
-  const plan = { stages: references.map((refs, i) => ({ ...stage('stage_' + i, i === 7 || i === 10 ? 'gate' : 'work',
-    i ? ['stage_' + (i - 1)] : []), commands: refs.map(command => command.id) })) };
-  plan.stages.push({ ...stage('other_gate', 'gate', ['stage_0']), commands: [] });
-  const frontier = get(decideNext(initial));
-  if (frontier.kind !== 'stage') throw new Error('Expected bootstrap planner');
-  expect(answerSchema(frontier.context).parse({ kind: 'plan', answer: { baseRevision: initial.plan.revision, plan } }).ok).toBe(true);
-  ports.attempt = async request => {
-    seen.push(request);
-    const tree = await f.tree();
-    return { ok: true, value: await answerReceipt({ address: request.address, before: tree, after: tree, ending: 'delivered',
-      closure: 'dead', audit: f.ref, evidence: [], usage: { state: 'unknown', raw: [] }, inputChars: 1 },
-      { kind: 'plan', answer: { baseRevision: request.plan.revision, plan } }) };
-  };
-  ports.command = async () => { throw new Error('An unadmitted frontier dispatched'); };
-  expect(get(await runWorkflow({ writer: f.execution, scope: f.scope, ports, abort: new AbortController().signal })))
-    .toMatchObject({ status: 'parked', reason: 'backstop' });
-  const p = await f.projection();
-  expect(p.revisions).toEqual(initial.revisions);
-  expect(p.attempts.map(receipt => receipt.ending)).toEqual(Array(4).fill('invalid_plan'));
-  expect(p.attempts.every(receipt => receipt.answerRef && receipt.evidence.length)).toBe(true);
-  for (const receipt of p.attempts) {
-    const evidence = await Promise.all(receipt.evidence.map(async ref => JSON.parse(Buffer.from(get(await readEvidence(f.journal, ref))).toString())));
-    expect(evidence).toContainEqual({ refusal: { ok: false, kind: 'invalid', detail:
-      'Graph requires one unique last delivery gate: last gates [stage_10, other_gate]; stages [' + [frontier.stage.id, ...plan.stages.map(stage => stage.id)].join(', ') + ']' } });
-    expect(receipt.answerRef).toEqual(p.received.find(raw => raw.address.attempt === receipt.address.attempt)!.answerRef);
+it('historical pending raw with an unresolved criterion map parks without inventing a zero score', async () => {
+  const {ports} = workflowFixture(f);
+  for (const id of ['work','gate']) {
+    const p = await f.projection(), next = get(decideNext(p));
+    if (next.kind !== 'stage') throw Error('Expected frontier');
+    const address = {run:f.location.run,stage:id,attempt:'Historical_'+id,invocation:1};
+    const invocation = {charge:'work' as const,address:{kind:'stage' as const,...address}};
+    await f.append(f.execution,[{type:'invocation_reserved',invocation}]);
+    let raw = get(await ports.attempt({address,invocation,stage:next.stage,role:f.configuration.roles[0],brief:f.brief,plan:p.plan,evidence:[],context:next.context}));
+    if (id === 'gate') raw = await answerReceipt(raw,{kind:'gate',answer:{outcome:'rejected_repairable',reason:'Unresolved historical map',criteria:{},findings:[],remainingWork:[]}});
+    await f.append(f.execution,[{type:'attempt_received',receipt:raw}]);
+    get(await settle(await f.projection(),raw,f.execution,f.scope));
   }
-  expect(p.stageStates.find(state => state.stage === 'planner')).toMatchObject({ state: 'pending', completed: false });
+  expect(await f.projection()).toMatchObject({status:'parked',conclusion:{reason:'recovery_unknown'},backstop:{gateSuffix:0,bestPassCount:null}});
 });
 it('safe work settles delivered before a later command gate without relations', async () => {
-  await resetFixture({ commands: [{ id: 'Check', argv: ['synthetic-check'], env: {}, inputs: [], required: false }] }, 'bootstrap');
-  const plan = { stages: [stage('work'), { ...stage('gate', 'gate', ['work']), purpose: 'gate' as const, commands: ['Check'] }] };
-  const plannerAddress = { run: 'Run', stage: 'planner', attempt: 'PlanAttempt', invocation: 1 };
-  await f.append(f.execution, [{ type: 'invocation_reserved', invocation: { charge: 'work', address: { kind: 'stage', ...plannerAddress } } }]);
-  const before = await f.tree();
-  const plannerReceipt = await answerReceipt({ address: plannerAddress, before, after: before, ending: 'delivered', closure: 'dead',
-    audit: f.ref, evidence: [], usage: { state: 'unknown', raw: [] }, inputChars: 1 },
-    { kind: 'plan', answer: { baseRevision: (await f.projection()).plan.revision, plan } });
-  const admitted = get(await settle(await f.projection(), plannerReceipt, f.execution, f.scope));
-  expect(admitted.receipt.ending).toBe('delivered');
-  expect(admitted.projection.plan.plan).toEqual({...plan,stages:[admitted.projection.revisions[0].plan.stages[0],...plan.stages]});
-  expect(admitted.projection.revisions).toHaveLength(2);
+  await resetFixture({ commands: [{ id: 'Check', argv: ['synthetic-check'], env: {}, inputs: [], required: true }] });
   const address = { run: 'Run', stage: 'work', attempt: 'WorkAttempt', invocation: 1 };
   await f.append(f.execution, [{ type: 'invocation_reserved', invocation: { charge: 'work', address: { kind: 'stage', ...address } } }]);
   const tree = await f.tree();
@@ -131,48 +99,6 @@ it('safe work settles delivered before a later command gate without relations', 
     state: 'settled', completed: true });
   expect(get(decideNext(result.projection))).toMatchObject({ kind: 'stage', stage: { id: 'gate' } });
   expect(result.projection.commands).toEqual([]);
-});
-
-it('safe gate acceptance settles once and advances to later command work', async () => {
-  await resetFixture({commands:[{id:'Check',argv:['inert-check'],env:{},inputs:[],required:false}]},{stages:[
-    stage('work'),{...stage('progress','gate',['work']),purpose:'gate',commands:[]},
-    {...stage('later','work',['progress']),commands:['Check']},{...stage('gate','gate',['later']),purpose:'gate',commands:[]}]});
-  const {ports,seen} = workflowFixture(f);
-  expect(get(await runWorkflow({writer:f.execution,scope:f.scope,ports,abort:new AbortController().signal})))
-    .toMatchObject({status:'complete'});
-  const p = await f.projection();
-  expect(seen.map(r=>r.stage.id)).toEqual(['work','progress','later','gate']);
-  expect(p.attempts.every(r=>r.ending==='delivered')).toBe(true);
-  expect(p.transitions).toHaveLength(2);
-});
-it('repair-planner revision can schedule commands without relations', async () => {
-  const gate = {...stage('gate','gate',['work']),purpose:'gate' as const,commands:[],repair:{stage:'planner',returnsTo:'gate'}};
-  await resetFixture({commands:[{id:'Check',argv:['inert-check'],env:{},inputs:[],required:false}]},
-    {stages:[stage('work'),gate,stage('planner','plan')]});
-  const {ports,seen} = workflowFixture(f), native = ports.attempt;
-  let rejected = false;
-  ports.attempt = async request => {
-    if (request.stage.purpose === 'plan') {
-      seen.push(request);
-      const tree = await f.tree();
-      return {ok:true,value:await answerReceipt({address:request.address,before:tree,after:tree,ending:'delivered',closure:'dead',
-        audit:f.ref,evidence:[],usage:{state:'unknown',raw:[]},inputChars:1},{kind:'plan',answer:{baseRevision:request.plan.revision,
-          plan:{stages:[{...stage('repair_work','work',['work']),commands:['Check']},{...gate,after:['work','repair_work']}]}}})};
-    }
-    const receipt = get(await native(request));
-    if (request.stage.id === 'gate' && !rejected) {
-      rejected = true;
-      return {ok:true,value:await answerReceipt(receipt,{kind:'gate',answer:{outcome:'rejected_repairable',reason:'Repair required',
-        criteria:{correct:{status:'fail',evidence:'Independent defect', briefQuote: 'Deliver reviewed work'}},findings:[],remainingWork:['Repair']}})};
-    }
-    return {ok:true,value:receipt};
-  };
-  const result = get(await runWorkflow({writer:f.execution,scope:f.scope,ports,abort:new AbortController().signal}));
-  const p = await f.projection();
-  expect(result.status).toBe('complete');
-  expect(p.revisions).toHaveLength(2);
-  expect(p.attempts.filter(r=>r.address.stage==='planner').map(r=>r.ending)).toEqual(['delivered']);
-  expect(seen.map(r=>r.stage.id)).toEqual(['work','gate','planner','repair_work','gate']);
 });
 
 it.each([false,true])('binds an accepted gate to the supplied history even with zero commands: stale=%s',async stale=>{
@@ -212,49 +138,16 @@ it.each(['provider_unknown','closure_unknown'] as const)('explicit continuation 
   expect(seen.map(request=>request.stage.id)).toEqual(['work','work','gate']);
 });
 
-it('reconciled unknown raw stays history while a fresh author and gate complete', async () => {
-  const address={run:'Run',stage:'work',attempt:'Interrupted',invocation:1};
-  const before=await f.tree();
-  const raw=await answerReceipt({address,before,after:before,ending:'delivered',closure:'unknown',audit:f.ref,
-    evidence:[],usage:{state:'unknown',raw:[]},inputChars:1},
-    {kind:'work',answer:{status:'delivered',summary:'Unconfirmed native bytes',caveats:[],remainingWork:[],blocks:null}});
-  await f.append(f.execution,[{type:'invocation_reserved',invocation:{charge:'work',address:{kind:'stage',...address}}},
-    {type:'attempt_received',receipt:raw}]);
-  await f.append(f.control,[{type:'owner_closed',owner:f.owner},{type:'accounting_interrupted'}]);
-  const current=await f.projection();
-  await f.append(f.control,[{type:'control_intent',intent:{id:'Continue',kind:'resume',run:'Run',unit:f.launch.unit,expectedCursor:current.cursor}}]);
-  const {ports,seen}=workflowFixture(f);
-  expect(get(await runWorkflow({writer:f.execution,scope:f.scope,ports,abort:new AbortController().signal}))).toMatchObject({status:'complete'});
-  const after=await f.projection();
-  expect(after.attempts[0]).toEqual(raw);
-  expect(after.received[0]).toEqual(raw);
-  expect(after.checkpoints.some(cp=>cp.address.attempt==='Interrupted')).toBe(false);
-  expect(after.stageStates.find(stage=>stage.stage==='work')?.completed).toBe(true);
-  expect(seen.map(request=>request.stage.id)).toEqual(['work','gate']);
-});
 
-// Publication is decided only in the final gate command phase, so only it asks for a base run: a required command listed on an
-// earlier stage is dispatched there as a plain command.
-it('asks for a base run only in the final gate command phase', async () => {
-  await resetFixture({commands:[{id:'Check',argv:['inert-check'],env:{},inputs:[],required:true}]},{stages:[
-    stage('work'),{...stage('later','work',['work']),commands:['Check']},{...stage('gate','gate',['later']),purpose:'gate',commands:[]}]});
-  const {ports} = workflowFixture(f), native = ports.command, asked: Array<[string, boolean | undefined]> = [];
-  ports.command = async request => { const at = request.reservation.invocation.address;
-    asked.push([at.kind === 'stage' ? at.stage : at.kind, request.againstBase]); return native(request); };
-  get(await runWorkflow({writer:f.execution,scope:f.scope,ports,abort:new AbortController().signal})); // the fixture's receipts need not satisfy the gate
-  expect(asked[0]).toEqual(['later', undefined]);
-  expect(asked.slice(1).length).toBeGreaterThan(0);
-  expect(asked.slice(1).every(([stageId, base]) => stageId === 'gate' && base === true)).toBe(true);
-});
 
 // These are pre-quote-contract journal facts, not newly submitted answers.
 it.each([
   ['accepted', 'criterion_unmet'], ['accepted', 'regression'], ['accepted_blocked', 'fail'],
-].flatMap(([outcome, item]) => [false, true].flatMap(final => [false, true].map(applied => ({outcome, item, final, applied})))))
+].flatMap(([outcome, item]) => [true].flatMap(final => [false, true].map(applied => ({outcome, item, final, applied})))))
 ('routes historical authenticated $outcome with $item after upgrade: final=$final applied=$applied', async ({outcome, item, final, applied}) => {
-  await resetFixture({allowBlocked:true}, {stages: final ? [stage('gate','gate')] : [
-    stage('progress','gate'), stage('later','work',['progress']), stage('gate','gate',['later'])]});
-  const id = final ? 'gate' : 'progress';
+  await resetFixture({allowBlocked:true});
+  await f.append(f.execution,[{type:'stage_settled',stage:'work',state:'settled',evidence:[]}]);
+  const id = 'gate';
   const address = {run:'Run',stage:id,attempt:'Historical',invocation:1};
   const historical = JSON.parse(JSON.stringify({kind:'gate',answer:{outcome,reason:'Valid under the previous contract',
     criteria:{correct:{status:item === 'fail' ? 'fail' : 'pass',evidence:'Historical evidence'}},
@@ -283,51 +176,71 @@ it.each([
   expect((await f.projection()).attempts.find(item=>item.address.attempt === 'Historical')?.answer).toEqual(historical);
 });
 
-it('settlement checks engine-owned brief quotes and admits a corrected answer', async () => {
-  await resetFixture({title:'A reviewed delivery',body:'Reject trailing input.'});
+it.each(['rejected_irreparable','rejected_repairable'] as const)('corrects a refused quote only after its exact reason reaches the actual next input: %s', async outcome => {
+  await f.close();
+  f = await stateFixture({title:'A reviewed delivery',body:'Reject trailing input.'});
+  Object.assign(f.launch.setup,{tree:await f.tree()});
+  await f.admit();
+  evidenceBytes().set(f.brief.bytes.path,evidenceBytes().get('authored/'+f.brief.digest)!);
+  const config = join(f.root,'feedback-config');
+  await mkdir(join(config,'roles'),{recursive:true});
+  await writeFile(join(config,'roles','gate.md'),'Judge the brief.');
+  vi.spyOn(content,'changeSince').mockResolvedValue({ok:true,value:{patch:'change.patch',stat:'',otherRoots:[],unpatched:0,baseCommand:'true'}});
   const {ports,seen} = workflowFixture(f), native = ports.attempt;
-  let visits = 0;
-  ports.attempt = async request => {
+  ports.attempt = async (request: AttemptRequest) => {
     const receipt = get(await native(request));
-    if (request.stage.purpose !== 'gate') return {ok:true,value:receipt};
-    expect(request.context.briefTexts).toEqual(['Reject trailing input.','A reviewed delivery','Deliver reviewed work']);
-    const briefQuote = ++visits === 1 ? 'Invented requirement.' : 'Reject  trailing\ninput.';
-    return {ok:true,value:await answerReceipt(receipt,{kind:'gate',answer:{outcome:'rejected_irreparable',reason:'Cannot repair',
-      criteria:{correct:{status:'fail',evidence:'Independent observation',briefQuote}},findings:[],remainingWork:[]}})};
+    if (request.stage.purpose !== 'gate' || await readFile(join(f.project,'delivery'),'utf8') === 'repair') return {ok:true,value:receipt};
+    const input = get(await composeInput(request,answerSchema(request.context),f.scope,config,receipt.before));
+    const text = Buffer.from(get(await readEvidence(f.journal,input.input))).toString();
+    const briefQuote = text.includes('briefQuote must occur verbatim in the brief (whitespace normalised).')
+      ? 'Reject  trailing\ninput.' : 'Invented requirement.';
+    return {ok:true,value:await answerReceipt(receipt,{kind:'gate',answer:{outcome,reason:'Trailing input needs repair',
+      criteria:{correct:{status:'fail',evidence:'Independent observation',briefQuote}},findings:[],remainingWork:['Reject trailing input']}})};
   };
   expect(get(await runWorkflow({writer:f.execution,scope:f.scope,ports,abort:new AbortController().signal})))
-    .toMatchObject({status:'failed',reason:'gate_irreparable'});
-  expect(seen.map(request=>request.stage.id)).toEqual(['work','gate','gate']);
+    .toMatchObject(outcome === 'rejected_irreparable' ? {status:'failed',reason:'gate_irreparable'} : {status:'complete',reason:'completed'});
+  expect(seen.map(request=>request.stage.id)).toEqual(outcome === 'rejected_irreparable'
+    ? ['work','gate','gate'] : ['work','gate','gate','repair','gate']);
   const p = await f.projection(), invalid = p.attempts.find(receipt=>receipt.ending === 'invalid_answer')!;
   expect(invalid.answer).toBeUndefined();
-  const diagnostics = await Promise.all(invalid.evidence.map(async ref=>Buffer.from(get(await readEvidence(f.journal,ref))).toString()));
-  expect(diagnostics.some(text=>text.includes('briefQuote must occur verbatim in the brief'))).toBe(true);
   expect(seen[2].evidence).toEqual(expect.arrayContaining(invalid.evidence));
-  expect(p.attempts.at(-1)).toMatchObject({ending:'delivered',answer:{kind:'gate',answer:{
-    outcome:'rejected_irreparable',criteria:{correct:{briefQuote:'Reject  trailing\ninput.'}}}}});
+  expect(p.attempts[2]).toMatchObject({ending:'delivered',answer:{kind:'gate',answer:{
+    outcome,criteria:{correct:{briefQuote:'Reject  trailing\ninput.'}}}}});
+  if (outcome === 'rejected_repairable') expect(p.transitions.map(item=>item.outcome)).toEqual(['rejected_repairable','accepted']);
 });
 
-it.each(['accepted', 'rejected_repairable'] as const)
-('dispatches repair after a refused %s is corrected to rejected_repairable', async initialOutcome => {
-  await resetFixture({body:'Reject trailing input.'});
-  const {ports,seen} = workflowFixture(f), native = ports.attempt;
-  let visits = 0;
-  ports.attempt = async request => {
-    const receipt = get(await native(request));
-    if (request.stage.purpose !== 'gate' || ++visits > 2) return {ok:true,value:receipt};
-    return {ok:true,value:await answerReceipt(receipt,{kind:'gate',answer:{
-      outcome:visits === 1 ? initialOutcome : 'rejected_repairable', reason:'Trailing input needs repair',
-      criteria:{correct:{status:'fail',evidence:'Trailing input was accepted',
-        briefQuote:visits === 1 && initialOutcome === 'rejected_repairable' ? 'Invented requirement.' : 'Reject trailing input.'}},
-      findings:[],remainingWork:['Reject trailing input']}})};
+it('reruns a command when its current mutable input changes outside the checkpoint tree', async () => {
+  const old = putAuthored(Buffer.from('old input')), changed = putAuthored(Buffer.from('changed input'));
+  const tree = putAuthored(Buffer.from('authored generation')).sha256;
+  vi.spyOn(content,'captureTree').mockResolvedValue({ok:true,value:tree});
+  await resetFixture({inputs:[{id:'Mutable',path:'mutable',kind:'file',frozen:false}],
+    commands:[{id:'Check',argv:['inert'],env:{},inputs:['Mutable'],required:true}]}, {stages:[
+      {...stage('work'),commands:['Check']},{...stage('gate','gate',['work']),repair:{stage:'repair',returnsTo:'gate'}},stage('repair')]});
+  let current = old;
+  vi.spyOn(content,'hashInputs').mockImplementation(async () => ({ok:true,value:[current]}));
+  vi.spyOn(content,'settleFrozenInputs').mockResolvedValue({ok:true,value:{state:'unchanged',inputs:[old],evidence:[]}});
+  const capture = content.captureCheckpoint;
+  vi.spyOn(content,'captureCheckpoint').mockImplementation(async (...args) => {
+    const cp = get(await capture(...args));
+    return {ok:true,value:{...cp,tree,inputHashes:[old]}};
+  });
+  const {ports} = workflowFixture(f), publish = ports.publishStatus;
+  ports.publishStatus = async (...args) => {
+    if ((await f.projection()).attempts.some(receipt => receipt.address.stage === 'work')) current = changed;
+    return publish(...args);
   };
-  const result = get(await runWorkflow({writer:f.execution,scope:f.scope,ports,abort:new AbortController().signal}));
-  expect(seen.map(request=>request.stage.id)).toEqual(['work','gate','gate','repair','gate']);
-  expect(result).toMatchObject({status:'complete',reason:'completed'});
-  expect(seen[2].address).toEqual({...seen[1].address,invocation:seen[1].address.invocation + 1});
-  const p = await f.projection();
-  expect(p.attempts.map(receipt=>receipt.ending)).toEqual(['delivered','invalid_answer','delivered','delivered','delivered']);
-  expect(p.attempts[2].answer).toMatchObject({kind:'gate',answer:{outcome:'rejected_repairable'}});
-  expect(p.transitions).toEqual(expect.arrayContaining([expect.objectContaining({stage:'gate',
-    attempt:seen[2].address.attempt,outcome:'rejected_repairable',next:'repair'})]));
+  get(await runWorkflow({writer:f.execution,scope:f.scope,ports,abort:new AbortController().signal}));
+  expect((await f.projection()).commands.map(receipt => receipt.key.inputHashes)).toEqual([[old.sha256],[changed.sha256]]);
+});
+
+it('runs required commands only and supplies the gate with the still-declared optional command', async () => {
+  const commands = ['Verify','Optional'].map(id => ({id,argv:['inert'],env:{},inputs:[],required:id === 'Verify'}));
+  const graph = fixedPlan({...f.brief.declaration,commands});
+  await resetFixture({commands},{stages:graph.stages.map(stage=>({...stage,role:'author'}))});
+  const {ports,seen} = workflowFixture(f);
+  get(await runWorkflow({writer:f.execution,scope:f.scope,ports,abort:new AbortController().signal}));
+  const gate = seen.find(request=>request.stage.purpose === 'gate')!;
+  expect(gate.stage.commands).toEqual(['Verify']);
+  expect(gate.brief.declaration.commands.map(command=>[command.id,command.required])).toEqual([['Verify',true],['Optional',false]]);
+  expect([...new Set((await f.projection()).commands.map(receipt=>receipt.command))]).toEqual(['Verify']);
 });

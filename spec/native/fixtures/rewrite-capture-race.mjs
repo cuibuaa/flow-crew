@@ -3,7 +3,7 @@ import { writeFileSync, utimesSync, statSync, unlinkSync, mkdirSync } from 'node
 import { createInterface } from 'node:readline';
 import { captureTree, hashInputs } from '../../../dist-rewrite/records/content.js';
 import { runDeclaredCommand } from '../../../dist-rewrite/exec/command.js';
-import { recorderFactory } from '../../../dist-rewrite/ops/main.js';
+import { recorderFactory } from '../../../dist-rewrite/ops/ports.js';
 const cp = createRequire(import.meta.url)('node:child_process');
 
 // The Python observer waits after write-tree and before validating stamps. The writer

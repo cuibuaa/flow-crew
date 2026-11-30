@@ -43,8 +43,6 @@ export function interpretAuthority(brief: Brief,
       return { ok: false, kind: 'invalid',
         detail: `Output parent ${parent.path}: non-directory parent` };
   }
-  if (runtime.environment && ['GIT_DIR', 'GIT_WORK_TREE', 'GIT_COMMON_DIR', 'GIT_INDEX_FILE'].some(key => key in runtime.environment!))
-    return { ok: false, kind: 'invalid', detail: 'Private Git environment conflicts with the supplied model environment' };
   const external = outputs.filter(output => output.write === 'exact').map(output => output.absolute);
   const resources: RunAuthority['resources'] = [
     ...unique([runtime.project, ...external]).map(path => ({ path, access: 'exclusive-write' as const })),

@@ -2,7 +2,7 @@
 name: ship
 description: Turn the current conversation into a self-contained FlowCrew brief, prepare a run, get explicit confirmation, and start that run. Use when the user asks to hand off or ship work to FlowCrew.
 ---
-<!-- flowcrew-skill-revision: 75 -->
+<!-- flowcrew-skill-revision: 76 -->
 
 # Ship a conversation to FlowCrew
 
@@ -22,11 +22,9 @@ Carry useful prior evidence into declared inputs: project files are under the st
 `work/<run-id>/project/` before land, then declared outputs under
 `deliveries/<run-id>/project/`. Explain unknown state.
 
-Save the brief outside the project in its own task folder, for example
-`<briefs-dir>/<task>/brief.md`. Use the user's existing brief location when known; otherwise
-ask where they keep briefs. Keep revisions under new filenames in the same folder.
-Setup copies everything except `.git`, including ignored files, so an in-project brief
-would be visible alongside other tasks' briefs and could be published if tracked.
+Write the brief for the [fixed workflow](../guide/brief-contract.md). See [runtime pin and restart](../guide/operations.md#runtime-pin-and-restart) for upgrade compatibility.
+
+Save the brief using the [brief location convention](../guide/getting-started.md#prepare-a-run). Use the user's existing brief location when known; otherwise ask where they keep briefs. See [preparation](../guide/operations.md#preparation-and-command-evidence) for copied bytes and source Git handling.
 Use the [brief contract](../guide/brief-contract.md), including its authoring principles,
 research guidance when applicable, and evidence policy.
 
@@ -68,7 +66,7 @@ For requester binding see [session integration](../guide/session-push.md).
 
 [CLI controls](../guide/cli.md#read-and-steer) cover status, guidance, cancel and resume;
 [operations](../guide/operations.md#inspect-guide-and-stop) covers guidance delivery,
-replacement plans and recovery after restart.
+and [restart](../guide/operations.md#runtime-pin-and-restart) covers recovery. To change the workflow, prepare a new run with retained outputs declared as inputs.
 
 ## Human wrap-up
 
@@ -76,16 +74,9 @@ Judge each criterion and limitation against the deliverables, command evidence a
 reviews (`flowcrew status <run-id>`, including `stages[].summary`). A status label, model
 summary or zero CLI exit alone does not establish acceptance.
 
-If the user accepts a criterion as unmet, cancel the run instead of sending guidance:
-guidance cannot change frozen criteria. On the first land, record each accepted unmet
-criterion and the user's reason, for example
-`flowcrew land <run-id> --accept-unmet 'C3=Accept plateau at 0.842'` (repeat the option for
-more criteria). The delivery keeps the latest gate evidence and the human's decision;
-the run status stays as recorded. Acceptance records cannot be added after delivery.
+If the user accepts a criterion as unmet, follow the [human acceptance procedure](../guide/operations.md#preserve-and-reclaim), recording only the criteria and reasons the user approved.
 
 Land deletes raw evidence, including stored brief bytes, so preserve anything still needed
 beyond declared outputs first. Once the result is independently accepted and deletion is
 authorized (terminal status alone does not authorize it), run `flowcrew land <run-id>`.
-[Preservation](../guide/operations.md#preserve-and-reclaim) describes the archive and
-`changes.patch`: apply it from the source project with `git apply`, and use the full archive
-for changes Git cannot represent. Land does not merge into the source project.
+For delivery contents, patch selection and applying results, see [preservation](../guide/operations.md#preserve-and-reclaim).

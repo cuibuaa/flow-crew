@@ -43,7 +43,7 @@ it('a transient live stdout read failure is logged and retried at the unadvanced
   observation.mode = 'transient';
   const chunks: Buffer[] = [];
   try {
-    const result = known(await launchInvocation({}, { argv: [process.execPath, '-e',
+    const result = known(await launchInvocation({ argv: [process.execPath, '-e',
       "process.stdout.write('first\\n');setTimeout(()=>process.stdout.write('second\\n'),500);setTimeout(()=>{},800)"],
       cwd: f.work, env: {} }, f.ports, new AbortController().signal, { onStdout: bytes => chunks.push(Buffer.from(bytes)) }));
     expect(observation.injected).toBe(true);
@@ -62,7 +62,7 @@ it('a final authoritative stdout read failure still fails the invocation', async
   f.ports.contain = async owner => ({ ...owner, containment: { kind: 'marker', marker: owner.authority } });
   observation.mode = 'final';
   try {
-    expect(await launchInvocation({}, { argv: [process.execPath, '-e', "process.stdout.write('tail')"],
+    expect(await launchInvocation({ argv: [process.execPath, '-e', "process.stdout.write('tail')"],
       cwd: f.work, env: {} }, f.ports, new AbortController().signal, { onStdout: () => {} }))
       .toMatchObject({ ok: false, kind: 'unknown', detail: expect.stringContaining('Injected stdout read failure') });
     expect(observation.injected).toBe(true);
@@ -84,7 +84,7 @@ it('native exit closes stdin directly before retaining streams even when no resu
   const record = f.ports.recordProcess;
   f.ports.recordProcess = async payload => { if (payload.type === 'ownership') ownerPid = payload.owner.pid; return record(payload); };
   try {
-    expect(known(await launchInvocation({}, { argv: [process.execPath, '-e', 'process.exitCode=7'],
+    expect(known(await launchInvocation({ argv: [process.execPath, '-e', 'process.exitCode=7'],
       cwd: f.work, env: {} }, f.ports, new AbortController().signal, { onReady })))
       .toMatchObject({ state: 'closed', exit: 7 });
     expect(onReady).toHaveBeenCalledOnce();

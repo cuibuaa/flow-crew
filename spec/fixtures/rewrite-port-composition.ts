@@ -58,7 +58,7 @@ function closedAddresses(run: RunLocation['run'], attempt: {
   // @ts-expect-error Non-stage sites cannot smuggle stage provenance.
   const fakeStage: InvocationSite = { kind: 'setup', run, stage: 'baseline' };
   // @ts-expect-error The durable invocation has the same restriction as the request.
-  const invalidLease: Invocation = { charge: 'plan', address: final };
+  const invalidLease: Invocation = { charge: 'work', address: final };
   return { valid, invalidModel, extraSite, missingInvocation, fakeStage, invalidLease };
 }
 function forbidPrematureBinding(bound: ProcessPorts, context: SetupContext, request: SetupRequest) {

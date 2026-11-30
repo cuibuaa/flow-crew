@@ -3,7 +3,7 @@ set -eu
 cd "$(nice -n 19 dirname "$0")/.."
 
 # Preserve caller ownership and affinity; no login account or ambient state.
-fixture=$(nice -n 19 mktemp -d /tmp/flowcrew-isolation.XXXXXX)
+fixture=$(nice -n 19 mktemp -d "${TMPDIR:-/tmp}/flowcrew-isolation.XXXXXX")
 trap 'nice -n 19 rm -rf "$fixture"' EXIT
 passwd_file="$fixture/passwd"
 nice -n 19 touch "$passwd_file"
@@ -21,6 +21,7 @@ nice -n 19 docker run --rm \
   --user "$(nice -n 19 id -u):$(nice -n 19 id -g)" \
   --network none \
   --tmpfs /tmp/flowcrew-home:rw,nosuid,nodev \
+  --env TMPDIR="${TMPDIR:-/tmp}" \
   --env HOME=/tmp/flowcrew-home \
   --env PATH=/usr/local/bin:/usr/bin:/bin \
   --workdir /workspace \
@@ -28,6 +29,7 @@ nice -n 19 docker run --rm \
   --mount "type=bind,source=$passwd_file,target=/etc/passwd,readonly" \
   node:22.22.2-bookworm \
   nice -n 19 sh -ceu '
+    nice -n 19 mkdir -p "$TMPDIR"
     nice -n 19 test ! -e "$HOME/.fc"
     ! nice -n 19 sh -c "command -v codex"
     ! nice -n 19 sh -c "command -v claude"

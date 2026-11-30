@@ -1,3 +1,4 @@
+import { wait } from './fixtures/rewrite-host.js';
 import { readFile, readdir, open, stat, access } from 'node:fs/promises';
 import { afterEach, expect, it, vi } from 'vitest';
 import { closeOperation, endOperation, identity, probeOwner, stopRun, scanMarker, GROUP_DRAIN_MS, CLOSURE_RUNAWAY_MS } from '../dist-rewrite/host/process.js';
@@ -49,7 +50,7 @@ it('one closure owner waits through unavailable post-signal observations for ESR
   const kill = vi.fn().mockReturnValueOnce(true).mockReturnValueOnce(true)
     .mockImplementationOnce(unavailable).mockReturnValueOnce(true).mockImplementationOnce(empty);
   vi.stubGlobal('process', Object.create(process, { platform: { value: 'linux' }, kill: { value: kill } }));
-  vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+  vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'performance'] });
   const closing = endOperation(owner);
   await vi.runAllTimersAsync();
   expect(await closing).toEqual({ ok: true, value: 'dead' });
@@ -57,8 +58,29 @@ it('one closure owner waits through unavailable post-signal observations for ESR
   // EPERM before authentication never authorizes a signal or retirement.
   vi.mocked(readdir).mockResolvedValue([]);
   kill.mockImplementation(unavailable);
-  expect(await endOperation(owner)).toMatchObject({ ok: false, kind: 'unknown' });
-  expect(kill.mock.calls.slice(5)).toEqual([[-42, 0]]);
+  const persistent = endOperation(owner);
+  await vi.advanceTimersByTimeAsync(GROUP_DRAIN_MS + 10);
+  expect(await persistent).toMatchObject({ ok: false, kind: 'unknown' });
+  expect(kill.mock.calls.slice(5).every(call => call[0] === -42 && call[1] === 0)).toBe(true);
+});
+
+it('EPERM before any signal without foreign evidence closes at ESRCH without SIGKILL', async () => {
+  const owner = { pid: 42, group: 42, start: 'birth', boot: 'boot', authority: 'recorded' };
+  vi.mocked(readFile).mockImplementation(async path => {
+    if (String(path).endsWith('/boot_id')) return 'boot';
+    throw Object.assign(Error('Exited'), { code: 'ENOENT' });
+  });
+  vi.mocked(readdir).mockResolvedValue([]);
+  const unavailable = () => { throw Object.assign(Error('Unavailable'), { code: 'EPERM' }); };
+  const kill = vi.fn().mockImplementationOnce(unavailable).mockImplementationOnce(unavailable)
+    .mockImplementation(() => { throw Object.assign(Error('Empty'), { code: 'ESRCH' }); });
+  vi.stubGlobal('process', Object.create(process, { platform: { value: 'linux' }, kill: { value: kill } }));
+  vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'performance'] });
+  const closing = closeOperation(owner);
+  await vi.runAllTimersAsync();
+  expect({ result: await closing, calls: kill.mock.calls }).toEqual({
+    result: { ok: true, value: 'dead' }, calls: [[-42, 0], [-42, 0], [-42, 0]],
+  });
 });
 
 it('persistent EPERM after authenticated SIGKILL returns typed unconfirmed closure at the one backstop', async () => {
@@ -175,7 +197,7 @@ it.each([
   ['unbound authority', { authority: '' }, false, 'invalid'],
   ['stale birth', { start: 'old-birth' }, false, 'unknown'],
   ['reused PGID', { group: 43 }, false, 'unknown'],
-  ['EPERM', {}, true, 'unknown'],
+  ['EPERM', { start: 'old-birth' }, true, 'unknown'],
 ] as const)('refuses %s without signalling a foreign group', async (_name, change, denied, kind) => {
   const owner = { pid: 42, group: 42, start: 'birth', boot: 'boot', authority: 'recorded', ...change };
   const fields = Array<string>(20).fill('0'); fields[2] = '42'; fields[19] = 'birth';
@@ -323,4 +345,20 @@ it('marker closure observes the group again after the marker pass instead of rep
   const closing=closeOperation(owner); await vi.advanceTimersByTimeAsync(GROUP_DRAIN_MS+10);
   expect(await closing).toMatchObject({ok:true,value:'dead',guarantee:'marker'});
   expect(kill.mock.calls.filter(call=>call[1]==='SIGKILL')).toEqual([[77,'SIGKILL']]);
+});
+
+it.each([
+  {ok:false,kind:'unavailable',detail:'Declared launch refused'},
+  {ok:true,value:{state:'not_started',exit:null,signal:null}}
+])('wait consumes a completed supervisor result without waiting for readiness: %j', async outcome => {
+  await expect(wait(async () => false,async () => outcome)).rejects.toThrow(JSON.stringify(outcome));
+});
+
+it('wait preserves a rejected launch Error message and structured cause', async () => {
+  const cause = {ok:false,kind:'unavailable',detail:'Declared launch refused'};
+  const outcome = Error('Launch refused before workload', {cause});
+  const result = wait(async () => false, Promise.reject(outcome));
+  await expect(result).rejects.toThrow('Launch refused before workload');
+  await expect(result).rejects.toThrow(JSON.stringify(cause));
+  await expect(result).rejects.toHaveProperty('cause',outcome);
 });

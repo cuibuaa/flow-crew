@@ -27,10 +27,9 @@ vi.mock('../dist-rewrite/records/state.js', async original => ({
 }));
 vi.mock('../dist-rewrite/core/loop.js', () => ({runWorkflow:vi.fn()}));
 
-const entries = ['resume','unit','land','guide','status'] as const;
+const entries = ['unit','land','guide','status'] as const;
 afterEach(() => vi.clearAllMocks());
-it.each(entries.flatMap(entry => (['dead','live'] as const).map(activation => ({entry,activation}))))(
-  '$entry with $activation activation accounting', async ({entry,activation}) => {
+it.each(entries)('%s delegates dead activation accounting', async entry => {
   for (const key of ['observeRun','startRun','stopRun','probeOwner','endOperation'] as const) vi.spyOn(host,key);
   const f = await sqlFixture();
   try {
@@ -40,25 +39,18 @@ it.each(entries.flatMap(entry => (['dead','live'] as const).map(activation => ({
     const reservation = {key:{tree:'a'.repeat(64),declaration:'b'.repeat(64),inputHashes:[],context:'c'.repeat(64)},identity:'Check',invocation,state:'reserved' as const};
     await f.append(f.execution,[{type:'active_time_opened',interval},
       {type:'stage_settled',stage:'work',state:'running',evidence:[]},
-      ...(activation === 'dead' ? [{type:'invocation_reserved' as const,invocation},{type:'command_reserved' as const,reservation}] : [])]);
+      {type:'invocation_reserved',invocation},{type:'command_reserved',reservation}]);
     if (entry === 'land') await f.append(f.execution,[{type:'checkpoint',checkpoint:{
       id:'Delivery',address:{run:'Run',stage:'work',attempt:'Prior',invocation:1},parent:null,state:'safe',
       manifest:putAuthored(Buffer.from('checkpoint')),tree:'a'.repeat(64),brief:f.brief.digest,inputHashes:[],evidence:[]}}]);
     if (entry === 'land') await f.append(f.execution,[{type:'lifecycle',conclusion:{status:'failed',reason:'attempt_failed',detail:'Retained final run'}}]);
-    if (activation === 'dead') await f.append(f.control,[{type:'owner_closed',owner:f.owner}]);
-    else expect(await records.appendEvents(f.control,null,[{type:'accounting_interrupted'}])).toMatchObject({ok:false,kind:'unknown'});
+    await f.append(f.control,[{type:'owner_closed',owner:f.owner}]);
     await f.releaseClaims();
     vi.mocked(host.endOperation).mockClear();
-    const observation = {unit:f.launch.unit,state:activation === 'dead' ? 'inactive' as const : 'active' as const,
-      owner:activation === 'dead' ? null : f.owner,evidence:[],detail:'authored activation observation'};
+    const observation = {unit:f.launch.unit,state:'inactive' as const,owner:null,evidence:[],detail:'authored activation observation'};
     vi.mocked(host.observeRun).mockResolvedValue({ok:true,value:observation});
-    vi.mocked(host.startRun).mockResolvedValue({ok:true,value:{...observation,state:'active'}});
-    let ownerLive = activation === 'live';
-    vi.mocked(host.stopRun).mockImplementation(async () => {
-      ownerLive = false;
-      return {ok:true,value:{...observation,state:'inactive'}};
-    });
-    vi.mocked(host.probeOwner).mockImplementation(async owner => owner.authority === f.owner.authority && !ownerLive ? 'dead' : 'live');
+    vi.mocked(host.stopRun).mockResolvedValue({ok:true,value:observation});
+    vi.mocked(host.probeOwner).mockImplementation(async owner => owner.authority === f.owner.authority ? 'dead' : 'live');
     const services = {configuration:{...f.configuration},
       unitContext:f.unitContext,configRoot:join(f.location.storeRoot,'runtime','config'),privateEnvironment:{},
       process:() => ({}),workflowPorts:vi.fn(() => ({}))} as unknown as RunServices;
@@ -74,35 +66,27 @@ it.each(entries.flatMap(entry => (['dead','live'] as const).map(activation => ({
       const status = get(await refreshRunStatus(f.location,new Date().toISOString()));
       expect(status).toMatchObject({status:'unknown',journalStatus:'running'});
       expect(status.stopReason).toBeNull();
-      if (activation === 'dead') expect(status.attention?.obligations).toContainEqual(
+      expect(status.attention?.obligations).toContainEqual(
         expect.objectContaining({kind:'accounting-unsettled'}));
       expect(status.attention?.obligations?.some(o => o.kind !== 'accounting-unsettled') ?? false).toBe(false);
       expect(await f.projection()).toEqual(before);
     } else if (entry === 'unit') {
       const result = await runUnitEntry(f.location,f.launch.unit,services,new AbortController().signal);
-      if (activation === 'dead') expect(result).toMatchObject({ok:true,value:{status:'complete'}});
-      else expect(result).toMatchObject({ok:false,kind:'conflict'});
+      expect(result).toMatchObject({ok:true,value:{status:'complete'}});
     } else if (entry === 'land') {
       const result = await land(f.location,services.process,f.unitContext);
       expect(result).toMatchObject({ok:true,value:{state:'reclaimed'}});
     } else {
       const result = await operateRun({location:f.location,intent:{id:'Entry',kind:entry,run:'Run',unit:f.launch.unit,expectedCursor:before.cursor,
-        ...(entry === 'guide' ? {intervention:{kind:'guide' as const,address:{run:'Run',stage:'work',attempt:'Prior',invocation:1},content:putAuthored(Buffer.from('guidance')),
-          replacement:{baseRevision:'Revision',plan:f.plan}}} : {})}} as Parameters<typeof operateRun>[0],services);
+        ...(entry === 'guide' ? {intervention:{kind:'guide' as const,address:{run:'Run',stage:'work',attempt:'Prior',invocation:1},content:putAuthored(Buffer.from('guidance'))}} : {})}} as Parameters<typeof operateRun>[0],services);
       expect(result).toMatchObject({ok:true,value:{state:'acknowledged'}});
-      if (entry === 'resume') expect(host.startRun).toHaveBeenCalledTimes(activation === 'dead' ? 1 : 0);
     }
     const after = await f.projection();
-    if (entry !== 'status' && (activation === 'dead' || entry === 'land')) {
+    expect(after.commands).toEqual(before.commands);
+    if (entry !== 'status') {
       expect(after.intervals.find(i => i.id === 'Prior')).toMatchObject({spentMs:null,closed:'unmeasured'});
-      if (activation === 'dead') expect(after.reservations[0]).toMatchObject({state:'closed-unmeasured'});
+      expect(after.reservations[0]).toMatchObject({state:'closed-unmeasured'});
       expect(after.obligations).toEqual([]);
-    }
-    if (activation === 'live' && entry !== 'land') {
-      expect(after.intervals).toEqual(before.intervals);
-      expect(after.obligations).toEqual([]);
-      expect(after.status).toBe(before.status);
-      expect(host.endOperation).not.toHaveBeenCalledWith(f.owner);
     }
   } finally { await f.close(); }
 });

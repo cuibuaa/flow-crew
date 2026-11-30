@@ -107,7 +107,7 @@ it.each(['accepted','accepted_blocked'] as const)('first effective %s completes 
 });
 
 it.each([
-  ['delivered',0],['invalid_answer',1],['invalid_plan',1],['work_failed',1],['technical_failure',1],
+  ['delivered',0],['invalid_answer',1],['work_failed',1],['technical_failure',1],
   ['auth',0],['refused',0],['input_too_large',0],['quota',0],['duration',0],['cancelled',0],
   ['isolation_failure',1],['closure_unknown',0],['provider_unknown',0]
 ] as const)('classifies C2 failure contribution for %s', (ending,failureSuffix) => {
@@ -118,14 +118,22 @@ it.each([
 });
 
 it.each([
-  ['work',false,true,0],['work',true,false,3],['plan',false,true,0],['plan',true,false,3]
+  ['work',false,true,0],['work',true,false,3]
 ] as const)('allocates %s first completion from the obligation completed=%s', (purpose,completed,expectedCompletion,failureSuffix) => {
   const p = {...coreProjection(),backstop:{...initialBackstop(),gateSuffix:2,failureSuffix:3,bestPassCount:4}};
   const stage = {stage:'Step',obligation:'Revision:shared',state:'settled' as const,completed};
   const receipt: AttemptReceipt = {...gateReceipt('delivered','accepted'),address:{run:'Run',stage:'Step',attempt:'NextVisit',invocation:1},
-    answer:purpose==='plan'?{kind:'plan',answer:{baseRevision:p.plan.revision,plan:p.plan.plan}}:{kind:'work',answer:{
+    answer:{kind:'work',answer:{
       status:'delivered',summary:'Usable work',caveats:[],remainingWork:[],blocks:null}}};
   expect(outcomeFacts(p,receipt,stage,true)).toEqual([{type:'outcome_settled',address:receipt.address,obligation:'Revision:shared',
     completed:expectedCompletion,backstop:{...initialBackstop(),gateSuffix:2,failureSuffix,bestPassCount:4,
       settlement:JSON.stringify(receipt.address),obligation:'Revision:shared'}}]);
+});
+
+it('a completed gate obligation cannot clear later failures through another pass', async () => {
+  const p = coreProjection(true), receipt = p.attempts.at(-1)!, stage = p.stageStates.find(s => s.stage === receipt.address.stage)!;
+  expect(stage.completed).toBe(true);
+  const current = { ...p, backstop: { ...p.backstop, failureSuffix: 3 } };
+  const facts = outcomeFacts(current, receipt, stage, true);
+  expect(facts[0]).toMatchObject({ type: 'outcome_settled', completed: false, backstop: { failureSuffix: 3 } });
 });

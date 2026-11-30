@@ -1,13 +1,6 @@
 {
   "roles": [
     {
-      "id": "plan",
-      "description": "plan role",
-      "backend": "codex",
-      "model": "default",
-      "effort": "default"
-    },
-    {
       "id": "work",
       "description": "work role",
       "backend": "codex",

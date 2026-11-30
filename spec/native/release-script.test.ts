@@ -1,10 +1,11 @@
-import { spawnSync } from 'node:child_process';
+import { execFileSync, spawnSync } from 'node:child_process';
 import { closeSync, mkdtempSync, openSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, beforeEach, expect, it } from 'vitest';
 
 const script = join(import.meta.dirname, '../..', 'scripts', 'release.sh');
+// The private transform receives a version already validated by the shell entry.
 const metadata = readFileSync(script, 'utf8').match(/<<'NODE'\n([\s\S]*?)\nNODE/)![1];
 let cwd: string;
 const section = '\n### Changed\n\nRelease notes.\n\n';
@@ -56,3 +57,20 @@ it.each(['## [1.2.2] - 2026-10-14', '## [1.2.3]', '## [1.2.3] - TBD'])(
     }
   },
 );
+
+it('checks publication index bytes and tracked ignores before release effects', () => {
+  const git = (...args:string[]) => execFileSync('git',args,{cwd,encoding:'utf8'});
+  git('init','-q');
+  const check = () => spawnSync('bash',['-c','source "$1"; check_publication','release-test',script],{cwd,encoding:'utf8',env:process.env});
+  writeFileSync(join(cwd,'.gitignore'),'private.txt\n');
+  writeFileSync(join(cwd,'0:public.txt'),'Synthetic public bytes\n');
+  git('add','.');expect(check().status).toBe(0);
+  writeFileSync(join(cwd,'private.txt'),'Synthetic private bytes\n');git('add','-f','private.txt');
+  expect(check().stderr).toContain('tracked files match ignore rules');
+  git('rm','--cached','private.txt');
+  for (const text of ['/'+['home','synthetic','project'].join('/')+'/', ['2026','01','02'].join('-')+'T03-04-05-abcdef']) {
+    writeFileSync(join(cwd,'0:public.txt'),text);git('add','0:public.txt');
+    writeFileSync(join(cwd,'0:public.txt'),'Working tree looks public\n');
+    const result=check();expect(result.status).not.toBe(0);expect(result.stderr).toContain('0:public.txt:1');
+  }
+});

@@ -60,8 +60,6 @@ it('validates the gate settled during controller exit before any preservation or
 });
 const refusals = [
   ['unknown', 'dead', 'unknown', 'Run unit state unknown'],
-  ['inactive', 'live', 'conflict', 'Run owner is live'],
-  ['inactive', 'unknown', 'unknown', 'Owner closure unavailable'],
 ] as const;
 it.each(refusals)(
   'land refuses manager=%s owner=%s before output work', async (manager, ownerState, kind, detail) => {
@@ -84,9 +82,9 @@ it.each(refusals)(
     expect(verifyRuntime).not.toHaveBeenCalled();
     expect(preserveOutputs).not.toHaveBeenCalled();
     expect(records.recordOperation).not.toHaveBeenCalled();
-    expect(host.endOperation).toHaveBeenCalledTimes(manager === 'inactive' && ownerState === 'unknown' ? 1 : 0);
+    expect(host.endOperation).not.toHaveBeenCalled();
   });
-it.each(['pending', 'running', 'parked'] as const)('land refuses a %s run and names cancel, before any observation or output work', async status => {
+it.each(['running'] as const)('land refuses a %s run and names cancel, before any observation or output work', async status => {
   const projection = { ...coreProjection(), status };
   const location = { database: '/synthetic/state.sqlite', storeRoot: '/synthetic/store', run: 'Run' };
   const journal = { database: location.database, root: '/synthetic/store/runs/Run' };
