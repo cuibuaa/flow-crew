@@ -10,6 +10,7 @@ import { runAttempt, type ExecutionContext } from '../exec/attempt.js';
 import { runDeclaredCommand } from '../exec/command.js';
 import { createCodexAdapter } from '../exec/codex.js';
 import { createClaudeAdapter } from '../exec/claude.js';
+import { createAgyAdapter } from '../exec/agy.js';
 import type { TransportContext } from '../exec/transport.js';
 import type { ContentScope } from '../records/content.js';
 import type { WorkflowPorts } from '../core/loop.js';
@@ -49,6 +50,7 @@ export function recorderFactory(): ProcessPortsFactory {
 export function workflowPorts(scope: ContentScope, writer: Writer, process: ProcessPorts, abort: AbortSignal,
   configRoot: ExecutionContext['configRoot'], privateEnvironment: TransportContext['privateEnvironment']): WorkflowPorts {
   const observeActivity = commandActivityObserver(writer);
+  const adapters = { codex: createCodexAdapter, claude: createClaudeAdapter, agy: createAgyAdapter };
   return {
   recordActivity: activityRecorder(writer.journal),
   now: () => ({ at: new Date().toISOString(), monotonicMs: performance.now() }),
@@ -60,7 +62,7 @@ export function workflowPorts(scope: ContentScope, writer: Writer, process: Proc
   command: request => runDeclaredCommand(request, { scope, writer, process, abort }),
   attempt: request => {
     const transport = { journal: writer.journal, process, privateEnvironment };
-    const adapter = request.role.backend === 'codex' ? createCodexAdapter(transport) : createClaudeAdapter(transport);
+    const adapter = adapters[request.role.backend](transport);
     return runAttempt(request, { scope, adapter, process, configRoot, privateEnvironment, abort });
   },
 };

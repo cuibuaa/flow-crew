@@ -8,6 +8,11 @@ retained as reported release history, not current guarantees or benchmark eviden
 
 # Changelog
 
+## [Unreleased]
+
+- Select Google Antigravity for work and review with `flowcrew setup <brief> --backend agy`.
+- Install `/ship` and `/fc-status` for Antigravity CLI with `./skills/install.sh --agy`.
+
 ## [0.12.2] - 2026-11-30
 
 ### Upgrade notes

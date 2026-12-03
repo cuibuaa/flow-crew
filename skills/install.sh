@@ -1,18 +1,18 @@
 #!/bin/bash
-# Install FlowCrew skills for Claude Code and/or Codex.
-# Usage: ./install.sh [--claude] [--codex] [--global|--project]
+# Install FlowCrew skills for Claude Code, Codex and Antigravity.
 
 set -e
 
 usage() {
-  printf '%s\n' 'Usage: ./install.sh [--claude] [--codex] [--global|--project] [--uninstall]'
+  printf '%s\n' 'Usage: ./install.sh [--claude] [--codex] [--agy] [--global|--project] [--uninstall]'
   printf '%s\n' ''
   printf '%s\n' '  --claude   Install /ship and /fc-status for Claude Code'
   printf '%s\n' '  --codex    Install ship and fc-status skills for Codex'
+  printf '%s\n' '  --agy      Install /ship and /fc-status for Antigravity CLI'
   printf '%s\n' '  --global   Install to user-level agent directories'
   printf '%s\n' '  --project  Install to project-level agent directories'
   printf '%s\n' ''
-  printf '%s\n' 'Default: consider both agents and install only those whose CLI is on PATH.'
+  printf '%s\n' 'Default: install for each supported CLI found on PATH.'
 }
 
 SCRIPT_PATH="${BASH_SOURCE[0]}"
@@ -25,6 +25,7 @@ SCRIPT_DIR="$(cd "$SCRIPT_DIR" && pwd -P)"
 
 INSTALL_CLAUDE=false
 INSTALL_CODEX=false
+INSTALL_AGY=false
 GLOBAL=true
 UNINSTALL=false
 
@@ -32,6 +33,7 @@ for arg in "$@"; do
   case "$arg" in
     --claude) INSTALL_CLAUDE=true ;;
     --codex) INSTALL_CODEX=true ;;
+    --agy) INSTALL_AGY=true ;;
     --global) GLOBAL=true ;;
     --project) GLOBAL=false ;;
     --uninstall) UNINSTALL=true ;;
@@ -47,10 +49,10 @@ for arg in "$@"; do
   esac
 done
 
-# With no agent selector, consider both. Presence is still checked below.
-if ! $INSTALL_CLAUDE && ! $INSTALL_CODEX; then
+if ! $INSTALL_CLAUDE && ! $INSTALL_CODEX && ! $INSTALL_AGY; then
   INSTALL_CLAUDE=true
   INSTALL_CODEX=true
+  INSTALL_AGY=true
 fi
 
 if $GLOBAL && [ -z "${HOME:-}" ]; then
@@ -142,6 +144,7 @@ verify_codex_enumeration() {
 
 CLAUDE_BIN=''
 CODEX_BIN=''
+AGY_AVAILABLE=false
 if $INSTALL_CLAUDE; then
   if $UNINSTALL; then CLAUDE_BIN=uninstall
   elif CLAUDE_BIN="$(command -v claude 2>/dev/null)"; then
@@ -160,12 +163,19 @@ if $INSTALL_CODEX; then
     printf '%s\n' '↷ Codex CLI not found; skipped. Install: npm i -g @openai/codex'
   fi
 fi
+if $INSTALL_AGY; then
+  if $UNINSTALL || command -v agy >/dev/null 2>&1; then
+    AGY_AVAILABLE=true
+  else
+    printf '%s\n' '↷ Antigravity CLI (agy) not found; skipped. See https://antigravity.google/docs/install?tab=cli'
+  fi
+fi
 
 INSTALLED_CLAUDE=false
 INSTALLED_CODEX=false
 
 NODE_BIN="${FLOWCREW_NODE:-}"
-if [ -n "$CLAUDE_BIN$CODEX_BIN" ] && [ -z "$NODE_BIN" ]; then
+if [ -z "$NODE_BIN" ] && { [ -n "$CLAUDE_BIN$CODEX_BIN" ] || $AGY_AVAILABLE; }; then
   if ! NODE_BIN="$(command -v node 2>/dev/null)"; then
     printf '%s\n' 'Skill bundle installation requires Node.js, but node was not found on PATH.' >&2
     exit 1
@@ -227,9 +237,26 @@ if [ -n "$CODEX_BIN" ]; then
   fi
 fi
 
+if $AGY_AVAILABLE; then
+  if $GLOBAL; then
+    AGY_TARGET="$HOME/.gemini/antigravity-cli/skills"
+  else
+    AGY_TARGET=".agents/skills"
+  fi
+  if $GLOBAL || [ -z "$CODEX_BIN" ]; then
+    install_bundles "$AGY_TARGET"
+  fi
+  if $UNINSTALL; then
+    printf '%s\n' 'Antigravity FlowCrew skills removed; changed skill files are preserved.'
+  else
+    printf '✓ Antigravity CLI skills installed and byte-verified at %s/\n' "$AGY_TARGET"
+    printf '%s\n' '  In Antigravity CLI use /ship or /fc-status. Run /skills reload in an open session.'
+  fi
+fi
+
 printf '\n'
 if $UNINSTALL; then
-  printf '%s\n' 'Done. FlowCrew hooks removed; other user hooks and status line restored.'
+  printf '%s\n' 'Done.'
   exit 0
 fi
 if $INSTALLED_CLAUDE && $INSTALLED_CODEX; then
@@ -238,6 +265,8 @@ elif $INSTALLED_CLAUDE; then
   printf '%s\n' 'Done. In Claude Code use /ship.'
 elif $INSTALLED_CODEX; then
   printf '%s\n' 'Done. In Codex use $ship or choose ship from /skills.'
+elif $AGY_AVAILABLE; then
+  printf '%s\n' 'Done.'
 else
   printf '%s\n' 'Done. No skills were installed because no requested agent CLI was found.'
 fi

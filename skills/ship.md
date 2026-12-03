@@ -2,11 +2,11 @@
 name: ship
 description: Turn the current conversation into a self-contained FlowCrew brief, prepare a run, get explicit confirmation, and start that run. Use when the user asks to hand off or ship work to FlowCrew.
 ---
-<!-- flowcrew-skill-revision: 76 -->
+<!-- flowcrew-skill-revision: 77 -->
 
 # Ship a conversation to FlowCrew
 
-Use `/ship` in Claude Code or `$ship` in Codex. The run never sees this conversation, only
+Use `/ship` in Claude Code or Antigravity CLI, or `$ship` in Codex. The run never sees this conversation, only
 the saved brief. Detailed facts live in the bundled [brief contract](../guide/brief-contract.md),
 [CLI](../guide/cli.md) and [operations](../guide/operations.md).
 `flowcrew` must be installed ([getting started](../guide/getting-started.md)); installing
@@ -36,7 +36,9 @@ From the project directory, prepare the saved brief:
 flowcrew setup <brief>
 ```
 
-`<brief>` is the saved file's path. Optional `--project <dir>`, `--backend codex|claude`,
+`<brief>` is the saved file's path. Use `--backend agy` when the user asks for Google models.
+In Antigravity CLI, select `agy` by default unless the user selected another backend or a
+runtime configuration. Optional `--project <dir>`, `--backend codex|claude|agy`,
 `--config <file>` and `--requester <session>` belong to setup
 ([defaults](../guide/cli.md#setup-and-start)). Setup admits a run and prints `run`; it
 creates a runtime pin and project copy but runs no provider or declared command.

@@ -126,7 +126,12 @@ const routeBrief=join(dirname(brief),'route-brief.md');
 const routeBytes=Buffer.concat([Buffer.from([0xef,0xbb,0xbf]),Buffer.from(('---\n'+JSON.stringify({criteria:[{id:'reviewed',text:'Route rewritten'}],
   inputs:[{id:'page',path:route,kind:'file',frozen:false}],outputs:[{path:route,kind:'file',existing:'update'}],commands:[],results:[],allowBlocked:false})+'\n---\nNo provider call.\n').replaceAll('\n','\r\n'))]);
 await fs.writeFile(routeBrief,routeBytes);
-const routeRun=JSON.parse(invoke(['setup',routeBrief]).stdout).run;
+const routeSetup=JSON.parse(invoke(['setup',routeBrief,'--backend','agy']).stdout);
+assert(routeSetup.interpretation.some(line=>line.includes('backend=agy')));
+const routeRun=routeSetup.run;
+const agyStatus=parsePublicRunStatus(JSON.parse(invoke(['status',routeRun]).stdout));
+assert(agyStatus.ok);
+assert.equal(agyStatus.value.authority.backend,'agy');
 assert.deepEqual(Buffer.from(invoke(['status',routeRun,'--brief']).stdout),routeBytes);
 invoke(['cancel',routeRun]);assert.equal(JSON.parse(invoke(['land',routeRun]).stdout).state,'reclaimed');
 await fs.rm(join(dirname(brief),'app'),{recursive:true});await fs.rm(routeBrief);

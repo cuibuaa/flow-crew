@@ -317,7 +317,7 @@ describe('rewrite contract: one pinned unit per run and addressed journal comman
     ['UnitObservation', parseRunObservation, observation], ['Intervention', parseIntervention, intervention],
     ['ControlIntent', parseControlIntent, intent], ['Operation', parseOperation, operation],
   ] as const;
-  it.each(['codex', 'claude'] as const)('applies one launch backend %s to every role and retains configuration when absent', backend => {
+  it.each(['codex', 'claude', 'agy'] as const)('applies one launch backend %s to every role and retains configuration when absent', backend => {
     expect(parseLaunch({ ...launch, backend, roles: [role, { ...role, id: 'gate', backend: 'claude' }] })).toMatchObject({ ok: true,
      value: { backend, roles: [{ ...role, backend }, { ...role, id: 'gate', backend }] } });
     expect(parseLaunch(launch)).toMatchObject({ ok: true, value: { roles: [role] } });

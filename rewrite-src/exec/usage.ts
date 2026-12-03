@@ -26,8 +26,10 @@ export function usageFromBytes(backend: Role['backend'], raw: readonly Ref[], st
   const normalized = (value: unknown): Counters => {
     const u = object(value);
     if (backend === 'codex') return { input: count(u.input_tokens), output: count(u.output_tokens), cached: count(u.cached_input_tokens) };
-    const fresh = count(u.input_tokens), read = count(u.cache_read_input_tokens), created = count(u.cache_creation_input_tokens);
-    if (fresh === undefined || read === undefined || created === undefined) incomplete = true;
+    const fresh = count(u.input_tokens);
+    const read = count(backend === 'agy' ? u.cache_read_tokens : u.cache_read_input_tokens);
+    const created = backend === 'claude' ? count(u.cache_creation_input_tokens) : undefined;
+    if (fresh === undefined || read === undefined || (backend === 'claude' && created === undefined)) incomplete = true;
     const observed = [fresh, read, created].filter((n): n is number => n !== undefined);
     return { input: observed.length ? count(observed.reduce((sum, n) => sum + n, 0)) : undefined,
       output: count(u.output_tokens), cached: read };
@@ -40,6 +42,14 @@ export function usageFromBytes(backend: Role['backend'], raw: readonly Ref[], st
         const native = normalized(event.usage);
         records.push(native); terminal = event.type === 'turn.completed';
         if (native.input === undefined || native.output === undefined) incomplete = true;
+      }
+      if (backend === 'agy' && event.event === 'result') {
+        if (records.length) { incomplete = true; return; }
+        const result = object(event.result);
+        const native = normalized(result.usage);
+        if (native.input === undefined || native.output === undefined) incomplete = true;
+        records.push(native);
+        terminal = result.status === 'SUCCESS';
       }
       if (backend === 'claude' && event.type === 'assistant') {
         const message = object(event.message);
@@ -68,7 +78,7 @@ export function usageFromBytes(backend: Role['backend'], raw: readonly Ref[], st
     }
     return result;
   };
-  const counters = backend === 'codex' ? sum(records) : total ?? sum([...messages.values()]);
+  const counters = backend === 'claude' ? total ?? sum([...messages.values()]) : sum(records);
   const present = Object.values(counters).some(v => v !== undefined) || observedCost !== undefined;
   const complete = counters.input !== undefined && counters.output !== undefined && !corrupt && !incomplete && terminal;
   return { ...counters, ...(observedCost !== undefined ? { costUsd: observedCost } : {}), state: complete ? 'known' : present ? 'partial' : 'unknown', raw };

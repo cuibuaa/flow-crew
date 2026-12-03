@@ -333,7 +333,7 @@ it('setup records the options that shape the run; start takes none and reads no 
   const call = dispatched();
   try {
     const configured = graphRoles()[0].backend, other = configured === 'claude' ? 'codex' : 'claude';
-    for (const [extra, backend] of [[[], configured], [['--backend', other], other]] as const) {
+    for (const [extra, backend] of [[[], configured], [['--backend', other], other], [['--backend', 'agy'], 'agy']] as const) {
       vi.mocked(pinRuntime).mockClear(); call.mockClear();
       expect(await humanMain(['setup', brief, '--project', f.source, '--config', config, '--requester', 's', ...extra], context)).toBe(0);
       // The pin is where the selected config lives: its roles carry the chosen backend.

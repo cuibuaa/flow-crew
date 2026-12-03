@@ -15,7 +15,6 @@ import { createPreparation, readPreparation, endPreparation, listRuns } from '..
 import type { Creation } from '../records/state.js';
 import * as fs from 'node:fs/promises';
 import { join, resolve, dirname } from 'node:path';
-import { z } from 'zod';
 import { idSchema, parseValue, type Ref, type Result } from '../contract/brief.js';
 import { readEvidence } from '../records/evidence.js';
 import { openJournal, readHostState } from '../records/state.js';
@@ -26,7 +25,7 @@ import { admitRun, operateRun, runUnitEntry, underControl, type RunServices } fr
 import { setup } from './setup.js';
 import { land, controlPreparation } from './land.js';
 import { refreshRunStatus } from './status.js';
-import { parseControlIntent, parseLaunch, parseRuntime, parseSetupRequest, parseRunRef, type RunLocation, type ControlIntent, type RuntimeConfig }
+import { backendSchema, parseControlIntent, parseLaunch, parseRuntime, parseSetupRequest, parseRunRef, type RunLocation, type ControlIntent, type RuntimeConfig }
   from '../contract/runtime.js';
 
 /**  Explicit CLI environment and byte streams. */
@@ -45,7 +44,7 @@ export interface MainContext {
 
 export const HELP = `Usage: flowcrew <command>
 
-  setup <brief> [--project <dir>] [--backend codex|claude] [--config <file>] [--requester <session>]
+  setup <brief> [--project <dir>] [--backend ${backendSchema.options.join('|')}] [--config <file>] [--requester <session>]
                                             Record the brief and options as a prepared run; prints its run id
   start <run-id>                             Launch exactly what setup recorded
   monitor [--port N] [--host H] [--store-root DIR ...]
@@ -122,8 +121,7 @@ export async function main(argv: readonly string[], context: MainContext): Promi
       const source = resolve(import.meta.dirname, '../..');
       const configuration = get(parseRuntime(parseJSON(await operand(() => fs.readFile(values.config ? resolve(context.cwd, String(values.config))
         : join(source, 'config', 'runtime.json'), 'utf8'))), advisory));
-      const backend = values.backend ?? configuration.roles[0].backend;
-      if (backend !== 'codex' && backend !== 'claude') throw new InputError('Backend must be codex or claude');
+      const backend = get(parseValue(backendSchema, values.backend ?? configuration.roles[0].backend));
       const selected: RuntimeConfig = { ...configuration, roles: values.backend ? configuration.roles.map(role => ({ ...role, backend })) : configuration.roles };
       // Operand validity precedes the record; content admission still belongs to the completed copy.
       const plan = get(initialPlan(declaration, selected.roles));
@@ -318,7 +316,7 @@ export async function executeOperation(argv: readonly string[] | DecodedEntry, c
         workflowPorts: (scope, writer, process, abort) => workflowPorts(scope, writer, process, abort, configRoot, context.environment)
       };
       if (command === 'setup') {
-        const backend = get(parseValue(z.enum(['codex', 'claude']), required('backend')));
+        const backend = get(parseValue(backendSchema, required('backend')));
         const prepared = await setup(setupRequest!, {
           briefBytes: Buffer.from(String(bytes), 'base64'), backend, location, unit, configRoot,
           configuration, environment: context.environment

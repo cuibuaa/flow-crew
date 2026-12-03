@@ -98,6 +98,11 @@ export async function providerSettings(role: Role, environment: Readonly<Record<
       if (role.backend === 'claude') {
         const raw = JSON.parse(await readFile(join(environment.HOME!, '.claude', 'settings.json'), 'utf8'));
         values = { model: raw.model, effort: raw.effort };
+      } else if (role.backend === 'agy') {
+        const raw = JSON.parse(await readFile(join(environment.HOME!, '.gemini', 'antigravity-cli', 'settings.json'), 'utf8'));
+        // The saved model label can include its effort variant. Only an explicit
+        // FlowCrew role overrides it with AgY's per-invocation --effort option.
+        values = { model: raw.model === '' ? undefined : raw.model };
       } else {
         const raw = parseToml(await readFile(join(environment.CODEX_HOME ?? join(environment.HOME!, '.codex'), 'config.toml'), 'utf8'));
         values = { model: raw.model, effort: raw.model_reasoning_effort };

@@ -162,7 +162,7 @@ position, owning-session notification binding and collapsed evidence. An ended r
 not been landed also shows the space it holds, and the header adds a **held, not landed**
 total over those runs (see [held space](#held-space-of-ended-runs)). Expand details
 for tries, review results, saved checkpoints and the reason a run stopped. It only serves GET;
-act in the Claude Code or Codex session owning the run. Its single existing poll updates
+act in the session that launched the run. Its single existing poll updates
 published facts while retaining details and theme. It shares the hook and publisher's
 read-only controller observation and single run/stage availability derivation; it never
 infers liveness from elapsed time or writes the status file. Unsupported status values

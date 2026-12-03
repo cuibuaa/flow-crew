@@ -9,7 +9,7 @@ belong to [operations](operations.md).
 
 | Command | Behavior |
 |---|---|
-| `flowcrew setup <brief> [--project <dir>] [--backend codex\|claude] [--config <file>] [--requester <session>]` | Admit a run, pin its runtime and prepare its project copy; print `run` without launching work |
+| `flowcrew setup <brief> [--project <dir>] [--backend codex\|claude\|agy] [--config <file>] [--requester <session>]` | Admit a run, pin its runtime and prepare its project copy; print `run` without launching work |
 | `flowcrew start <run-id>` | Launch exactly the record returned by setup; print `run` and `operation` |
 
 The project defaults to cwd. See [configuration](configuration.md) for configuration selection and backend/model/effort precedence.
@@ -49,7 +49,7 @@ flowcrew land <run-id> --accept-unmet 'C3=Accept plateau at 0.842'
 
 Monitor uses the same default store as the CLI. Repeat `--store-root DIR` to read
 multiple stores; supplying roots replaces the default. Stop the foreground server with
-Ctrl-C. The dashboard is read-only; act in the owning Claude Code or Codex session.
+Ctrl-C. Use the session that launched the run to guide, stop or preserve the work.
 
 Guidance delivery, its `pending` and `delivered` states, and which runs refuse guide and resume are described in [operations](operations.md#inspect-guide-and-stop).
 Prepare a new run with retained outputs as inputs to change workflow structure.

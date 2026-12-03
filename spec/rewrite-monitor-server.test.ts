@@ -304,9 +304,9 @@ describe('approved read-only dashboard', () => {
     expect(d.querySelector('.status')!.getAttribute('data-tip')).toContain('flowcrew cancel Limited');
   });
   it('uses requester prefix as a closed mapping and leaves other declared kinds verbatim',async()=>{
-    const d=dom([['Codex','codex:abcd-more'],['Other','tool:efgh-more'],['Prototype','constructor:ijkl-more']]
+    const d=dom([['Codex','codex:abcd-more'],['Antigravity','agy:mnop-more'],['Other','tool:efgh-more'],['Prototype','constructor:ijkl-more']]
       .map(([run,requester])=>runCard(run,{...dashboard(run),requester},Date.now(),run)).join(''));
-    expect([...d.querySelectorAll('.goto')].map(n=>n.textContent)).toEqual(['Codex · abcd…','tool · efgh…','constructor · ijkl…']);
+    expect([...d.querySelectorAll('.goto')].map(n=>n.textContent)).toEqual(['Codex · abcd…','Antigravity · mnop…','tool · efgh…','constructor · ijkl…']);
   });
   it.each(['refused','complete','accepted_blocked','incomplete','failed','cancelled'] as const)('keeps an ended %s run on one row with a mini track and collapsed details',async state=>{
     const value=dashboard('Done',state),d=dom(runCard('Done',value,Date.now(),'key')),row=d.querySelector('article')!;

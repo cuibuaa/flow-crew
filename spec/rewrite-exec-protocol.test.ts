@@ -14,6 +14,7 @@ import { launchInvocation, type ProcessPorts } from '../dist-rewrite/host/proces
 import { readEvidence, putEvidence } from '../dist-rewrite/records/evidence.js';
 import { createCodexAdapter, generationSchema as codexSchema } from '../dist-rewrite/exec/codex.js';
 import { createClaudeAdapter, generationSchema as claudeSchema } from '../dist-rewrite/exec/claude.js';
+import { createAgyAdapter } from '../dist-rewrite/exec/agy.js';
 import { invokeBackend, protocolDecoder, type TransportContext } from '../dist-rewrite/exec/transport.js';
 import { readUsage } from '../dist-rewrite/exec/usage.js';
 vi.mock('../dist-rewrite/host/process.js', async (original) => ({ ...await original<typeof import('../dist-rewrite/host/process.js')>(),
@@ -73,6 +74,81 @@ durationMs: 10000, abort: new AbortController().signal };
 });
 afterEach(async () => { await rm(root, { recursive: true, force: true }); });
 const workAnswer = { kind: 'work', answer: { status: 'delivered', summary: 'synthetic', caveats: [], remainingWork: [], blocks: null } };
+
+describe('Antigravity native adapter', () => {
+  const init = (agent: string) => ({ event: 'init', conversation_id: 'root', init: { agent } });
+  const terminal = { event: 'result', result: { conversation_id: 'root', status: 'SUCCESS', response: JSON.stringify(workAnswer),
+    usage: { input_tokens: 7, output_tokens: 3, cache_read_tokens: 2 } } };
+  const step = (state: string) => ({ event: 'step_update', step_update: { conversation_id: 'root', state,
+    step_type: 'tool', tool_name: 'run_command', note: 'synthetic native detail' } });
+
+  async function attempt(events: (agent: string) => readonly unknown[], change?: Partial<ProcessReceipt>) {
+    const launch = vi.mocked(launchInvocation);
+    const replay = launch.getMockImplementation()!;
+    const end = vi.fn();
+    launch.mockImplementationOnce(async (program, ports, abort, io) => {
+      const agent = program.argv[program.argv.indexOf('--agent') + 1];
+      await stream(events(agent), change);
+      return replay(program, ports, abort, { ...io, onReady: ready => io?.onReady?.({ ...ready, end }) });
+    });
+    request = { ...request, role: { ...request.role, backend: 'agy' } };
+    const result = get(await createAgyAdapter(context).invoke(request));
+    return { result, end };
+  }
+
+  it('sends stage instructions and the exact schema separately and retains only the final response', async () => {
+    const onActivity = vi.fn();
+    request = { ...request, live: { onActivity } };
+    const { result, end } = await attempt(agent => [init(agent), step('ACTIVE'), step('DONE'), terminal]);
+    expect(result).toMatchObject({ ending: 'delivered', exit: 0, closure: 'dead',
+      usage: { state: 'known', input: 9, output: 3, cached: 2 } });
+    expect(JSON.parse(await text(result.answerBytes!))).toEqual(workAnswer);
+    expect(end).toHaveBeenCalledOnce();
+
+    const [program, , , io] = vi.mocked(launchInvocation).mock.calls[0];
+    expect(program).toMatchObject({ cwd: request.project, stdin: request.input,
+      env: { ...context.privateEnvironment, TMPDIR: request.scratch, AGY_CLI_DISABLE_AUTO_UPDATE: 'true' } });
+    expect(program.argv[0]).toBe('agy');
+    expect(program.argv).toEqual(expect.arrayContaining(['--mode', 'auto', '--model', 'operator-model', '--effort', 'operator-effort', '--add-dir', request.scratch]));
+    expect(program.argv).not.toContain('--dangerously-skip-permissions');
+    const agent = program.argv[program.argv.indexOf('--agent') + 1];
+    const system = await readFile(join(request.scratch, '.agents', 'agents', agent, 'agent.md'), 'utf8');
+    expect(system).toContain(request.instruction);
+    expect(system).toContain(JSON.stringify(request.schema));
+    expect(system).toMatch(/tools: \[.*\bwrite_file\b.*\brun_command\b.*\]/);
+    const frame = new TextDecoder().decode(await io?.input?.(bytes.encode('exact stdin')));
+    expect(frame).toBe(JSON.stringify({ event: 'user', message: { content: 'exact stdin' } }) + '\n');
+
+    const receipt = JSON.parse(await text(result.raw));
+    expect(JSON.parse(await text(receipt.schema))).toEqual(request.schema);
+    expect(receipt.generationSchema).toEqual(receipt.schema);
+    expect(receipt.process.stdout).toEqual(processReceipt.stdout);
+    expect(await text(result.nativeCommands![1])).toBe(JSON.stringify(step('DONE')));
+    expect(onActivity.mock.calls.map(([event]) => event.kind)).toEqual(['tool-start', 'tool-end', 'turn-end']);
+    expect(JSON.stringify(onActivity.mock.calls)).not.toContain('synthetic native detail');
+  });
+
+  it.each([
+    { label: 'an incomplete turn', events: (agent: string) => [init(agent), step('DONE')], ending: 'provider_unknown' },
+    { label: 'a failed turn', events: (agent: string) => [init(agent), { ...terminal, result: { ...terminal.result, status: 'ERROR' } }], ending: 'provider_unknown' },
+    { label: 'a different agent', events: () => [init('wrong'), terminal], ending: 'invalid_answer' },
+    { label: 'a different conversation', events: (agent: string) => [init(agent), { ...terminal, result: { ...terminal.result, conversation_id: 'child' } }], ending: 'invalid_answer' },
+    { label: 'a duplicate terminal event', events: (agent: string) => [init(agent), terminal, terminal], ending: 'invalid_answer' },
+    { label: 'a malformed line', events: (agent: string) => [init(agent), '{broken', terminal], ending: 'invalid_answer' },
+  ])('refuses $label', async ({ events, ending }) => {
+    const { result } = await attempt(events);
+    expect(result.ending).toBe(ending);
+    expect(result.answerBytes).toBeUndefined();
+    if (ending === 'invalid_answer') expect(result.closure).toBe('dead');
+  });
+
+  it('requires successful native exit or closure after the terminal boundary', async () => {
+    const events = (agent: string) => [init(agent), terminal];
+    expect((await attempt(events, { exit: 1 })).result.ending).toBe('provider_unknown');
+    expect((await attempt(events, { exit: null, closedAtTerminal: true })).result.ending).toBe('delivered');
+  });
+});
+
 const success = (backend: 'codex' | 'claude', answer: unknown = workAnswer) => backend === 'codex'
   ? [{ type: 'item.completed', item: { type: 'agent_message', text: JSON.stringify(answer) } }, { type: 'turn.completed', usage: {
    input_tokens: 3, output_tokens: 2, cached_input_tokens: 0 } }]
