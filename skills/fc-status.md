@@ -2,9 +2,11 @@
 name: fc-status
 description: Show FlowCrew run status from the selected store, inspect an explicit run id, or open the read-only dashboard.
 ---
-<!-- flowcrew-skill-revision: 8 -->
+<!-- flowcrew-skill-revision: 9 -->
 
 # Show run status
+
+Use `/fc-status` in Claude Code or Antigravity CLI, or `$fc-status` in Codex.
 
 Run `flowcrew status <run-id>` when the user supplied a run id. Otherwise run:
 

@@ -41,7 +41,7 @@ project copy without calling a model, provider or declared command. Optional `--
 
 ## Start live work
 
-Live work needs an installed, authenticated Codex CLI or Claude Code. Runtime
+Live work needs an installed, authenticated Codex CLI, Claude Code or Antigravity CLI. Runtime
 [configuration](configuration.md) chooses roles and provider settings. Read the brief,
 setup result and [execution boundary](operations.md#platform-boundaries) before starting:
 
@@ -54,6 +54,22 @@ Replace `<run-id>` with setup's returned `run`. Start launches that saved record
 the original brief or configuration does not change it. Status shows its brief digest;
 `flowcrew status <run-id> --brief` prints the stored brief before land. To discard an
 unstarted run, cancel it and land it. A successful launch is not acceptance.
+
+## Use Google Antigravity
+
+Install the `agy` executable, add it to your `PATH`, and sign in from the CLI. Run
+`agy models` to see which models your account can use. [Antigravity CLI installation](https://antigravity.google/docs/install?tab=cli).
+
+From the project directory, prepare a run using Google models for both work and review.
+
+```bash
+flowcrew setup <brief> --backend agy
+```
+
+Review the saved run and start it using the returned id. To choose exact models and
+effort for each role, [supply a runtime configuration](configuration.md#antigravity-model-and-effort).
+To prepare and launch from an Antigravity conversation, install the [coding-agent skills](#coding-agent-skills)
+with `./skills/install.sh --agy` and use `/ship`.
 
 ## Inspect runs and storage
 
@@ -77,15 +93,23 @@ storage locations and overrides.
 ./skills/install.sh
 ```
 
-Selectors are `--claude`, `--codex`, `--global` and `--project`; default scope is global
-and absent agent executables are skipped. `--uninstall` reverses the install (changed skill
-files are preserved) and `-h`/`--help` prints usage. Claude skills go under `.claude/skills`,
-Codex skills under `.agents/skills`. Each has `SKILL.md` and linked guide files copied
-into `references/`; checkout-only links become plain text. Project mode uses these
-directories under the selected project. For Claude Code the installer also registers the session hook (Codex gets none), and
-`--uninstall` removes that registration; see the current
-[integration limitation](session-push.md#installation-boundary).
+The installer defaults to user scope and selects each supported executable on `PATH`.
+Use `--claude`, `--codex` or `--agy` to select an agent, and `--project` to install in the
+current directory. `--uninstall` removes matching installed files and preserves changed
+files. Use `--help` for the full syntax.
 
-Invoke `/ship` in Claude Code or `$ship` in Codex. The [ship procedure](../skills/ship.md)
+| Agent | User scope | Project scope |
+|---|---|---|
+| Claude Code | `~/.claude/skills` or `$CLAUDE_CONFIG_DIR/skills` | `.claude/skills` |
+| Codex | `~/.agents/skills` | `.agents/skills` |
+| Antigravity CLI | `~/.gemini/antigravity-cli/skills` | `.agents/skills` |
+
+Codex and Antigravity share the project skill files, including during uninstall.
+Each bundle has `SKILL.md` and its linked guide files under `references/`.
+The installer registers a [session hook](session-push.md#installation-boundary) for Claude Code.
+
+Invoke `/ship` in Claude Code or Antigravity CLI, or `$ship` in Codex. In an open
+Antigravity session, run `/skills reload` after installing. [Antigravity skill discovery](https://antigravity.google/docs/skills).
+The [ship procedure](../skills/ship.md)
 writes the brief with you, runs setup, shows both, waits for new explicit confirmation,
 then starts the admitted run id. `/fc-status` or `$fc-status` displays store/run status.

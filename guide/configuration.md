@@ -10,7 +10,7 @@ do not select configuration.
 |---|---|
 | `roles` | Required nonempty list of `{id, description, backend, model, effort, prompt?}` |
 
-Role IDs must be unique. Backend is `codex` or `claude`; model and effort are nonempty strings. New runs require roles with ids `work` and `gate`. Work and repair use `roles/work.md`; review uses `roles/gate.md`. A role's optional `prompt` is appended to the shipped instruction. Unrelated unknown configuration and role fields are refused.
+Role IDs must be unique. Backend is `codex`, `claude` or `agy`. Model and effort are nonempty strings. New runs require roles with ids `work` and `gate`. Work and repair use `roles/work.md`. Review uses `roles/gate.md`. A role's optional `prompt` is appended to the shipped instruction. Unrelated unknown configuration and role fields are refused.
 
 The retired runtime keys `sharedCaches`, `devices` and `providerHomes` are accepted and
 ignored; omit them. Setup prints an advisory on stderr. Retired brief keys are listed in
@@ -18,7 +18,7 @@ the [brief contract](brief-contract.md#inputs-outputs-and-validation).
 
 ## Precedence and adapters
 
-Setup's `--backend codex|claude` replaces the backend of every role; without it, the run uses
+Setup's `--backend codex|claude|agy` replaces the backend of every role. With no override, the run uses
 the first configured role's backend. Setup records the settings start will use. Give all roles of a
 configuration the same backend; a role whose backend differs from the run's is refused when it is first invoked.
 There is no automatic installed-provider chooser. Live work needs that provider
@@ -32,6 +32,34 @@ The old configuration keys `bounds` and `adapterInputLimitChars` are also accept
 ignored, with an advisory; omit them.
 
 For pauses and recovery see [operations](operations.md#inspect-guide-and-stop); command timing belongs to the [brief contract](brief-contract.md#inputs-outputs-and-validation).
+
+## Antigravity model and effort
+
+The `agy` backend passes explicit `model` and `effort` values as Antigravity CLI flags.
+Use `agy models` to choose available model names and `agy --help` for effort options.
+For `model: "default"`, setup records the model selected in
+`~/.gemini/antigravity-cli/settings.json` if present. Otherwise Antigravity chooses its
+default at invocation time. For `effort: "default"`, Antigravity uses the selected
+model's native effort. Here is a runtime configuration with an explicit model for both roles.
+
+```json
+{
+  "roles": [
+    {"id": "work", "description": "Implement the brief", "backend": "agy", "model": "Gemini 4 Neon (High)", "effort": "default"},
+    {"id": "gate", "description": "Review the deliverables", "backend": "agy", "model": "Gemini 4 Neon (High)", "effort": "default"}
+  ]
+}
+```
+
+Replace the example model with a name available to your account, then run
+`flowcrew setup <brief> --config <file>`.
+
+Antigravity uses its native permissions in `auto` mode and can load local customizations.
+On accounts or hosts where `auto` is unavailable, Antigravity uses its standard mode.
+Headless stages cannot answer approval prompts. Inspect the stage evidence if a tool was
+denied, and use CLI permission rules for any needed access.
+[Antigravity execution modes](https://antigravity.google/docs/cli/modes) and
+[CLI permissions](https://antigravity.google/docs/permissions?tab=cli).
 
 ## Storage and runtime
 

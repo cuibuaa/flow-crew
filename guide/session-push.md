@@ -22,6 +22,7 @@ a delivery receipt. Inspect the actual terminal evidence before accepting result
 
 The skill installer bundles linked guides into each skill's `references/` directory
 and registers the packaged `dist-rewrite/flowcrew-session.mjs` hook for Claude.
+In Codex and Antigravity, use the status skill or monitor to check progress.
 The selected Claude configuration directory owns `flowcrew-session.json` beside
 `settings.json`. The registration passes that file's absolute path to the hook;
 it declares `storeRoots` and `tasksRoot` and survives builds and npm upgrades.

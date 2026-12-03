@@ -34,6 +34,21 @@ it('uses the same explicit Codex home for settings without provider write matric
   if (policy.ok) expect(policy.value).not.toHaveProperty('providers');
 });
 
+it('records the Antigravity model variant and uses native effort unless the role overrides it', async () => {
+  home = await mkdtemp(join(tmpdir(), 'rewrite-settings-'));
+  const dir = join(home, '.gemini', 'antigravity-cli');
+  await mkdir(dir, { recursive: true });
+  const file = join(dir, 'settings.json');
+  const role = { id: 'role', backend: 'agy' as const, model: 'default', effort: 'default', prompt: '', description: '' };
+  await writeFile(file, JSON.stringify({ model: 'Fixture (High)', effort: 'ignored setting' }));
+  expect(await providerSettings(role, { HOME: home })).toEqual({ ok: true, value: { model: 'Fixture (High)',
+    source: { model: 'settings', effort: 'builtin' } } });
+  expect(await providerSettings({ ...role, model: 'explicit', effort: 'low' }, { HOME: home })).toEqual({ ok: true,
+    value: { model: 'explicit', effort: 'low', source: { model: 'role', effort: 'role' } } });
+  await writeFile(file, '{"model":""}');
+  expect(await providerSettings(role, { HOME: home })).toEqual({ ok: true, value: { source: { model: 'builtin', effort: 'builtin' } } });
+});
+
 it('freezes selected settings and their provenance in the prepared authority', async () => {
   home = await mkdtemp(join(tmpdir(), 'rewrite-settings-')); await mkdir(join(home, '.codex'));
   const file = join(home, '.codex', 'config.toml'); await writeFile(file, 'model="first"\nmodel_reasoning_effort="high"\n');

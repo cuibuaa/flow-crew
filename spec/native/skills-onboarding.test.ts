@@ -123,6 +123,10 @@ function installFakeClaude(fixture: OnboardingFixture): void {
   executable(join(fixture.bin, 'claude'), `#!${process.execPath}\nprocess.exit(0);\n`);
 }
 
+function installFakeAgy(fixture: OnboardingFixture): void {
+  executable(join(fixture.bin, 'agy'), `#!${process.execPath}\nprocess.exit(0);\n`);
+}
+
 function installFakeCodex(fixture: OnboardingFixture, omit: string | undefined = undefined): void {
   executable(join(fixture.bin, 'codex'), [
     `#!${process.execPath}`,
@@ -208,10 +212,11 @@ afterEach(() => {
 
 describe('FlowCrew skill installer', () => {
   const matrix = [
-    { label: 'neither CLI', codex: false, claude: false },
+    { label: 'no CLIs', codex: false, claude: false },
     { label: 'Codex only', codex: true, claude: false },
     { label: 'Claude Code only', codex: false, claude: true },
-    { label: 'both CLIs', codex: true, claude: true },
+    { label: 'Antigravity only', codex: false, claude: false, agy: true },
+    { label: 'all CLIs', codex: true, claude: true, agy: true },
   ];
 
   for (const setup of matrix) {
@@ -219,6 +224,7 @@ describe('FlowCrew skill installer', () => {
       const fixture = onboardingFixture();
       if (setup.codex) installFakeCodex(fixture);
       if (setup.claude) installFakeClaude(fixture);
+      if (setup.agy) installFakeAgy(fixture);
 
       const result = runInstaller(fixture);
       const output = `${result.stdout}${result.stderr}`;
@@ -249,7 +255,17 @@ describe('FlowCrew skill installer', () => {
         expect(output).not.toContain('✓ Claude Code skills installed');
         expect(existsSync(join(fixture.home, '.claude'))).toBe(false);
       }
-      if (!setup.codex && !setup.claude) {
+      const agySkills = join(fixture.home, '.gemini/antigravity-cli/skills');
+      if (setup.agy) {
+        expect(output).toContain('✓ Antigravity CLI skills installed and byte-verified');
+        for (const name of ['ship', 'fc-status']) {
+          expect(readFileSync(join(agySkills, name, 'SKILL.md'), 'utf8')).toBe(installedSkillSource(name));
+        }
+      } else {
+        expect(output).toContain('Antigravity CLI (agy) not found; skipped');
+        expect(existsSync(agySkills)).toBe(false);
+      }
+      if (!setup.codex && !setup.claude && !setup.agy) {
         expect(output).toContain('No skills were installed because no requested agent CLI was found');
         expect(output).not.toContain('use /ship');
       }
@@ -336,14 +352,34 @@ describe('FlowCrew skill installer', () => {
     const fixture = onboardingFixture();
     installFakeCodex(fixture);
     installFakeClaude(fixture);
+    installFakeAgy(fixture);
     const result = runInstaller(fixture, ['--project'], fixture.project);
     const output = `${result.stdout}${result.stderr}`;
 
     expect(result.status, output).toBe(0);
+    expect(output).toContain('Antigravity CLI skills installed and byte-verified at .agents/skills/');
     expect(existsSync(join(fixture.project, '.agents', 'skills', 'ship', 'SKILL.md'))).toBe(true);
     expect(existsSync(join(fixture.project, '.claude', 'skills', 'ship', 'SKILL.md'))).toBe(true);
     expect(existsSync(join(fixture.home, '.agents'))).toBe(false);
     expect(existsSync(join(fixture.home, '.claude'))).toBe(false);
+    expect(existsSync(join(fixture.home, '.gemini'))).toBe(false);
+  });
+
+  it('installs and removes the Antigravity project bundles even if agy is later removed', () => {
+    const fixture = onboardingFixture();
+    installFakeAgy(fixture);
+    const target = join(fixture.project, '.agents', 'skills');
+    const result = runInstaller(fixture, ['--agy', '--project'], fixture.project);
+    expect(result.status, result.stderr).toBe(0);
+    expect(readFileSync(join(target, 'ship/SKILL.md'), 'utf8')).toBe(installedSkillSource('ship'));
+    expect(existsSync(join(target, 'ship/references/getting-started.md'))).toBe(true);
+    expect(existsSync(join(fixture.home, '.gemini'))).toBe(false);
+    rmSync(join(fixture.bin, 'agy'));
+    writeFileSync(join(target, 'fc-status/SKILL.md'), 'local edit');
+    const removed = runInstaller(fixture, ['--agy', '--project', '--uninstall'], fixture.project);
+    expect(removed.status, removed.stderr).toBe(0);
+    expect(existsSync(join(target, 'ship/SKILL.md'))).toBe(false);
+    expect(readFileSync(join(target, 'fc-status/SKILL.md'), 'utf8')).toBe('local edit');
   });
 
   it('installs self-contained bundles with every relative link resolving and idempotently retires legacy Claude commands', () => {

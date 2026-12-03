@@ -1,5 +1,5 @@
 import { validRequester } from './status.mjs';
-import { validAuthority, currentAuthority } from './status.mjs';
+import { BACKENDS, validAuthority, currentAuthority } from './status.mjs';
 export { parseRunStatusFile, parsePublicRunStatus, RUN_STATUS_LAYOUT, withCurrentBoot } from './status.mjs';
 import { z } from 'zod';
 import {
@@ -29,12 +29,14 @@ export const providerPreferencesSchema = z.strictObject({
   source: z.strictObject({ model: z.enum(['role', 'settings', 'builtin']), effort: z.enum(['role', 'settings', 'builtin']) })
 });
 export type ProviderPreferences = Immutable<z.infer<typeof providerPreferencesSchema>>;
+export const backendSchema = z.enum(BACKENDS);
+export type Backend = z.infer<typeof backendSchema>;
 /** The admitted interpretation, persisted once before execution. No filesystem I/O. */
 export interface RunAuthority {
   readonly project: string;
-  readonly backend?: 'codex' | 'claude';
+  readonly backend?: Backend;
   readonly interpretation: readonly string[];
-  readonly preferences: readonly { role: Id; backend: 'codex' | 'claude'; settings: ProviderPreferences }[];
+  readonly preferences: readonly { role: Id; backend: Backend; settings: ProviderPreferences }[];
   readonly parents: readonly { path: string; original: OutputFact; mode: number }[];
   readonly outputs: readonly { path: string; absolute: string; kind: 'file' | 'directory'; admission: 'absent' | 'present' | 'either';
     original: OutputFact; write: 'project' | 'exact'; baseline: 'original-manifest';
@@ -286,7 +288,7 @@ const roleSchema = z.strictObject({
   id: idSchema,
   description: z.string(),
   prompt: z.string().default(''),
-  backend: z.enum(['codex', 'claude']),
+  backend: backendSchema,
   model: z.string().min(1),
   effort: z.string().min(1),
 });
@@ -391,7 +393,7 @@ const setupEvidenceSchema = z.preprocess(value => ignoreRetired(value, 'setupEvi
    * Absent only in a run prepared before it was recorded. */
   tree: hashSchema.optional(),
   commands: z.array(commandReceiptSchema),
-  backend: z.enum(['codex', 'claude']).optional(),
+  backend: backendSchema.optional(),
   interpretation: z.array(z.string()).optional(),
 }));
 
@@ -403,7 +405,7 @@ const sameRef = (left: Ref, right: Ref) => left.path === right.path && left.sha2
 // The engine stores and republishes it; it never interprets, matches or routes on it.
 const requesterSchema = z.custom<string>(validRequester);
 const launchSchema = z.strictObject({
-  backend: z.enum(['codex', 'claude']).optional(),
+  backend: backendSchema.optional(),
   requester: requesterSchema.optional(), run: idSchema, project: declaredPathSchema, brief: admittedBriefSchema,
   roles: z.array(roleSchema).min(1), runtime: refSchema, setup: setupEvidenceSchema,
   // `plan` is only read from journals admitted before setup decided the graph: no current writer sets it (`initialPlan` decides, `plan_committed`

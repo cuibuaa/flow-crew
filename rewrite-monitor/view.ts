@@ -250,10 +250,10 @@ const reasons = new Map(Object.entries({
 const stageName = (st: RunStageStatus) => st.id.charAt(0).toUpperCase()+st.id.slice(1).replaceAll('_',' ');
 const hm = (at: string) => `<time data-clock datetime="${escape(at)}">${escape(at)}</time>`;
 const purpose = new Map([['work','Work'],['gate','Review']]);
-const ownerKinds = new Map([['claude','Claude Code'],['codex','Codex']]);
+const ownerKinds = new Map([['claude','Claude Code'],['codex','Codex'],['agy','Antigravity']]);
 function owner(s: RunStatusFile) {
   if (s.notification.session !== 'bound') return {label:'No session',icon:'belloff',
-    tip:'No session is bound; delivery unobserved. Ask any Claude Code or Codex session; it finds the run with flowcrew status.'};
+    tip:'No session is bound; delivery unobserved. Use flowcrew status to inspect this run.'};
   const requester = s.requester ?? '', separator = requester.indexOf(':');
   const prefix = separator < 0 ? requester : requester.slice(0,separator), session = separator < 0 ? '' : requester.slice(separator+1);
   const kind = ownerKinds.get(prefix) ?? prefix;
@@ -362,7 +362,7 @@ export function summary(statuses: readonly RunStatusFile[], now: number, unavail
   const text = `Space held by ${measured.length} ended run${measured.length === 1 ? '' : 's'} not yet landed: ${measured.length ? bytes(total) : 'unmeasured'}${incomplete ? '; incomplete: some runs are unavailable or unmeasured' : ''}`;
   return chips + (measured.length || incomplete ? `<a class="s-idle" href="#runs" ${tip(text,false)} data-held="${measured.length ? total : 'unmeasured'}"><span class="ic">${icon('idle')}</span><b>${measured.length ? bytes(total) : 'unmeasured'}</b><span class="lb">${incomplete ? 'held · incomplete' : 'held, not landed'}</span></a>` : '');
 }
-export const legend = `<h3>Legend</h3><div class="lg">${[['ok','Review passed'],['dlv','Delivered by the author, not reviewed yet'],['run','Running'],['wait','Needs you'],['bad','Refused or failed'],['off','Cancelled'],['idle','Not started']].map(([tone,text])=>`<span class="sw s-${tone}"><span class="node">${icon(tone)}</span></span><span>${text}</span>`).join('')}<span class="sw"><span class="node sq"></span></span><span>Square node: a review stage</span><span class="sw">${icon('bell')}</span><span>A session is bound to this run; delivery unobserved</span><span class="sw">${icon('belloff')}</span><span>No session is bound to this run</span><span class="sw"><span class="p gap" style="width:24px;height:10px"></span></span><span>Paused or parked</span><span class="sw"><span class="stub"></span></span><span>Stage not started (fixed length)</span></div><p>Timed segments show recorded time; untimed tries show outcomes only. Hover or tap anything for details. Read-only: act in your Claude Code or Codex session.</p>`;
+export const legend = `<h3>Legend</h3><div class="lg">${[['ok','Review passed'],['dlv','Delivered by the author, not reviewed yet'],['run','Running'],['wait','Needs you'],['bad','Refused or failed'],['off','Cancelled'],['idle','Not started']].map(([tone,text])=>`<span class="sw s-${tone}"><span class="node">${icon(tone)}</span></span><span>${text}</span>`).join('')}<span class="sw"><span class="node sq"></span></span><span>Square node: a review stage</span><span class="sw">${icon('bell')}</span><span>A session is bound to this run; delivery unobserved</span><span class="sw">${icon('belloff')}</span><span>No session is bound to this run</span><span class="sw"><span class="p gap" style="width:24px;height:10px"></span></span><span>Paused or parked</span><span class="sw"><span class="stub"></span></span><span>Stage not started (fixed length)</span></div><p>Timed segments show recorded time; untimed tries show outcomes only. Hover or tap anything for details. This dashboard is read-only. Act in the session that launched the run.</p>`;
 
 export const script = `
 const icon = name => '<svg class="i" aria-hidden="true"><use href="#i-' + name + '"/></svg>';

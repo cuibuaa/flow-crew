@@ -33,7 +33,10 @@ Claude uses stream-json input and output. It sends the initial prompt as a user 
 A single reader consumes new raw-file bytes while the provider runs; it needs no filesystem watcher. Final
 decoding or native exit closes stdin. The final root result ends the invocation: Claude
 gets 2 s to exit, then the owner is closed. Codex keeps exec with its configuration and rules isolation
-flags. Both backends follow the same [guidance delivery contract](operations.md#inspect-guide-and-stop).
+flags. Antigravity uses streaming JSON and a fresh conversation per invocation. FlowCrew
+supplies stage instructions and the answer schema through a temporary custom agent in
+invocation scratch. It reads the final root response after `result` and validates it through
+the normal settlement path. All backends follow the same [guidance delivery contract](operations.md#inspect-guide-and-stop).
 
 ## Owners
 

@@ -13,7 +13,7 @@
 
 <p align="center"><a href="#take-off">Take off</a> · <a href="#the-destination-is-a-brief">Write a brief</a> · <a href="#how-the-crew-flies">How it flies</a> · <a href="#why-trust-the-landing">Why trust it</a></p>
 
-<p align="center"><b>FlowCrew runs Claude Code or Codex on long coding and research tasks, for hours or days, while you get on with your own work.</b></p>
+<p align="center"><b>FlowCrew runs Codex, Claude Code or Google Antigravity on long coding and research tasks, for hours or days, while you get on with your own work.</b></p>
 
 <p align="center"><b>Left, engineering:</b> land on the runway, every criterion passed by an independent review and every required check run by the engine.<br><b>Right, research:</b> find new land, a result that beats today's best on a frozen evaluator, or a record that nothing did.</p>
 
@@ -31,7 +31,7 @@ FlowCrew starts the agent from a written goal, has a separate reviewer judge the
 
 ## Take off
 
-1. **Install.** You need Node.js 22.22.2+, Git, Python 3 and rsync, plus an authenticated Codex CLI or Claude Code for live work:
+1. **Install.** You need Node.js 22.22.2+, Git, Python 3 and rsync, plus an authenticated Codex CLI, Claude Code or Antigravity CLI (`agy`) for live work:
 
    ```bash
    git clone https://github.com/cuibuaa/flow-crew.git
@@ -43,7 +43,7 @@ FlowCrew starts the agent from a written goal, has a separate reviewer judge the
    ```
 
    [Installation details](guide/getting-started.md).
-2. In Claude Code or Codex, describe where you want to end up and type `/ship` (Claude Code) or `$ship` (Codex). It writes the brief with you, checks it, and asks you to confirm the exact saved brief before anything starts.
+2. Describe where you want to end up and type `/ship` in Claude Code or Antigravity CLI, or `$ship` in Codex. It writes the brief with you, checks it, and asks you to confirm the exact saved brief before anything starts. From a shell, use `flowcrew setup <brief> --backend agy` to select Antigravity for a run. [Antigravity setup](guide/getting-started.md#use-google-antigravity).
 3. Go back to your own work. Check in any time with `/fc-status` (Codex `$fc-status`), which can also open the dashboard. To steer, stop or keep the results, ask the session that launched the run.
 
 > [!WARNING]
@@ -73,7 +73,7 @@ flowchart LR
 | On a flight deck | In FlowCrew |
 | --- | --- |
 | No flight plan from the passenger | The brief states the destination. The [brief contract](guide/brief-contract.md) defines the workflow; [operations](guide/operations.md#runtime-pin-and-restart) covers upgrades. |
-| Pilot flying | Your existing agent CLIs, Codex or Claude Code, do the work. |
+| Pilot flying | Your existing agent CLI does the work. |
 | Pilot monitoring | A separate review judges the result against your criteria. Nobody grades their own work. |
 | Go-around | Rejected work is repaired and returns to the same review. |
 | Frozen instruments | Frozen tests, evaluators and data are checked against their original bytes at the end of every attempt. Changes are put back; if the original can't be proven back, the run stops and keeps the evidence. |
@@ -85,7 +85,7 @@ Provider approval prompts are disabled. Setup may read native model and effort d
 
 ## Cost and what limits a run
 
-FlowCrew has no billing of its own: every model call goes through your own Codex or Claude Code CLI and its login, so it counts against that subscription or API account.
+Every model call goes through the selected CLI and its login, so it counts against that subscription or API account.
 There is no cap on total spend, tokens or time, and FlowCrew cannot predict what a run will cost.
 Unproductive tries pause the run under the [holding pattern](guide/operations.md#inspect-guide-and-stop).
 Command timing and attention notices follow the [command rules](guide/brief-contract.md#inputs-outputs-and-validation).

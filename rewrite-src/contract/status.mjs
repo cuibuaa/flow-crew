@@ -41,7 +41,8 @@ const ref = record({path: value => literalPath(value, false), sha256: hash});
 /** @type {Check} */
 const timestamp = value => text(value) && /^\d{4}-\d{2}-\d{2}T(?:[01]\d|2[0-3]):[0-5]\d(?::[0-5]\d(?:\.\d+)?)?Z$/.test(value)
   && Number.isFinite(Date.parse(value)) && new Date(value).toISOString().slice(0,10) === value.slice(0,10);
-const backend = one('codex', 'claude'), roots = array(path), grant = record({writableRoots: roots, protectedRoots: roots});
+export const BACKENDS = Object.freeze(/** @type {const} */ (['codex', 'claude', 'agy']));
+const backend = one(...BACKENDS), roots = array(path), grant = record({writableRoots: roots, protectedRoots: roots});
 const original = one('absent','file','directory','other'), admission = one('absent','present','either');
 /** @type {Check} */
 const dictionary = value => object(value) && Object.values(value).every(item => text(item));

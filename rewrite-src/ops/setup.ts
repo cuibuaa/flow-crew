@@ -12,13 +12,13 @@ import { openJournal, openWriter, appendEvents } from '../records/state.js';
 import { validateRecordLayout } from '../records/content.js';
 import { hashInputs, captureTree, captureProductBase, type ContentScope } from '../records/content.js';
 import type { Brief, Ref, Result } from '../contract/brief.js';
-import { parseSetupRequest, parseSetupEvidence, parseRunRef, type RunLocation, type SetupEvidence, type SetupRequest,
-  type RunRef, type RuntimeConfig, type OutputFact, type Role, type RunAuthority } from '../contract/runtime.js';
+import { backendSchema, parseSetupRequest, parseSetupEvidence, parseRunRef, type Backend, type RunLocation,
+  type SetupEvidence, type SetupRequest, type RunRef, type RuntimeConfig, type OutputFact, type Role, type RunAuthority } from '../contract/runtime.js';
 
 /**  Explicit original brief bytes, future-run identity and main-supplied config/environment. */
 export interface SetupContext {
   readonly briefBytes: Uint8Array;
-  readonly backend: 'codex' | 'claude';
+  readonly backend: Backend;
   readonly location: RunLocation;
   readonly unit: RunRef;
   readonly configRoot: string;
@@ -28,7 +28,7 @@ export interface SetupContext {
 
 /** Prepare isolated resources and durable originals, record content observations. Commands remain deferred. */
 export async function setup(request: SetupRequest, context: SetupContext): Promise<Result<SetupEvidence>> {
-  if (!['codex', 'claude'].includes(context.backend)) return refuse('invalid', 'Select a backend before setup');
+  if (!backendSchema.safeParse(context.backend).success) return refuse('invalid', 'Select a backend before setup');
   const parsed = parseSetupRequest(request);
   if (!parsed.ok) return parsed;
   request = parsed.value;
