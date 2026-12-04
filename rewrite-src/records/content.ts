@@ -442,12 +442,14 @@ const shellWord = (value: string) => "'" + value.replaceAll("'", "'\\''") + "'";
 
 /** Write the `base` → `current` project change to `patchPath` (always, even when empty). A snapshot also records what Git cannot hold (see
  * `recordedDifferences`): those differences, in every root, follow the patch as a list of `path: what base → now`.
+ * `from` (default `base`) is the tree the change starts at; product selection stays keyed on `base`.
  * The base stays in the object store; `baseCommand` materializes its Git tree under `baseDirectory` only when the reviewer runs it, so cost
  * follows use rather than tree size. That tree has file bytes, the executable bit and symlinks; it has no other mode, empty directory or
  * special file, and a component named `.git` or starting `.fcrw-` appears as `.fcrw-` plus the hex of its name. */
-export function changeSince(journal: Journal, base: Hash, current: Hash, patchPath: string, baseDirectory: string): Promise<Result<ChangeView>> {
+export function changeSince(journal: Journal, base: Hash, current: Hash, patchPath: string, baseDirectory: string,
+  from: Hash = base): Promise<Result<ChangeView>> {
   return result(async () => {
-    const prior = await recordedTree(journal, base), next = await recordedTree(journal, current);
+    const prior = await recordedTree(journal, from), next = await recordedTree(journal, current);
     const { pairs, gone } = pairedRoots(prior, next), project = { root: projectRoot(prior), following: projectRoot(next) };
     const others = pairs.filter(({ root }) => root.path !== PROJECT);
     const diff = ['-c', 'core.quotepath=off', 'diff', '--no-color', '--no-ext-diff'];

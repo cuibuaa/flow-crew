@@ -20,6 +20,12 @@ retained as reported release history, not current guarantees or benchmark eviden
   explicit `--requester`; to keep it unbound, run setup without the variable (for example
   `env -u CLAUDE_CODE_SESSION_ID flowcrew setup …`). After `--continue` or `--resume`, pass
   `--requester claude:<session id>` explicitly, because the hook may see a different id than the setup subprocess.
+- Repair now receives only the latest rejection's blocking findings, every criterion's status and evidence, and the path of that review's files; no advisories, no overall reason. It reads the rejection from the invocation that delivered the answer.
+- A gate that reviews again also receives the change since the tree it last reviewed and its earlier blocking findings as claims to recheck.
+
+### Upgrade notes
+
+- A `rejected_repairable` gate answer must now list at least one `criterion_unmet` or `regression` finding; otherwise it is refused at receipt and the gate answers again. Runs already settled are not re-parsed. Fixtures or tools that produce repairable rejections with empty findings must add a blocking finding. The answer's JSON schema is unchanged.
 
 ## [0.12.2] - 2026-11-30
 

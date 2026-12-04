@@ -331,7 +331,9 @@ it('both wire translators enforce literal progress/final result boundaries', asy
       checkpointIds: [], roleIds: ['role'], allowBlocked: true, final, revision: 'revision', briefTexts: ['Deliver the requested work.'] });
     request = { ...request, schema: live.json };
     const value = { kind: 'gate', answer: { outcome, reason: 'observed', criteria: {
-      criterion: { status: 'pass', evidence: 'observed' } }, findings: [], remainingWork: [],
+      criterion: { status: 'pass', evidence: 'observed' } }, remainingWork: [],
+      findings: outcome === 'rejected_repairable' ? [{ id: 'f', class: 'regression', paths: [], reason: 'broke', criterionIds: ['criterion'],
+        briefQuote: 'Deliver the requested work.' }] : [],
       ...(result === undefined ? {} : { result }) } };
     expect(live.parse(value).ok).toBe(expected);
     for (const backend of ['codex', 'claude'] as const) {

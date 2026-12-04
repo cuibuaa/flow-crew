@@ -102,11 +102,14 @@ export function answerSchema(context: AnswerContext): AnswerSchema {
       .describe('One verdict for each criterion, keyed by criterion id.');
     const result = !context.final || !context.resultIds.length ? z.never().optional()
       : (accepted ? member(context.resultIds) : member(context.resultIds).optional()).describe('The brief result label that describes what was delivered.');
-    return z.strictObject({
+    const object = z.strictObject({
       outcome: z.literal(outcome), reason: z.string().min(1).describe('Why this outcome, with the decisive evidence.'), criteria,
       findings: z.array(accepted ? advisory : finding).describe('Each defect or regression you found; empty when none.'),
       remainingWork: z.array(z.string()).describe('What must still happen before the brief is met; empty when none.'), result,
     }).describe(GATE_OUTCOMES[outcome]);
+    // Receive-side only, like briefQuote: the wire schema does not show it.
+    return outcome !== 'rejected_repairable' ? object : object.refine(value => value.findings.some(item => item.class !== 'advisory'),
+      { message: 'A repairable rejection must list at least one criterion_unmet or regression finding.', path: ['findings'] });
   };
   const branches = [gateBranch('accepted'), gateBranch('rejected_repairable'), gateBranch('rejected_irreparable')];
   if (context.allowBlocked) branches.push(gateBranch('accepted_blocked'));

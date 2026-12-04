@@ -137,6 +137,7 @@ export async function provider() {
       // The repair author (the only work stage that follows a rejection) receives the gate's findings only through its actual input.
       const found = prompt.section('Findings to address');
       assert(found.includes('Synthetic finding to repair'), 'repair author receives the rejecting gate findings through its actual input');
+      assert(!found.includes('Synthetic first rejection.'), 'repair author is not sent the gate\'s overall reason');
       trace({ event: 'repair-findings', finding: found });
       answer = {status:'delivered',summary:'Addressed the finding.',caveats:[],remainingWork:[],blocks:null};
     } else if (fixture.scenario === 'dependency-reuse' && prompt.section('Findings to address') !== undefined) {

@@ -63,8 +63,15 @@ describe('gate verdict slim', () => {
     expect(schema.parse(value).ok).toBe(true);
   });
   it('keeps rejection without a violation and final assessment requirements unchanged', () => {
-    for (const outcome of ['rejected_repairable', 'rejected_irreparable'])
-      expect(answerSchema(context).parse(answer(outcome)).ok).toBe(true);
+    expect(answerSchema(context).parse(answer('rejected_irreparable')).ok).toBe(true);
+    expect(answerSchema(context).parse(answer('rejected_repairable', undefined, [finding])).ok).toBe(true);
+    // A repairable rejection must name a blocking finding; advisories and criteria alone do not count.
+    const { briefQuote: _advisoryQuote, ...unquotedAdvisory } = finding;
+    const refused = answerSchema(context).parse(answer('rejected_repairable', { first: pass, last: fail }, [{ ...unquotedAdvisory, class: 'advisory' }]));
+    expect(refused).toMatchObject({ ok: false });
+    expect(JSON.stringify(refused)).toContain('A repairable rejection must list at least one criterion_unmet or regression finding.');
+    expect(answerSchema(context).parse(answer('rejected_repairable', { first: pass, last: fail }, [])).ok).toBe(false);
+    expect(answerSchema(context).parse(answer('rejected_repairable', undefined, [{ ...finding, class: 'criterion_unmet' }])).ok).toBe(true);
     const pending = { status: 'not_assessed', evidence: 'Later work remains.', reason: 'pending_work' };
     for (const outcome of ['accepted', 'accepted_blocked']) {
       const value = answer(outcome, { first: pass, last: pending });

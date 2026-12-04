@@ -195,7 +195,8 @@ it.each(['rejected_irreparable','rejected_repairable'] as const)('corrects a ref
     const briefQuote = text.includes('briefQuote must occur verbatim in the brief (whitespace normalised).')
       ? 'Reject  trailing\ninput.' : 'Invented requirement.';
     return {ok:true,value:await answerReceipt(receipt,{kind:'gate',answer:{outcome,reason:'Trailing input needs repair',
-      criteria:{correct:{status:'fail',evidence:'Independent observation',briefQuote}},findings:[],remainingWork:['Reject trailing input']}})};
+      criteria:{correct:{status:'fail',evidence:'Independent observation',briefQuote}},
+      findings:outcome === 'rejected_repairable' ? [{id:'trailing',class:'criterion_unmet',paths:[],reason:'Trailing input kept',criterionIds:['correct'],briefQuote}] : [],remainingWork:['Reject trailing input']}})};
   };
   expect(get(await runWorkflow({writer:f.execution,scope:f.scope,ports,abort:new AbortController().signal})))
     .toMatchObject(outcome === 'rejected_irreparable' ? {status:'failed',reason:'gate_irreparable'} : {status:'complete',reason:'completed'});

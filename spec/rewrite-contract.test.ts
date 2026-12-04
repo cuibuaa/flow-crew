@@ -212,6 +212,7 @@ describe('rewrite contract: executable graph and repair references', () => {
 });
 describe('rewrite contract: one typed answer owner', () => {
   const pending = { status: 'not_assessed', reason: 'pending_work', evidence: 'The declared later work has not run.' };
+  const blocker = { id: 'f1', class: 'criterion_unmet', paths: [], reason: 'Unmet.', criterionIds: ['c1'], briefQuote: 'Deliver independently reviewed evidence.' };
   const failed = { status: 'fail', evidence: 'A declared criterion remains unsatisfied.', briefQuote: 'Deliver independently reviewed evidence.' };
   const gateCases: [
     string,
@@ -235,13 +236,19 @@ describe('rewrite contract: one typed answer owner', () => {
     ['required final result', gateContext, { ...gate(), answer: { ...gate().answer, result: undefined } }, false],
     ['intermediate result label', { ...gateContext, final: false }, gate(), false],
     ['rejected result label', gateContext, { ...gate(), answer: { ...gate().answer, outcome: 'rejected_repairable', criteria: {
-     c1: failed } } }, true],
+     c1: failed }, findings: [blocker] } }, true],
     ['unknown outcome', gateContext, { ...gate(), answer: { ...gate().answer, outcome: 'maybe' } }, false],
     ['unknown nested answer field', gateContext, { ...gate(), answer: { ...gate().answer, effectivePass: true } }, false],
     ['unknown criterion field', gateContext, { ...gate(), answer: { ...gate().answer, criteria: { c1: { ...gate().answer.criteria.c1,
      score: 1 } } } }, false],
     ['wrong purpose envelope', { ...gateContext, purpose: 'work' }, gate(), false],
   ];
+  it('refuses a repairable rejection without a blocking finding on receipt only; the wire schema is unchanged', () => {
+    const value = { ...gate(), answer: { ...gate().answer, outcome: 'rejected_repairable', criteria: { c1: failed } } };
+    const schema = answerSchema(gateContext);
+    expect(schema.parse(value).ok).toBe(false);
+    expect(z.fromJSONSchema(schema.json).safeParse(value).success).toBe(true);
+  });
   it.each(gateCases)('%s', (_name, context, value, admitted) => {
     const schema = answerSchema(context);
     expect(schema.parse(value).ok).toBe(admitted);
@@ -265,7 +272,7 @@ describe('rewrite contract: one typed answer owner', () => {
   ] as const;
   it.each(labelCases)('result grammar final=%s labels=%j outcome=%s result=%j', (final, resultIds, outcome, result, expected) => {
     const schema = answerSchema({ ...gateContext, final, resultIds: [...resultIds], allowBlocked: true });
-    const value = { ...gate(), answer: { ...gate().answer, outcome, result } };
+    const value = { ...gate(), answer: { ...gate().answer, outcome, result, findings: outcome === 'rejected_repairable' ? [blocker] : [] } };
     expect(schema.parse(value).ok).toBe(expected);
     expect(z.fromJSONSchema(schema.json).safeParse(value).success).toBe(expected);
   });

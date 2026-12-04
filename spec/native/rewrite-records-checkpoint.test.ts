@@ -195,6 +195,25 @@ it('checkpoint identity cannot substitute a different tree for authenticated Git
   expect((await materializeCheckpoint(scope, writer, forged)).ok).toBe(false);
   expect(await readFile(join(scope.layout.project, 'late-work'), 'utf8')).toBe('must survive refusal');
 });
+it('measures a change from an earlier tree when asked, and from the base otherwise', async () => {
+  const project = scope.layout.project, view = join(root, 'view-from');
+  await mkdir(view);
+  await writeFile(join(project, 'edit.txt'), 'one\n');
+  const base = known(await captureTree(scope));
+  await writeFile(join(project, 'edit.txt'), 'two\n');
+  const middle = known(await captureTree(scope));
+  await writeFile(join(project, 'edit.txt'), 'three\n');
+  const current = known(await captureTree(scope));
+  const patchPath = join(view, 'since.patch');
+  const since = known(await changeSince(scope.journal, base, current, patchPath, join(view, 'reviewed'), middle));
+  const patch = await readFile(patchPath, 'utf8');
+  expect(patch).toContain('-two');
+  expect(patch).not.toContain('-one');
+  execFileSync('sh', ['-c', since.baseCommand]);
+  expect(await readFile(join(view, 'reviewed', 'edit.txt'), 'utf8')).toBe('two\n');
+  known(await changeSince(scope.journal, base, current, patchPath, join(view, 'base')));
+  expect(await readFile(patchPath, 'utf8')).toContain('-one');
+});
 it('describes the change since a base as a patch file, a diffstat, and a command that extracts the base on demand', async () => {
   const project = scope.layout.project, view = join(root, 'view');
   await mkdir(view);

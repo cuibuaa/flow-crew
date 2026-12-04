@@ -153,7 +153,7 @@ it.each([['unchanged source','nothing',1],['an author change in between','author
         return {ok:true,value:{...receipt,before,after:await f.tree()}};
       }
       if (request.stage.purpose !== 'gate' || reviews++ !== 0) return {ok:true,value:receipt};
-      const answer={kind:'gate' as const,answer:{outcome:'rejected_repairable' as const,reason:'Exercise the fixed repair return',criteria:{correct:{status:'fail' as const,evidence:'Needs another author visit',briefQuote:'Deliver reviewed work'}},findings:[],remainingWork:['Repair']}};
+      const answer={kind:'gate' as const,answer:{outcome:'rejected_repairable' as const,reason:'Exercise the fixed repair return',criteria:{correct:{status:'fail' as const,evidence:'Needs another author visit',briefQuote:'Deliver reviewed work'}},findings:[{id:'unmet',class:'criterion_unmet' as const,paths:[],reason:'Needs another author visit',criterionIds:['correct'],briefQuote:'Deliver reviewed work'}],remainingWork:['Repair']}};
       return {ok:true,value:{...receipt,answer,answerRef:get(await putEvidence(f.journal,Buffer.from(JSON.stringify(answer))))}};
     };
     expect(get(await runWorkflow({writer:f.execution,scope:f.scope,ports,abort:new AbortController().signal}))).toMatchObject({status:'complete'});

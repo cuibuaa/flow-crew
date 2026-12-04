@@ -36,6 +36,21 @@ Quotes cannot span separate declarations. Passing criteria and advisory findings
 Both `accepted` and `accepted_blocked` refuse any `fail` criterion or `criterion_unmet`
 or `regression` finding. Advisory findings are allowed with acceptance and do not create
 another repair/routing channel.
+
+A `rejected_repairable` answer must list at least one `criterion_unmet` or `regression`
+finding; an answer with none is refused at receipt, naming that rule, and the gate answers again.
+
+**Repair input.** The repair stage receives only the blocking findings (`criterion_unmet`,
+`regression`) of the latest rejection, with their text; every criterion's status with the
+reviewer's account of what it ran and saw; and the absolute path of that review's files. It does
+not receive advisories or the review's overall reason. It is asked to fix the blocking findings at
+their cause and keep the passing criteria passing.
+
+**Re-review input.** A gate that reviews again also receives the change since the tree that same
+gate stage last reviewed, whatever that review decided (`since-review.patch` in its workspace,
+including changes to declared outputs outside the working copy), and that review's blocking
+findings as claims to recheck, not as established facts. The whole change from the base is still
+under review. The first review of a run is unchanged.
 `accepted_blocked` requires brief `allowBlocked`. A final accepting gate must select a
 declared result if finite result labels exist; their text/IDs are opaque to code.
 
