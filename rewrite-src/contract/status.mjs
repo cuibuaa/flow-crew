@@ -22,6 +22,9 @@ const text = value => typeof value === 'string';
 const bool = value => typeof value === 'boolean';
 // Requester is an opaque identity, shared with launch parsing.
 export const validRequester = text;
+/** The `claude:<id>` requester for a Claude Code session id, or undefined when the id cannot name a watchable session. Shared by setup and the session hook. @param {unknown} session @returns {string | undefined} */
+export const claudeRequester = session => typeof session === 'string' && /^[A-Za-z0-9_-][A-Za-z0-9._-]*$/.test(session) && /^[A-Za-z0-9._:-]{1,200}$/.test(`claude:${session}`)
+  ? `claude:${session}` : undefined;
 /** @type {Check} */
 const natural = value => Number.isSafeInteger(value) && value >= 0;
 /** @type {Check} */

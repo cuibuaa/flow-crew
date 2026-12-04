@@ -602,6 +602,25 @@ it('setup accepts an explicit opaque requester and discloses the execution bound
   await reclaimed(admitted.json().run);
 }, 120_000);
 
+// Setup binds the run to the calling Claude Code session through the environment the CLI received; an explicit flag wins.
+it.each([
+  ['the variable and no flag bind claude:<id>', { CLAUDE_CODE_SESSION_ID: 'sess-1' }, [], 'claude:sess-1'],
+  ['an explicit flag wins over the variable', { CLAUDE_CODE_SESSION_ID: 'sess-1' }, ['--requester', 'frontend:other'], 'frontend:other'],
+  ['no variable leaves the run unbound', {}, [], undefined],
+  ['an invalid variable leaves the run unbound', { CLAUDE_CODE_SESSION_ID: 'bad id/with slash' }, [], undefined],
+  ['an empty variable leaves the run unbound', { CLAUDE_CODE_SESSION_ID: '' }, [], undefined]
+])('setup requester from the environment: %s', async (_name, extra, flag, expected) => {
+  const stdout: Buffer[] = [];
+  const exit = await main(['setup', join(root, 'brief.md'), '--config', join(root, 'config.json'), ...flag],
+    { ...context, environment: { ...context.environment, ...extra }, stdout: async bytes => { stdout.push(Buffer.from(bytes)); }, stderr: async () => undefined });
+  expect(exit).toBe(0);
+  const run = JSON.parse(Buffer.concat(stdout).toString()).run;
+  const status = (await invoke('status', run)).json();
+  expect(status.requester).toBe(expected);
+  expect(status.notification.session).toBe(expected === undefined ? 'unbound' : 'bound');
+  await reclaimed(run);
+}, 120_000);
+
 it('creation boundary reports prerequisites, uncertain INSERT and invocation-relative conflicts',async()=>{
   const {parseBrief}=await import('../../dist-rewrite/contract/brief.js');
   const prep={project:source,authority:'creation-phase',owner:await host.ownIdentity(),brief:{

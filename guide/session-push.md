@@ -5,7 +5,17 @@ Status remains available through [the CLI](cli.md#status-output) without a bound
 
 ## Status and session binding
 
-Setup accepts optional `--requester <session>` and records the binding for start. The canonical Claude hook associates
+Setup accepts optional `--requester <session>` and records the binding for start. When the flag is absent and the
+environment has a `CLAUDE_CODE_SESSION_ID` that forms a valid `claude:<session-id>` requester, setup records that
+value; Claude Code sets the variable in Bash tool and hook subprocesses to the current session id (the hook's
+`session_id`), and updates it on `/clear`. An explicit `--requester` always wins. With no variable, or a value that
+cannot form a requester, the run is unbound and setup does not fail.
+
+After `--continue`, or `--resume` without an explicit id, a subprocess may receive the initial startup id instead of
+the id the hook sees. The run is then bound to an id the hook never reports and stays unwatched: pass
+`--requester claude:<session-id>` explicitly in that case.
+
+The canonical Claude hook associates
 `claude:<session-id>` with that calling session. Its explicit configuration supplies
 exactly two keys: a nonempty array `storeRoots` of unique absolute paths and an absolute `tasksRoot` path. It reads canonical `runs/<run-id>/status.json`
 views through the canonical decoder, projects its own checklist entries and reports

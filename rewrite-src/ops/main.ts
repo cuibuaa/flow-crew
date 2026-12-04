@@ -21,6 +21,7 @@ import { readEvidence } from '../records/evidence.js';
 import { openJournal, readHostState } from '../records/state.js';
 import { readProjection } from '../records/state.js';
 import { verifyRuntime } from '../records/content.js';
+import { claudeRequester } from '../contract/status.mjs';
 import type { RunContext } from '../host/process.js';
 import { admitRun, operateRun, runUnitEntry, underControl, type RunServices } from './run.js';
 import { setup } from './setup.js';
@@ -131,11 +132,13 @@ export async function main(argv: readonly string[], context: MainContext): Promi
       for (const item of [...declaration.inputs, ...declaration.outputs.filter(output =>
         outputAdmission(output.existing) === 'present')]) await operand(() => fs.lstat(resolve(project, item.path)));
       const brief = { bytes: identifyEvidence(bytes), digest: createHash('sha256').update(bytes).digest('hex'), declaration };
+      // One owner for the binding: an explicit flag wins; otherwise the calling Claude Code session, when its id forms a valid requester.
+      const requester = values.requester === undefined ? claudeRequester(context.environment.CLAUDE_CODE_SESSION_ID) : String(values.requester);
       const authority = randomUUID(), owner = await ownIdentity();
       const location = { storeRoot, database: join(home, 'state.sqlite'), run };
       const created = await createPreparation(location, {
         project, brief, authority, owner,
-        ...(values.requester === undefined ? {} : { requester: String(values.requester) })
+        ...(requester === undefined ? {} : { requester })
       });
       creation = created.creation;
       preparationJournal = get(created);
@@ -146,7 +149,7 @@ export async function main(argv: readonly string[], context: MainContext): Promi
       preparationJournal = undefined;
       get(await enterPinned(runtime, { command: 'setup', options: {
         run, unit: JSON.stringify(unit), backend,
-        ...(values.requester === undefined ? {} : { requester: String(values.requester) })
+        ...(requester === undefined ? {} : { requester })
       } }, { ...context, storeRoot, home, runtimeRoot: pinnedRoot,
         stdin: json({ project, target, brief, runtime, plan, bytes: bytes.toString('base64') }),
         stdout: async () => undefined }));

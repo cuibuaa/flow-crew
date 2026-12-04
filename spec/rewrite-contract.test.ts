@@ -1,4 +1,4 @@
-import {displayedStageState,currentStatus} from '../rewrite-src/contract/status.mjs';
+import {displayedStageState,currentStatus,claudeRequester} from '../rewrite-src/contract/status.mjs';
 import {wireStatus} from './fixtures/rewrite-status.js';
 import { readFileSync } from 'node:fs';
 import { describe, expect, it, vi } from 'vitest';
@@ -409,6 +409,10 @@ describe('rewrite contract: one pinned unit per run and addressed journal comman
       expect(parseSetupEvidence({ ...setup, commands: [{ ...receipt, execution: { ...execution, extra: true } }] }).ok).toBe(false);
     }
   });
+  it.each([['sess-1', 'claude:sess-1'], ['3f2a9c1e-0000-4000-8000-000000000000', 'claude:3f2a9c1e-0000-4000-8000-000000000000'],
+    ['a.b_c-d', 'claude:a.b_c-d'], ['', undefined], ['.hidden', undefined], ['a/b', undefined], ['has space', undefined],
+    ['a:b', undefined], ['x'.repeat(200), undefined], [undefined, undefined], [42, undefined]])(
+    'a Claude session id %j forms requester %j', (session, expected) => { expect(claudeRequester(session)).toBe(expected); });
   it.each(['opaque identity with spaces', '', 'a/b', 'x'.repeat(201), 'claude:session', 42, null])(
     'launch and status share the opaque requester rule: %j', requester => {
       const accepted = typeof requester === 'string';

@@ -189,7 +189,6 @@ if [ -n "$CLAUDE_BIN" ]; then
   printf '✓ Claude Code skills installed and byte-verified at %s/\n' "$CLAUDE_TARGET"
   printf '%s\n' '  /ship       — write a brief and prepare a FlowCrew run'
   printf '%s\n' '  /fc-status  — check run progress'
-  printf '%s\n' '  Restart Claude Code to load the Stop wake hook (Claude >= 2.1.308).'
   INSTALLED_CLAUDE=true
   fi
 fi
@@ -240,4 +239,7 @@ elif $INSTALLED_CODEX; then
   printf '%s\n' 'Done. In Codex use $ship or choose ship from /skills.'
 else
   printf '%s\n' 'Done. No skills were installed because no requested agent CLI was found.'
+fi
+if $INSTALLED_CLAUDE; then
+  printf '%s\n' 'Next step: restart Claude Code to load the Stop wake hook (Claude >= 2.1.308).'
 fi

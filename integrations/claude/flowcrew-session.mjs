@@ -13,7 +13,7 @@ import { pathToFileURL } from 'node:url';
 /** @typedef {{storeRoot: string, run: string, id: string, created: boolean, closed: boolean, reported?: string}} Slot */
 /** @typedef {{key: string, run: string, status?: RunStatusFile, unavailable?: string, closed: boolean}} Observation */
 
-import { parseRunStatusFile, parsePublicRunStatus, statusLabel, activityNotices as notices, commandLimit, consumerDisposition } from '../../rewrite-src/contract/status.mjs';
+import { parseRunStatusFile, parsePublicRunStatus, statusLabel, activityNotices as notices, commandLimit, consumerDisposition, claudeRequester } from '../../rewrite-src/contract/status.mjs';
 /** @param {unknown} value */
 export const valid = value => parsePublicRunStatus(value).ok;
 /** @param {any} value */
@@ -26,8 +26,6 @@ const fields = (value, required, optional = []) => object(value)
 const matches = (value, pattern) => typeof value === 'string' && pattern.test(value);
 /** @param {any} value */
 const id = value => matches(value, /^[A-Za-z][A-Za-z0-9_-]*$/);
-/** @param {any} value */
-const requester = value => matches(value, /^[A-Za-z0-9._:-]{1,200}$/);
 /** @param {any} value */
 const digest = value => createHash('sha256').update(JSON.stringify(value)).digest('hex');
 
@@ -290,7 +288,7 @@ export async function waitForWake(config, session, pause = () => sleep(1000)) {
 export async function runHook(payload, config, event = 'Stop') {
   try {
     const session = payload?.session_id;
-    if (!matches(session, /^[A-Za-z0-9_-][A-Za-z0-9._-]*$/) || !requester(`claude:${session}`)) throw new Error('Invalid Claude session_id');
+    if (claudeRequester(session) === undefined) throw new Error('Invalid Claude session_id');
     if (!fields(config, ['storeRoots', 'tasksRoot'])) throw new Error('Expected exactly storeRoots and tasksRoot in hook config');
     if (!Array.isArray(config.storeRoots) || !config.storeRoots.length
       || ![...config.storeRoots, config.tasksRoot].every(path => typeof path === 'string' && isAbsolute(path)))

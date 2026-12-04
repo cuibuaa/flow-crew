@@ -8,6 +8,19 @@ retained as reported release history, not current guarantees or benchmark eviden
 
 # Changelog
 
+## [Unreleased]
+
+### Changed
+
+- `flowcrew setup` now binds the run to the calling Claude Code session when `--requester` is not given and the
+  environment carries a valid `CLAUDE_CODE_SESSION_ID`: the run records `claude:<session id>`, so the session hook
+  shows, tracks and wakes for it. An explicit `--requester` always wins; without the variable (or with a value that
+  cannot form a requester) the run stays unbound, as before.
+  Migration: runs set up inside Claude Code are now bound by default. To bind a run to another identity, pass an
+  explicit `--requester`; to keep it unbound, run setup without the variable (for example
+  `env -u CLAUDE_CODE_SESSION_ID flowcrew setup …`). After `--continue` or `--resume`, pass
+  `--requester claude:<session id>` explicitly, because the hook may see a different id than the setup subprocess.
+
 ## [0.12.2] - 2026-11-30
 
 ### Upgrade notes

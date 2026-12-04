@@ -37,7 +37,7 @@ flowcrew setup <brief>
 ```
 
 `<brief>` is the saved file's path. Optional `--project <dir>`, `--backend codex|claude`,
-`--config <file>` and `--requester <session>` belong to setup
+`--config <file>` and `--requester <session>` belong to setup (inside Claude Code, setup binds the run to the calling session by default; `--requester` overrides it)
 ([defaults](../guide/cli.md#setup-and-start)). Setup admits a run and prints `run`; it
 creates a runtime pin and project copy but runs no provider or declared command.
 Correct refusals and show any retired-key advisory from stderr. Setup success does not
