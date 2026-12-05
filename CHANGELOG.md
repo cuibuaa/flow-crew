@@ -32,6 +32,12 @@ retained as reported release history, not current guarantees or benchmark eviden
   the first minute after a Codex window closes is run unattended with that session's permissions, which is why it is information
   only. Monitor tooltips now show the outcome instead of "delivery unobserved" for bound runs that have one.
 
+### Fixed
+
+- A run could pause when its source repository was committed to or merged into while the run was working. The run's copy of the
+  repository shared its object files with the source, so Git refreshing one in the source looked like a change inside the run. Each
+  run now gets its own copy of the objects. This uses about the size of the repository's object store in extra disk per run.
+
 ### Changed
 
 - `flowcrew setup` run inside Codex now binds `codex:<CODEX_SESSION_ID>` when `--requester` is not given, as it does for Claude

@@ -1,4 +1,5 @@
 import { describe, expect, it } from 'vitest';
+import { execFileSync } from 'node:child_process';
 import { chmod, lstat, link, mkdir, readFile, rm, symlink, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import type { Ref } from "../../dist-rewrite/contract/brief.js";
@@ -38,6 +39,23 @@ it.each([
     expect(observed.result.detail).toContain('Content changed during Git capture: ');
     if (declared) expect(observed.result.detail).toBe('Content changed during Git capture: ' + target + '\n');
   }
+});
+it('a run copy shares no object file with its source, so the source re-writing an object does not fail the capture', async () => {
+  const source = join(root, 'source-repository');
+  await mkdir(source);
+  const git = (...args: string[]) => execFileSync('git', ['-C', source, '-c', 'user.name=t', '-c', 'user.email=t@example.invalid', ...args]);
+  git('init', '--template='); await writeFile(join(source, 'tracked'), 'content'); git('add', '.'); git('commit', '-m', 'base');
+  await rm(scope.layout.project, { recursive: true, force: true });
+  known(await recordOperation(scope.journal, 'construct', { module: new URL('../../dist-rewrite/ops/setup.js', import.meta.url).href,
+    method: 'importTask', args: [source, scope.layout.project, true] }));
+  const shared = (await Promise.all(execFileSync('find', [join(scope.layout.project, '.git'), '-type', 'f'], { encoding: 'utf8' }).split('\n')
+    .filter(Boolean).map(path => lstat(path)))).filter(stat => stat.nlink > 1);
+  expect(shared).toHaveLength(0);
+  const observed = known(await recordOperation<{ result: Awaited<ReturnType<typeof captureTree>>; injected: boolean }>(scope.journal, 'construct', {
+    module: new URL('./fixtures/rewrite-capture-race.mjs', import.meta.url).href,
+    method: 'captureSourceRewrite', args: [scope, source, join(source, 'tracked')] }));
+  expect(observed.injected).toBe(true);
+  expect(observed.result).toMatchObject({ ok: true });
 });
 describe('records content frozen identities', () => {
   it('hashes observed file/directory/external inputs without re-deciding admission', async () => {

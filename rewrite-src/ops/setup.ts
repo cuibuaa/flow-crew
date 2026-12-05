@@ -158,7 +158,7 @@ export async function importSource(source: string, target: string, workspace: bo
       if (await probe.done === 0 && top === await fs.realpath(source) + '\n') {
         const repository = join(staging, 'repository');
         const run = (args: string[]) => nativeExec([git, ...args], { env: {}, cwd: destination });
-        await nativeOutput(await sourceGit(source, ['clone', '--no-checkout', '--template=', '--dissociate', '--', operand, repository]));
+        await nativeOutput(await sourceGit(source, ['clone', '--no-checkout', '--no-hardlinks', '--template=', '--dissociate', '--', operand, repository]));
         await fs.rename(join(repository, '.git'), join(destination, '.git'));
         await run(['remote', 'remove', 'origin']);
         await run(['config', 'core.filemode', (await nativeOutput(await sourceGit(source,

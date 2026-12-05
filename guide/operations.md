@@ -31,7 +31,7 @@ run's workspace concurrently; unrelated edits cannot be attributed to its author
 and records a run: it captures the brief, checks declarations, input identities, output
 dispositions, source/record separation and effective settings, pins the runtime and prepares
 the project copy. The copy includes everything, including ignored files.
-For a project at the top of a Git work tree (including a linked worktree), setup clones an ordinary root repository with source HEAD, history, tags, index and filemode, without source remotes or hooks, and keeps uncommitted, untracked and ignored working bytes. Other projects have no repository. Root `.git` is checkpointed and restored with the project but never delivered.
+For a project at the top of a Git work tree (including a linked worktree), setup clones an ordinary root repository with source HEAD, history, tags, index and filemode, without source remotes or hooks, and keeps uncommitted, untracked and ignored working bytes. The repository's objects are copied, never hard-linked, so nothing done in the source repository can touch a file the run holds; this costs about the size of the source's object store in disk per run. Other projects have no repository. Root `.git` is checkpointed and restored with the project but never delivered.
 Setup rechecks imported content facts before committing preparation evidence. It executes
 no provider or declared command, so success establishes neither command feasibility nor
 validation success. `flowcrew start <run-id>` launches exactly that admitted record.

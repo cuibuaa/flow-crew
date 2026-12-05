@@ -1,5 +1,6 @@
 import { createRequire, syncBuiltinESMExports } from 'node:module';
 import { writeFileSync, utimesSync, statSync, unlinkSync, mkdirSync } from 'node:fs';
+import { execFileSync } from 'node:child_process';
 import { createInterface } from 'node:readline';
 import { captureTree, hashInputs } from '../../../dist-rewrite/records/content.js';
 import { runDeclaredCommand } from '../../../dist-rewrite/exec/command.js';
@@ -65,4 +66,8 @@ export function commandCaptureRace(request, scope, writer, input, when) {
   };
   return captureWrite(() => runDeclaredCommand(request, { scope, writer,
     process: ports, abort: new AbortController().signal }), () => writeFileSync(input, 'changed outside the command'), when, () => ended);
+}
+// A Git command in the source repository that re-writes an object it already holds (it only refreshes the file's mtime).
+export function captureSourceRewrite(scope, source, file) {
+  return captureWrite(() => captureTree(scope), () => execFileSync('git', ['-C', source, 'hash-object', '-w', '--', file]), 'during');
 }
