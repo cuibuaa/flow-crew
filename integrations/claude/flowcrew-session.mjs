@@ -11,9 +11,10 @@ import { pathToFileURL } from 'node:url';
 /** @typedef {import('../../rewrite-src/contract/runtime.js').RunStatusFile} RunStatusFile */
 /** @typedef {{storeRoots: string[], tasksRoot: string}} Config */
 /** @typedef {{storeRoot: string, run: string, id: string, created: boolean, closed: boolean, reported?: string}} Slot */
-/** @typedef {{key: string, run: string, status?: RunStatusFile, unavailable?: string, closed: boolean}} Observation */
+/** @typedef {{key: string, storeRoot?: string, run: string, status?: RunStatusFile, unavailable?: string, closed: boolean}} Observation */
 
-import { parseRunStatusFile, parsePublicRunStatus, statusLabel, activityNotices as notices, commandLimit, consumerDisposition, claudeRequester } from '../../rewrite-src/contract/status.mjs';
+import { parseRunStatusFile, parsePublicRunStatus, statusLabel, activityNotices as notices, consumerDisposition, claudeRequester, reportable, wakeIdentity } from '../../rewrite-src/contract/status.mjs';
+import { recordDelivery } from '../../rewrite-src/host/session-push.mjs';
 /** @param {unknown} value */
 export const valid = value => parsePublicRunStatus(value).ok;
 /** @param {any} value */
@@ -97,23 +98,13 @@ const details = status => `${statusLabel(status)}${status.preparationReason ? `:
   + (status.activity?.filter(item=>item.state === 'current').map(item=>`${item.source} ${item.lastTool ?? 'execution'}: ${item.summary ?? 'progress unknown'}; last progress ${item.lastEventAt ?? 'unknown'}`).join('; ') ?? '')
   + `step elapsed ${status.step.elapsedMs ?? 'unknown'} ms; historical workflow snapshot published ${status.publishedAt}; cursor ${status.journalCursor}; statusSince ${status.statusSince}`;
 
-/** Action identity excludes additive observation metadata and object field order.
- * @param {RunStatusFile} status */
-const actionIdentity = status => [
-  status.attention && [status.attention.reason, ...(commandLimit(status) ? [status.attention.cursor] : []), status.attention.detail, status.attention.condition,
-    (status.attention.obligations ?? []).map(({kind,detail,owner,members}) => [kind,detail,
-      owner && [owner.pid,owner.start,owner.boot,owner.group,owner.authority],
-      members.map(({pid,state,parent}) => [pid,state,parent]).sort((a,b) => Number(a[0])-Number(b[0]))])],
-  status.interruption && [status.interruption.detail,status.interruption.resume]
-];
 /** @param {Observation} observation */
-const transition = ({ key, status }) => status ? JSON.stringify([key, statusLabel(status), status.statusSince, actionIdentity(status), ...notices(status).map(item => item.notice?.cursor)]) : '';
+const transition = ({ key, status }) => status ? JSON.stringify([key, ...wakeIdentity(status)]) : '';
 
 // A pure step; folding these steps over an observed sequence is the Wake policy.
 /** @param {readonly Observation[]} observed @param {Readonly<Record<string, Slot>>} runs */
 export function decideWake(observed, runs) {
-  const reports = observed.filter(item => item.status && (consumerDisposition(item.status).report || item.status.interruption || notices(item.status).length > 0 || commandLimit(item.status))
-    && runs[item.key]?.reported !== transition(item));
+  const reports = observed.filter(item => item.status && reportable(item.status) && runs[item.key]?.reported !== transition(item));
   const kind = reports.length ? 'report' : observed.some(item => item.status ? consumerDisposition(item.status).task !== 'completed' : !item.closed) ? 'wait' : 'done';
   const next = { ...runs };
   for (const item of reports) next[item.key] = { ...runs[item.key], reported: transition(item) };
@@ -230,7 +221,7 @@ async function sync(config, session) {
       if (JSON.stringify(before) !== JSON.stringify(next)) publish(path, next, false, root);
       const isClosed = closed || Boolean(status && consumerDisposition(status).task === 'completed');
       if (isClosed) publish(join(root, 'closed'), true, true);
-      observed.push({ key, run, status, unavailable:source.unavailable, closed: isClosed }); runs[key] = { ...slot, created: true, closed: isClosed };
+      observed.push({ key, storeRoot, run, status, unavailable:source.unavailable, closed: isClosed }); runs[key] = { ...slot, created: true, closed: isClosed };
       break;
     }
   }
@@ -255,7 +246,12 @@ export async function observe(config, session, event) {
   if (event === 'Wake') {
     const reports = [];
     for (const item of decision.reports) {
-      if (publish(join(claims, digest(transition(item))), true, true)) reports.push(item);
+      if (publish(join(claims, digest(transition(item))), true, true)) {
+        reports.push(item);
+        // What the Claude side observes: the claimed report is returned to the session. Best effort; the claim above is unchanged.
+        try { recordDelivery(join(/** @type {string} */ (item.storeRoot), 'runs', item.run), /** @type {RunStatusFile} */ (item.status),
+          { result: 'accepted', detail: 'claimed by the Claude session hook and returned to the session (not a read receipt)' }); } catch { /* the report still goes out */ }
+      }
     }
     decision.reports = reports;
     decision.kind = reports.length ? 'report' : decideWake(observed, decision.runs).kind;

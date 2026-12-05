@@ -534,7 +534,9 @@ export interface RunStatusFile {
   readonly interruption?: { readonly detail: 'interrupted by restart' | 'interrupted'; readonly resume: string };
   readonly host: { readonly activation?: { readonly owner: Owner | null; readonly state: 'active' | 'inactive' | 'unknown'; readonly checkedAt: string | null }; readonly boot?: string; readonly readiness?: 'applied' | 'unavailable' | 'refused'; readonly interpretation: readonly string[] };
   readonly notification: { readonly session: 'bound' | 'unbound';
-    readonly scope: 'persistent-status; optional bound-session wake'; readonly transport: 'unobserved' };
+    readonly scope: 'persistent-status; optional bound-session wake'; readonly transport: 'unobserved';
+    /** Read-time overlay from the run's session-push records; never present in status.json. */
+    readonly delivery?: { readonly result: 'accepted' | 'failed' | 'timeout' | 'unconfirmed'; readonly detail: string; readonly state: string; readonly exit?: number | null; readonly at?: string } };
   readonly gates: readonly { readonly stage: Id; readonly attempt: Id; readonly scope: 'delivery'; readonly result?: string;
     readonly outcome: GateOutcome; readonly answer: Ref; readonly cursor: number }[];
 }

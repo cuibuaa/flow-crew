@@ -52,6 +52,7 @@
     "integrations/claude/flowcrew-session.mjs",
     "rewrite-src/contract/status.mjs",
     "rewrite-src/host/identity.mjs",
+    "rewrite-src/host/session-push.mjs",
     "rewrite-src/contract/lifecycle.mjs",
     "rewrite-src/contract/retirement.mjs"
   ],

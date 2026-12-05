@@ -9,13 +9,14 @@ belong to [operations](operations.md).
 
 | Command | Behavior |
 |---|---|
-| `flowcrew setup <brief> [--project <dir>] [--backend codex\|claude] [--config <file>] [--requester <session>]` | Admit a run, pin its runtime and prepare its project copy (bound to the calling Claude Code session unless `--requester` says otherwise); print `run` without launching work |
+| `flowcrew setup <brief> [--project <dir>] [--backend codex\|claude] [--config <file>] [--requester <session>]` | Admit a run, pin its runtime and prepare its project copy (bound to the calling Claude Code or Codex session unless `--requester` says otherwise); print `run` without launching work |
 | `flowcrew start <run-id>` | Launch exactly the record returned by setup; print `run` and `operation` |
 
 The project defaults to cwd. See [configuration](configuration.md) for configuration selection and backend/model/effort precedence.
 `--requester` is optional frontend identity, not a launch prerequisite. Without it, setup run inside Claude Code binds the
-run to the calling session as `claude:<id>` from the `CLAUDE_CODE_SESSION_ID` environment variable, when that value forms
-a valid requester; an explicit `--requester` always wins, and with no usable variable the run is unbound
+run to the calling session as `claude:<id>` from `CLAUDE_CODE_SESSION_ID`, and inside Codex as `codex:<id>` from `CODEX_SESSION_ID`,
+when that value forms a valid requester; an explicit `--requester` always wins, with both variables present setup binds neither and
+prints a copyable `--requester` line for each, and with no usable variable the run is unbound
 ([session binding](session-push.md#status-and-session-binding)).
 Brief input is a file path, not stdin. All options above belong to setup; start takes only
 the returned run id and never rereads the brief file.

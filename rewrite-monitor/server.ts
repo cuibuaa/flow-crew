@@ -1,4 +1,5 @@
 import { observeStatus } from '../rewrite-src/host/identity.mjs';
+import { withDelivery } from '../rewrite-src/host/session-push.mjs';
 import { lstatSync, readFileSync, readdirSync } from 'node:fs';
 import { createServer, type Server } from 'node:http';
 import { join, resolve } from 'node:path';
@@ -16,7 +17,7 @@ async function readStatus(directory: string, run: string): Promise<RunStatusFile
     const file = join(directory,run,RUN_STATUS_LAYOUT.fileName);
     if (!lstatSync(file).isFile()) return null;
     const parsed = parseRunStatusFile(JSON.parse(readFileSync(file,'utf8')));
-    return parsed.ok ? parsed.value.run === run ? await observeStatus(parsed.value) : null : parsed.kind === 'unavailable' ? parsed.detail : null;
+    return parsed.ok ? parsed.value.run === run ? withDelivery(await observeStatus(parsed.value), join(directory,run)) : null : parsed.kind === 'unavailable' ? parsed.detail : null;
   } catch { return null; }
 }
 async function page(roots: readonly string[]): Promise<string> {

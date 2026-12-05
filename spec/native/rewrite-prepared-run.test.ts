@@ -1,5 +1,5 @@
 import { DatabaseSync } from 'node:sqlite';
-import { existsSync } from 'node:fs';
+import { existsSync, readFileSync, readdirSync } from 'node:fs';
 import { spawn, spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { access, chmod, cp, mkdir, mkdtemp, readFile, readdir, rm, stat, symlink, lstat, writeFile } from 'node:fs/promises';
@@ -602,23 +602,72 @@ it('setup accepts an explicit opaque requester and discloses the execution bound
   await reclaimed(admitted.json().run);
 }, 120_000);
 
-// Setup binds the run to the calling Claude Code session through the environment the CLI received; an explicit flag wins.
+// Setup binds the run to the one calling session the environment names (Claude Code or Codex); an explicit flag wins; two sessions bind neither.
+const both = { CLAUDE_CODE_SESSION_ID: 'sess-1', CODEX_SESSION_ID: 'thread-1' };
 it.each([
-  ['the variable and no flag bind claude:<id>', { CLAUDE_CODE_SESSION_ID: 'sess-1' }, [], 'claude:sess-1'],
+  ['the Claude variable and no flag bind claude:<id>', { CLAUDE_CODE_SESSION_ID: 'sess-1' }, [], 'claude:sess-1'],
+  ['the Codex variable and no flag bind codex:<id>', { CODEX_SESSION_ID: 'thread-1' }, [], 'codex:thread-1'],
   ['an explicit flag wins over the variable', { CLAUDE_CODE_SESSION_ID: 'sess-1' }, ['--requester', 'frontend:other'], 'frontend:other'],
+  ['an explicit flag wins over both variables', both, ['--requester', 'codex:thread-9'], 'codex:thread-9'],
+  ['both variables bind neither', both, [], undefined],
+  ['an invalid Claude value leaves the valid Codex one', { CLAUDE_CODE_SESSION_ID: 'bad id/with slash', CODEX_SESSION_ID: 'thread-1' }, [], 'codex:thread-1'],
   ['no variable leaves the run unbound', {}, [], undefined],
   ['an invalid variable leaves the run unbound', { CLAUDE_CODE_SESSION_ID: 'bad id/with slash' }, [], undefined],
-  ['an empty variable leaves the run unbound', { CLAUDE_CODE_SESSION_ID: '' }, [], undefined]
+  ['an empty variable leaves the run unbound', { CODEX_SESSION_ID: '' }, [], undefined]
 ])('setup requester from the environment: %s', async (_name, extra, flag, expected) => {
-  const stdout: Buffer[] = [];
+  const stdout: Buffer[] = [], stderr: string[] = [];
   const exit = await main(['setup', join(root, 'brief.md'), '--config', join(root, 'config.json'), ...flag],
-    { ...context, environment: { ...context.environment, ...extra }, stdout: async bytes => { stdout.push(Buffer.from(bytes)); }, stderr: async () => undefined });
+    { ...context, environment: { ...context.environment, ...extra }, stdout: async bytes => { stdout.push(Buffer.from(bytes)); }, stderr: async bytes => { stderr.push(Buffer.from(bytes)); } });
   expect(exit).toBe(0);
   const run = JSON.parse(Buffer.concat(stdout).toString()).run;
   const status = (await invoke('status', run)).json();
   expect(status.requester).toBe(expected);
   expect(status.notification.session).toBe(expected === undefined ? 'unbound' : 'bound');
+  const lines = Buffer.concat(stderr).toString().split('\n').filter(line => line.includes('--requester'));
+  if (flag.length === 0 && Object.keys(extra).length === 2 && expected === undefined)
+    expect(lines).toEqual(['FlowCrew: not bound to a session (both CLAUDE_CODE_SESSION_ID and CODEX_SESSION_ID are set); to be told when the run ends, set it up with --requester claude:sess-1 (Claude Code) or --requester codex:thread-1 (Codex)']);
+  else expect(lines).toEqual([]);
   await reclaimed(run);
+}, 120_000);
+
+// A fake `codex` on PATH: the sender must reach it from the environment of the start that launched it, and never more than once per run.
+const senders = (run: string) => readdirSync('/proc').filter(pid => /^\d+$/.test(pid)).filter(pid => {
+  try { return readFileSync(`/proc/${pid}/cmdline`, 'utf8').split('\0').join(' ').includes(`session-push notify ${run}`); } catch { return false; }
+});
+it('start and every resume inside the bound Codex session share one sender; status and the monitor agree on its record after an interruption', async () => {
+  await controllerRuntime();
+  await cp(new URL('./fixtures/fake-codex.mjs', import.meta.url), join(bin, 'codex'));
+  await writeFile(join(bin, 'codex'), (await readFile(join(bin, 'codex'), 'utf8')).replace('#!/usr/bin/env node', `#!${process.execPath}`)); await chmod(join(bin, 'codex'), 0o755);
+  context = { ...context, environment: { ...context.environment, CODEX_SESSION_ID: 'thread-1', FAKE_CODEX_LOG: join(root, 'codex.log') } };
+  const setup = await invoke('setup', join(root, 'brief.md'), '--config', join(root, 'config.json'));
+  expect(setup.exit, setup.stderr).toBe(0);
+  const run = setup.json().run;
+  const start = await invoke('start', run); expect(start.exit, start.stderr).toBe(0);
+  const controller = start.json().operation.observation.owner;
+  try {
+    while (!existsSync(join(root, 'gate-reached')) || senders(run).length === 0) await new Promise(done => setTimeout(done, 20));
+    for (let again = 0; again < 2; again++) await invoke('resume', run); // Already running: each still launches a sender, which the lock turns away
+    await new Promise(done => setTimeout(done, 1500));
+    expect(senders(run)).toHaveLength(1);
+    // Record an outcome for the running state, then lose the controller: the observed state becomes interrupted and the outcome stays visible.
+    const directory = join(context.storeRoot, 'runs', run);
+    const published = JSON.parse(await readFile(join(directory, 'status.json'), 'utf8'));
+    const { recordDelivery } = await import('../../dist-rewrite/host/session-push.mjs');
+    recordDelivery(directory, published, { result: 'accepted', detail: 'accepted by Codex (not a read receipt)' });
+    process.kill(controller.pid, 'SIGKILL');
+    let cli: any;
+    do { await new Promise(done => setTimeout(done, 50)); cli = (await invoke('status', run)).json(); } while (cli.status !== 'interrupted' && !cli.interruption);
+    expect(cli.notification.delivery).toMatchObject({ result: 'accepted' });
+    const { startMonitor } = await import('../../dist-monitor/rewrite-monitor/server.js');
+    const server = await startMonitor({ storeRoots: [context.storeRoot], port: 0 });
+    try {
+      const html = await (await fetch(`http://127.0.0.1:${(server.address() as { port: number }).port}/`)).text();
+      expect(html).toContain('delivery accepted (running): accepted by Codex (not a read receipt)');
+    } finally { server.close(); }
+    expect(JSON.parse(await readFile(join(directory, 'status.json'), 'utf8')).notification.delivery).toBeUndefined();
+    while (senders(run).length) await new Promise(done => setTimeout(done, 50)); // an interrupted run ends its sender; a controller loss is never pushed
+    expect(existsSync(join(root, 'codex.log'))).toBe(false);
+  } finally { await invoke('cancel', run); await invoke('land', run); }
 }, 120_000);
 
 it('creation boundary reports prerequisites, uncertain INSERT and invocation-relative conflicts',async()=>{

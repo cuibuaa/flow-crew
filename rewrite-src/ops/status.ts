@@ -1,4 +1,4 @@
-import {observeStatus} from '../host/process.js';
+import {observeStatus, withDelivery} from '../host/process.js';
 import * as fs from 'node:fs';
 import { join, resolve } from 'node:path';
 import { randomUUID } from 'node:crypto';
@@ -55,5 +55,6 @@ export async function refreshRunStatus(location: RunLocation, publishedAt: strin
     return statusView(db, journal, publishedAt, activeElapsedMs);
   });
   if (!published.ok) return published;
-  return {ok:true,value:await observeStatus(activity ? {...published.value,commandActivity:activity} : published.value,boot)};
+  return {ok:true,value:withDelivery(await observeStatus(activity ? {...published.value,commandActivity:activity} : published.value,boot),
+    join(resolve(location.storeRoot), RUN_STATUS_LAYOUT.runsDirectory, location.run))};
 }

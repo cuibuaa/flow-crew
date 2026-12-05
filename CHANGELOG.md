@@ -10,7 +10,27 @@ retained as reported release history, not current guarantees or benchmark eviden
 
 ## [Unreleased]
 
+### Added
+
+- One session-notification interface for every frontend, with Codex as a second transport. A run bound to `codex:<session id>`
+  now gets the notifications the Claude hook reports (a terminal or attention state, a quiet notice, a command past its limit)
+  through `codex queue`, sent by one per-run sender (`flowcrew session-push notify <run-id>`, internal) that `start` and
+  `resume` launch from the bound session's own environment. The message is information only. Nothing is pushed for a controller
+  crash or interruption, a host restart, a cancel or a setup refusal.
+- Delivery outcomes are recorded in `runs/<run-id>/session-push/` for every frontend, in one format, and shown by
+  `flowcrew status` and the monitor in `notification.delivery` with one set of values: `accepted`, `failed` (with the reason),
+  `timeout`, `unconfirmed`. The Claude hook records `accepted` when it claims a report. `status.json` is unchanged and stays
+  readable by earlier hooks; `land` keeps the records.
+  Migration: none required. Codex runs must be set up, started and resumed outside the Codex sandbox. A message queued in about
+  the first minute after a Codex window closes is run unattended with that session's permissions, which is why it is information
+  only. Monitor tooltips now show the outcome instead of "delivery unobserved" for bound runs that have one.
+
 ### Changed
+
+- `flowcrew setup` run inside Codex now binds `codex:<CODEX_SESSION_ID>` when `--requester` is not given, as it does for Claude
+  Code. When both `CLAUDE_CODE_SESSION_ID` and `CODEX_SESSION_ID` are set, setup binds neither and prints one stderr line with a
+  copyable `--requester` for each. Migration: runs set up inside Codex are now bound by default; keep one unbound with
+  `env -u CODEX_SESSION_ID flowcrew setup …`.
 
 - `flowcrew setup` now binds the run to the calling Claude Code session when `--requester` is not given and the
   environment carries a valid `CLAUDE_CODE_SESSION_ID`: the run records `claude:<session id>`, so the session hook

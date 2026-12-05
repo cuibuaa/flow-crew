@@ -258,7 +258,7 @@ function owner(s: RunStatusFile) {
   const prefix = separator < 0 ? requester : requester.slice(0,separator), session = separator < 0 ? '' : requester.slice(separator+1);
   const kind = ownerKinds.get(prefix) ?? prefix;
   return {label:`${kind} · ${session.slice(0,4)}…`,icon:'bell',
-    tip:`${kind} session ${session} is bound to this run; delivery unobserved`};
+    tip:`${kind} session ${session} is bound to this run; ${s.notification.delivery ? `delivery ${s.notification.delivery.result} (${s.notification.delivery.state}): ${s.notification.delivery.detail}` : 'delivery unobserved'}`};
 }
 const endingTone = (ending: StageSegment['ending'] | null) => !ending ? 'idle'
   : ending === 'delivered' ? 'dlv' : ending === 'cancelled' ? 'off' : ending === 'invalid_answer' ? 'wait' : 'bad';

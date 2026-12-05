@@ -1,6 +1,8 @@
 import { outputAdmission } from '../exec/policy.js';
 import { recorderFactory, workflowPorts } from './ports.js';
-import { ownIdentity, performOperation } from '../host/process.js';
+import { notify, ownIdentity, performOperation, pushes } from '../host/process.js';
+import { spawn } from 'node:child_process';
+import { fileURLToPath } from 'node:url';
 import { parseArgs } from 'node:util';
 import { randomUUID } from 'node:crypto';
 import { createHash } from 'node:crypto';
@@ -21,7 +23,7 @@ import { readEvidence } from '../records/evidence.js';
 import { openJournal, readHostState } from '../records/state.js';
 import { readProjection } from '../records/state.js';
 import { verifyRuntime } from '../records/content.js';
-import { claudeRequester } from '../contract/status.mjs';
+import { sessionRequesters } from '../contract/status.mjs';
 import type { RunContext } from '../host/process.js';
 import { admitRun, operateRun, runUnitEntry, underControl, type RunServices } from './run.js';
 import { setup } from './setup.js';
@@ -77,6 +79,7 @@ export async function main(argv: readonly string[], context: MainContext): Promi
       await context.stdout(Buffer.from(HELP)); return 0;
     }
     const command = argv[0];
+    if (command === 'session-push') return sessionPush(argv.slice(1), context);
     // Setup records every option that shapes the run; start takes none.
     const grammar: Record<string, Record<string, { type: 'string' | 'boolean'; multiple?: boolean }>> = {
       setup: { project: { type: 'string' }, backend: { type: 'string' }, config: { type: 'string' }, requester: { type: 'string' } }, start: {},
@@ -132,8 +135,11 @@ export async function main(argv: readonly string[], context: MainContext): Promi
       for (const item of [...declaration.inputs, ...declaration.outputs.filter(output =>
         outputAdmission(output.existing) === 'present')]) await operand(() => fs.lstat(resolve(project, item.path)));
       const brief = { bytes: identifyEvidence(bytes), digest: createHash('sha256').update(bytes).digest('hex'), declaration };
-      // One owner for the binding: an explicit flag wins; otherwise the calling Claude Code session, when its id forms a valid requester.
-      const requester = values.requester === undefined ? claudeRequester(context.environment.CLAUDE_CODE_SESSION_ID) : String(values.requester);
+      // One owner for the binding: an explicit flag wins; otherwise the one calling session the environment names (Claude Code or Codex), never a guess between two.
+      const sessions = sessionRequesters(context.environment);
+      const requester = values.requester !== undefined ? String(values.requester) : sessions.length === 1 ? sessions[0] : undefined;
+      if (values.requester === undefined && sessions.length > 1) advisory(`FlowCrew: not bound to a session (both CLAUDE_CODE_SESSION_ID and CODEX_SESSION_ID are set); `
+        + `to be told when the run ends, set it up with --requester ${sessions[0]} (Claude Code) or --requester ${sessions[1]} (Codex)`);
       const authority = randomUUID(), owner = await ownIdentity();
       const location = { storeRoot, database: join(home, 'state.sqlite'), run };
       const created = await createPreparation(location, {
@@ -205,14 +211,26 @@ export async function main(argv: readonly string[], context: MainContext): Promi
     const intent = { id: command + '_' + randomUUID(), kind: command, run, unit, ...(command === 'start' ? {} : { expectedCursor: projection.cursor }),
       ...(command === 'guide' ? { intervention: { kind: 'guide', address: projection.invocations.flatMap(item => item.address.kind === 'stage'
         ? [{ run: item.address.run, stage: item.address.stage, attempt: item.address.attempt, invocation: item.address.invocation }] : []).at(-1) ?? null } } : {}) };
-    return await entry([command, '--run', run, '--intent', JSON.stringify(intent), ...(command === 'guide' ? ['--guidance', '-'] : [])],
+    const code = await entry([command, '--run', run, '--intent', JSON.stringify(intent), ...(command === 'guide' ? ['--guidance', '-'] : [])],
       { ...context, runtimeRoot: dirname(join(storeRoot, unit.runtime.path)), stdin: Buffer.from(positionals[1] ?? ''),
         stdout: command !== 'start' ? context.stdout : async result => context.stdout(json({ run, briefDigest: projection.brief.digest, executionBoundary,
           operation: JSON.parse(Buffer.from(result).toString()) })) });
+    // The sender takes this command's own environment, which is the bound session's PATH and CODEX_HOME; a start or resume elsewhere is shown as unconfirmed.
+    if (code === 0 && (command === 'start' || command === 'resume') && pushes(projection.launch.requester))
+      spawn(process.execPath, [fileURLToPath(new URL('../cli.js', import.meta.url)), 'session-push', 'notify', run],
+        { env: { ...context.environment, FLOWCREW_STORE_ROOT: storeRoot, FC_HOME: home }, detached: true, stdio: 'ignore' }).unref();
+    return code;
   } catch (error) {
     await refusePreparation(preparationJournal, error instanceof Error ? error.message : String(error), context);
     return reportFailure(error, context, creation);
   }
+}
+
+/** `flowcrew session-push notify <run>`: the per-run sender that start and resume launch for a pushed frontend; it answers to the environment it inherits. */
+async function sessionPush([verb, run, ...rest]: readonly string[], context: MainContext): Promise<0> {
+  if (verb !== 'notify' || run === undefined || rest.length) throw new InputError('Usage: flowcrew session-push notify <run-id>');
+  await notify(join(resolve(context.cwd, context.storeRoot), 'runs', get(parseValue(idSchema, run))), context.environment);
+  return 0;
 }
 
 /** Commit refusal through the existing writer; the transition owns admission conflicts. */
