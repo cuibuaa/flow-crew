@@ -215,7 +215,7 @@ try {
  if(!cancelled)spawnSync('nice',['-n','19',entry,'cancel',run],{encoding:'utf8',timeout:26*60_000,killSignal:'SIGKILL',env:{...process.env,...humanEnv},cwd:dirname(brief)});
 }
 `);
-  const environment = { PATH: process.env.PATH, HOME: home, USERPROFILE: home, TMPDIR: root, TMP: root, TEMP: root };
+  const environment = { PATH: process.env.PATH, HOME: home, USERPROFILE: home, XDG_CONFIG_HOME: join(root, 'xdg-config'), TMPDIR: root, TMP: root, TEMP: root };
   // An installed file reaching back into its build/install producer now finds nothing.
   await fs.rm(producer, { recursive: true });
   const output = await run(process.execPath, [driver, installed, entry, brief, producer,

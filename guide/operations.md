@@ -157,6 +157,10 @@ for the wire fields. Old files without these fields remain readable; missing fac
 
 Use the [monitor command](cli.md#read-and-steer) to open the read-only dashboard.
 
+When the review that accepted a run lists advisory findings, status, the dashboard and the end-of-run message show them as one
+"To check before accepting" list, each with the criteria it names. Findings from earlier reviews that the final review did not
+repeat are not shown, and a run with none shows no list.
+
 The header counts **Needs you**, **Running** and **Ended · 24h**. It shows one time track per run, a current-stage
 position, owning-session notification binding and collapsed evidence. An ended run that has
 not been landed also shows the space it holds, and the header adds a **held, not landed**

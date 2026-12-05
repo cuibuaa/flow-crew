@@ -14,6 +14,7 @@ process.env.TEMP = transport.TEMP;
 process.env.HOME = isolation.home;
 process.env.USERPROFILE = isolation.home;
 process.env.FC_HOME = isolation.fcHome;
+process.env.XDG_CONFIG_HOME = join(isolation.home, '.config');
 process.env.CODEX_HOME = join(isolation.home, '.codex');
 process.env.FLOWCREW_VITEST_ROOT = isolation.root;
 afterAll(() => isolation.restore());

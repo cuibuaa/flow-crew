@@ -76,6 +76,7 @@ mean the selected store has no recorded runs or its database is unavailable.
 | `status`, `currentStage`, `stopReason`, `attention` | Current availability, active stage and why operator attention is needed |
 | `journalStatus` | The committed workflow lifecycle, separate from current controller availability |
 | `focus` | The stage to look at, decided from journal facts: the running stage, the stage a parked run stopped at, or a stage needing correction; `null` when none. It can be set when `currentStage` is `null` |
+| optional `advisoryFindings` | The advisory findings of the final accepting review, each `{text, criterionIds}`: things to check before accepting. Only the review that decided the outcome counts, so a finding an earlier review made and the final one did not repeat is not listed. Absent when there are none. The monitor and the end-of-run message show the same list |
 | `gates` | Recorded gate verdicts: `stage`, `attempt`, `scope` (`delivery`), `outcome`, the answer reference, its journal `cursor` and the optional `result` label |
 | `backstop` | C2 rule, gate/failure suffixes, best pass count and continuation segment; optional v4 `pausedAt` retains the recorded backstop park time |
 | optional `checkpoints` (v4) | Count of safe saved checkpoint records and latest save time (`latestAt`); a run starts at count 0 with null time; projections older than this field omit it |

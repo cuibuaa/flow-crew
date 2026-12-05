@@ -13,7 +13,7 @@ import { pathToFileURL } from 'node:url';
 /** @typedef {{storeRoot: string, run: string, id: string, created: boolean, closed: boolean, reported?: string}} Slot */
 /** @typedef {{key: string, storeRoot?: string, run: string, status?: RunStatusFile, unavailable?: string, closed: boolean}} Observation */
 
-import { parseRunStatusFile, parsePublicRunStatus, statusLabel, activityNotices as notices, consumerDisposition, claudeRequester, reportable, wakeIdentity } from '../../rewrite-src/contract/status.mjs';
+import { parseRunStatusFile, parsePublicRunStatus, statusLabel, activityNotices as notices, consumerDisposition, claudeRequester, reportable, wakeIdentity, advisoryLines } from '../../rewrite-src/contract/status.mjs';
 import { progressLine } from '../../rewrite-src/contract/progress.mjs';
 import { recordDelivery } from '../../rewrite-src/host/session-push.mjs';
 /** @param {unknown} value */
@@ -101,7 +101,8 @@ const details = (status, now) => [
   status.usage.state === 'unknown' ? '' : `usage ${status.usage.state}`,
   status.backstop.gateSuffix || status.backstop.failureSuffix ? `gate rejections in a row ${status.backstop.gateSuffix}/3, failures in a row ${status.backstop.failureSuffix}/4` : '',
   status.attention ? `attention: ${status.attention.detail}` : '',
-  activityDetails(status)].filter(Boolean).join('; ');
+  activityDetails(status),
+  advisoryLines(status).length ? `to check before accepting: ${advisoryLines(status).join('; ')}` : ''].filter(Boolean).join('; ');
 
 /** @param {Observation} observation */
 const transition = ({ key, status }) => status ? JSON.stringify([key, ...wakeIdentity(status)]) : '';

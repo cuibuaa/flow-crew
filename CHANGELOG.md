@@ -12,6 +12,14 @@ retained as reported release history, not current guarantees or benchmark eviden
 
 ### Added
 
+- When the independent review accepts a run but lists advisory findings, `flowcrew status <run-id>`, the monitor and the message
+  to the session that launched the run now show them as one list to check before accepting, each with the criteria it names.
+  Only the review that decided the outcome counts: a finding an earlier review made and the final one dropped is not shown, and
+  a run with none shows no list. The list is an added field in the published status; nothing else about status changes.
+- A user default runtime configuration. `flowcrew setup` without `--config` now uses `$XDG_CONFIG_HOME/flowcrew/runtime.json`
+  (`~/.config/flowcrew/runtime.json` when `XDG_CONFIG_HOME` is unset or empty) when that file exists, otherwise the installed
+  default as before. FlowCrew never creates the file, `--config` still wins, an invalid user file is refused by name, and
+  setup's output now names the configuration file it used.
 - The run progress line is back. 0.12.0 dropped the 0.11 progress line from the Claude status line and the task list without
   saying so. Each active run now shows `<run> · elapsed <t> · <stage>` again, computed by the existing session hook. The 0.11
   remaining-time estimate and bar are not restored: replayed over a store of completed runs, medians of earlier stage durations

@@ -6,7 +6,7 @@ import { createHash, randomUUID } from 'node:crypto';
 import { linkSync, mkdirSync, readFileSync, readdirSync, renameSync, unlinkSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { setTimeout as sleep } from 'node:timers/promises';
-import { parseRunStatusFile, reportable, wakeIdentity, statusLabel, activityNotices, commandLimit, sessionRequester, validDelivery } from '../contract/status.mjs';
+import { parseRunStatusFile, reportable, wakeIdentity, statusLabel, activityNotices, commandLimit, advisoryLines, sessionRequester, validDelivery } from '../contract/status.mjs';
 import { observeStatus } from './identity.mjs';
 /** @typedef {import('../contract/runtime.js').RunStatusFile} RunStatusFile */
 /** @typedef {{result: 'accepted' | 'failed' | 'timeout' | 'unconfirmed', detail: string, exit?: number | null}} Outcome */
@@ -56,6 +56,7 @@ export const pushes = requester => !!frontends[requester?.slice(0, requester.ind
 /** @param {RunStatusFile} status */
 const message = status => `[FlowCrew] Run ${status.run}: ${statusLabel(status)}${commandLimit(status) ? ' (a command passed its time limit)'
   : activityNotices(status).length ? ' (no observed progress for 10 min)' : ''}. Automatic notification queued by FlowCrew for the session that started this run; it is not from the user. `
+  + (advisoryLines(status).length ? `To check before accepting: ${advisoryLines(status).join('; ')}. ` : '')
   + `Information only: no action is requested. Do not run commands, edit files, resume, cancel or land anything; at most reply with one short line. Details: flowcrew status ${status.run}`;
 
 /** @param {string} directory @param {RunStatusFile} status */

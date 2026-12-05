@@ -2,6 +2,7 @@ import { outputAdmission } from '../exec/policy.js';
 import { recorderFactory, workflowPorts } from './ports.js';
 import { notify, ownIdentity, performOperation, pushes } from '../host/process.js';
 import { spawn } from 'node:child_process';
+import { homedir } from 'node:os';
 import { fileURLToPath } from 'node:url';
 import { parseArgs } from 'node:util';
 import { randomUUID } from 'node:crypto';
@@ -124,8 +125,19 @@ export async function main(argv: readonly string[], context: MainContext): Promi
       const advisory = (line: string) => { void context.stderr(Buffer.from(line + '\n')); };
       const declaration = get(parseBrief(bytes, advisory));
       const source = resolve(import.meta.dirname, '../..');
-      const configuration = get(parseRuntime(parseJSON(await operand(() => fs.readFile(values.config ? resolve(context.cwd, String(values.config))
-        : join(source, 'config', 'runtime.json'), 'utf8'))), advisory));
+      // Order: --config, then the user's own file when it exists, then the installed default. A user file that exists is never skipped.
+      const userDirectory = context.environment.XDG_CONFIG_HOME || join(context.environment.HOME || homedir(), '.config');
+      const userFile = join(userDirectory, 'flowcrew', 'runtime.json');
+      const userText = values.config ? undefined : await fs.readFile(userFile, 'utf8').catch(error => {
+        if ((error as NodeJS.ErrnoException).code === 'ENOENT') return undefined;
+        throw new InputError(`User default configuration ${userFile} is not readable: ${String(error)}`);
+      });
+      const configFile = values.config ? resolve(context.cwd, String(values.config)) : userText === undefined ? join(source, 'config', 'runtime.json') : userFile;
+      const configuration = userText === undefined ? get(parseRuntime(parseJSON(await operand(() => fs.readFile(configFile, 'utf8'))), advisory))
+        : (() => {
+          try { return get(parseRuntime(parseJSON(userText), advisory)); }
+          catch (error) { throw new InputError(`User default configuration ${userFile} is not valid: ${error instanceof FailureError ? error.failure.detail : String(error)}`); }
+        })();
       const backend = values.backend ?? configuration.roles[0].backend;
       if (backend !== 'codex' && backend !== 'claude') throw new InputError('Backend must be codex or claude');
       const selected: RuntimeConfig = { ...configuration, roles: values.backend ? configuration.roles.map(role => ({ ...role, backend })) : configuration.roles };
@@ -160,7 +172,7 @@ export async function main(argv: readonly string[], context: MainContext): Promi
         stdin: json({ project, target, brief, runtime, plan, bytes: bytes.toString('base64') }),
         stdout: async () => undefined }));
       const projection = get(await readProjection(get(created))), prepared = projection.launch.setup;
-      await context.stdout(json({ run, brief: briefPath, project: prepared.project, briefDigest: projection.brief.digest, executionBoundary, interpretation: prepared.interpretation ?? [],
+      await context.stdout(json({ run, brief: briefPath, config: configFile, project: prepared.project, briefDigest: projection.brief.digest, executionBoundary, interpretation: prepared.interpretation ?? [],
         commands: projection.brief.declaration.commands.map(item => item.id),
         detail: `Run prepared and admitted; nothing has started. Launch it with: flowcrew start ${run}` }));
       return 0;

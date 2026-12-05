@@ -347,7 +347,7 @@ const timeout=globalThis.setTimeout;globalThis.setTimeout=(fn,ms,...args)=>timeo
 `);
     fixture.preload = preload;
   }
-  const env = { PATH: bin + ':' + process.env.PATH, HOME: home, USERPROFILE: home, FC_HOME: fcHome,
+  const env = { PATH: bin + ':' + process.env.PATH, HOME: home, USERPROFILE: home, XDG_CONFIG_HOME: join(home, '.config'), FC_HOME: fcHome,
     CODEX_HOME: join(home, '.codex'), FLOWCREW_STORE_ROOT: storeRoot, ACCEPTANCE_FIXTURE: join(root, 'fixture.json'),
     PRIVATE_ONLY: 'adapter-only', SSL_CERT_FILE: fixture.ca, HTTPS_PROXY: 'http://synthetic.invalid',
     CLAUDE_CODE_TMPDIR: fixture.nativeTmp, NODE_NO_WARNINGS: '1',

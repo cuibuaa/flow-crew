@@ -502,6 +502,8 @@ export interface RunTimeline {
 
 // Shared status fields; status.mjs owns the separate file and public-output decoders.
 export interface RunStatusFile {
+  /** Advisory findings of the final accepting review, to check before accepting; absent when it listed none. */
+  readonly advisoryFindings?: readonly { readonly text: string; readonly criterionIds: readonly Id[] }[];
   readonly guidance?: readonly GuideStatus[];
   readonly activity?: readonly ExecutionActivity[];
   /** Declared brief title, otherwise its first level-one heading; absent on historical files. */

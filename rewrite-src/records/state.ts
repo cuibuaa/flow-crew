@@ -1530,12 +1530,17 @@ export function statusView(db: DatabaseSync, journal: Journal, publishedAt: stri
   const pending = state.plan ? {...state.plan.plan,stages:state.plan.plan.stages.filter(stage =>
     !stages.some(item => item.id === stage.id && ['settled','skipped'].includes(item.state)))} : undefined;
   const held = state.heldSpace?.bytes;
+  // Only the last delivered review decides the outcome; advisories of earlier reviews it did not repeat are not open items.
+  const finalReview = attempts.filter(item => item.ending === 'delivered' && item.answer?.kind === 'gate').at(-1)?.answer;
+  const advisories = finalReview?.kind === 'gate' && finalReview.answer.outcome.startsWith('accepted')
+    ? finalReview.answer.findings.filter(item => item.class === 'advisory').map(item => ({text:item.reason,criterionIds:item.criterionIds})) : [];
   const activityOwners = currentActivityOwners(db, journal), executions = currentExecutionActivities(db, journal, activityOwners);
   return parseRunStatusFile({...(state.reclaimed ? { reclaimed: state.reclaimed } : {}),
     ...(state.heldSpace && held === undefined ? { heldSpacePending: true, retainedPaths: { run: journal.root,
       ...reclaimTargets(dirname(dirname(journal.root)), basename(journal.root), state.launch) } } : {}),...(held === undefined ? {} : {heldBytes:held}),version:4,publishedAt,run:basename(journal.root),identity,
     ...(title === undefined ? {} : {title}), briefDigest: brief.digest, sourceProject: setup.project,
     ...(state.preparationReason === undefined ? {} : { preparationReason: state.preparationReason }),
+    ...(advisories.length ? {advisoryFindings:advisories} : {}),
     ...(state.timeline?.checkpoints ? {checkpoints:state.timeline.checkpoints} : {}),
     ...((state.launch?.requester ?? state.preparation?.requester) === undefined ? {} : {requester:state.launch?.requester ?? state.preparation?.requester}),
     status:state.status,journalStatus:state.status,statusSince:state.statusSince,currentStage:state.status === 'running' ? state.currentStage : null,focus,journalCursor:saved.cursor,

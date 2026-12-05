@@ -1,7 +1,9 @@
 # Effective configuration
 
-For operators choosing runtime roles and storage. Setup selects the installed package's
-`config/runtime.json` unless `--config <file>` selects another file. It checks declarations,
+For operators choosing runtime roles and storage. Setup uses `--config <file>` when given, otherwise
+`$XDG_CONFIG_HOME/flowcrew/runtime.json` (`~/.config/flowcrew/runtime.json` when `XDG_CONFIG_HOME` is unset or empty) if you
+have written that file, otherwise the installed package's `config/runtime.json`; an invalid user file is refused, never skipped,
+and FlowCrew never creates it. Setup's output names the file it used. It checks declarations,
 input/output facts and effective settings, then records the configuration and pins the
 runtime. Start launches that record; resume uses its original pin. Project-local defaults
 do not select configuration.

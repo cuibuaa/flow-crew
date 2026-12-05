@@ -116,6 +116,8 @@ Expand a run to see tries, review results, saved checkpoints and why it stopped.
 It shows each author's live tool activity and flags a tool or command with no observed progress for 10 minutes.
 For bound Claude Code sessions, see [session binding and wake limits](guide/session-push.md). Codex users inspect runs with `$fc-status`.
 
+When the review accepts a run but lists advisory findings, the dashboard, `flowcrew status` and the message to your session show them as a short "To check before accepting" list.
+
 The dashboard is **read-only**; act in the session that launched the run.
 [Operations and controls](guide/operations.md#inspect-guide-and-stop).
 
