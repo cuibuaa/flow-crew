@@ -1,6 +1,6 @@
 import { DatabaseSync } from 'node:sqlite';
-import { existsSync, readFileSync, readdirSync } from 'node:fs';
-import { spawn, spawnSync } from 'node:child_process';
+import { existsSync } from 'node:fs';
+import { execFileSync, spawn, spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { access, chmod, cp, mkdir, mkdtemp, readFile, readdir, rm, stat, symlink, lstat, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
@@ -631,9 +631,9 @@ it.each([
 }, 120_000);
 
 // A fake `codex` on PATH: the sender must reach it from the environment of the start that launched it, and never more than once per run.
-const senders = (run: string) => readdirSync('/proc').filter(pid => /^\d+$/.test(pid)).filter(pid => {
-  try { return readFileSync(`/proc/${pid}/cmdline`, 'utf8').split('\0').join(' ').includes(`session-push notify ${run}`); } catch { return false; }
-});
+// `ps` lists command lines on Linux and macOS alike; /proc exists only on Linux.
+const senders = (run: string) => execFileSync('ps', ['-A', '-ww', '-o', 'command='], { encoding: 'utf8' }).split('\n')
+  .filter(line => line.includes(`session-push notify ${run}`));
 it('start and every resume inside the bound Codex session share one sender; status and the monitor agree on its record after an interruption', async () => {
   await controllerRuntime();
   await cp(new URL('./fixtures/fake-codex.mjs', import.meta.url), join(bin, 'codex'));
