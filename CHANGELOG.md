@@ -48,6 +48,7 @@ retained as reported release history, not current guarantees or benchmark eviden
 
 ### Changed
 
+- The work role's text is shorter: the persona, the stage outcome and the condensed Ponytail rules, without the lines that restate what the brief, the engine or the model already provides. The review's text is unchanged.
 - `flowcrew setup` run inside Codex now binds `codex:<CODEX_SESSION_ID>` when `--requester` is not given, as it does for Claude
   Code. When both `CLAUDE_CODE_SESSION_ID` and `CODEX_SESSION_ID` are set, setup binds neither and prints one stderr line with a
   copyable `--requester` for each. Migration: runs set up inside Codex are now bound by default; keep one unbound with
