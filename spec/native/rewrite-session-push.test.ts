@@ -104,7 +104,8 @@ describe('Codex transport', () => {
     publish(bound('running'));
     let release!: () => void;
     const first = notify(run, environment(), { timeoutMs: 5000, pause: () => new Promise<void>(done => { release = done; }) });
-    await new Promise(done => setTimeout(done, 300));
+    // The first sender holds the lock once it pauses; wait for that instead of a fixed delay.
+    for (let waited = 0; !release; waited += 20) { if (waited > 5000) throw new Error('first sender never paused'); await new Promise(done => setTimeout(done, 20)); }
     expect(await notify(run, environment(), quick)).toBe('busy');
     publish(bound('parked')); release();
     expect(await first).toBe('done');
