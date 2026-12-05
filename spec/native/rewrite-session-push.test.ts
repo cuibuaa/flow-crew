@@ -1,4 +1,4 @@
-import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
+import { chmodSync, copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
@@ -20,7 +20,8 @@ beforeEach(() => {
   root = mkdtempSync(join(tmpdir(), 'session-push-')); bin = join(root, 'bin'); run = join(root, 'runs', 'R'); log = join(root, 'calls.log');
   mkdirSync(bin); mkdirSync(run, { recursive: true });
   copyFileSync(new URL('./fixtures/fake-codex.mjs', import.meta.url), join(bin, 'codex'));
-  writeFileSync(join(bin, 'codex'), readFileSync(join(bin, 'codex'), 'utf8').replace('#!/usr/bin/env node', `#!${process.execPath}`), { mode: 0o755 });
+  writeFileSync(join(bin, 'codex'), readFileSync(join(bin, 'codex'), 'utf8').replace('#!/usr/bin/env node', `#!${process.execPath}`));
+  chmodSync(join(bin, 'codex'), 0o755); // The checkout's file mode is not part of the fixture.
 });
 afterEach(() => rmSync(root, { recursive: true, force: true }));
 
