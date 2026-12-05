@@ -34,19 +34,19 @@ it('projects the seven fields and updates the same task idempotently', async () 
     expect(entry).toMatchObject({ subject: 'FlowCrew RunOne', blocks: [], blockedBy: [],
       status: 'in_progress' });
     expect(entry.description).toContain(`${state}${value.stopReason ? ` (${value.stopReason})` : ''}; stage ${value.focus ?? 'none'}`);
-    expect(entry.description).toContain('usage unknown'); expect(entry.description).toContain(value.publishedAt);
+    expect(entry.description).not.toContain('usage'); expect(entry.description).not.toContain(value.publishedAt);
     await f.invoke(); expect(f.entries()).toEqual([entry]);
-    expect((await f.invoke('--statusline')).stdout).toBe(`FlowCrew: RunOne ${state}${value.focus ? `/${value.focus}` : ''}\n`);
+    expect((await f.invoke('--statusline')).stdout).toBe(`FlowCrew: RunOne · ${value.focus}\n`);
     f.publish({ ...status(), currentStage: 'NextStage', focus: 'NextStage', journalCursor: 8, statusSince: 8 });
     await f.invoke(); expect(f.entries()).toHaveLength(1); expect(f.entries()[0].id).toBe(entry.id);
-    expect(f.entries()[0].activeForm).toContain('stage NextStage'); expect(f.entries()[0].description).toContain('usage unknown');
+    expect(f.entries()[0].activeForm).toContain('stage NextStage');
   });
 it('names the published parked stage in the session entry and statusline', async () => {
     const f = fixture();
     f.publish({...status('Run','parked'),currentStage:null,focus:'work'});
     await f.invoke('SessionStart');
     expect(f.entries()[0].description).toContain('parked (attempt_failed); stage work');
-    expect((await f.invoke('--statusline')).stdout).toBe('FlowCrew: Run parked/work\n');
+    expect((await f.invoke('--statusline')).stdout).toBe('FlowCrew: Run · parked/work\n');
   });
 it('reads journal stage display through the hook file reader',async()=>{
     const version = 4;
@@ -304,11 +304,11 @@ it('clearing quiet metadata after cancellation does not replay the notice or ter
 it('uses the published readable author label in statusline and task details, with additive stages accepted',async()=>{
   const f=fixture(),value=status();
   f.publish({...value,currentStage:'r_generated',focus:'r_generated',step:{...value.step,stageLabel:'work (author-role)'},stages:[]});
-  expect((await f.invoke('--statusline')).stdout).toContain('/work (author-role)');
+  expect((await f.invoke('--statusline')).stdout).toContain('RunOne · work (author-role)');
   expect((await f.invoke('--statusline')).stdout).not.toContain('r_generated');
   expect(f.entries()[0].description).toContain('stage work (author-role)');
   f.publish({...value,focus:null,step:{...value.step,stageLabel:'work (author-role)'}});
-  expect((await f.invoke('--statusline')).stdout).not.toContain('/work (author-role)');
+  expect((await f.invoke('--statusline')).stdout).not.toContain('work (author-role)');
   expect(f.entries()[0].description).toContain('stage none');
 });
 
@@ -318,7 +318,7 @@ it('accepts optional dashboard facts and the same historical file without them',
     id:'work',purpose:'work',role:'author',after:[],goal:'Goal',instruction:'Instruction',commands:[],revision:'Revision',
     state:'running',attempts:1,lastEnding:null,verdict:null,startedAt:'2026-11-18T10:00:00Z',settledAt:null,
     summary:'Exact summary',segments:[{kind:'attempt',attempt:'Attempt',invocation:1,startedAt:'2026-11-18T10:00:00Z',endedAt:null}]}]},{}] as Partial<RunStatusFile>[]) {
-    f.publish({...base,...extra});expect((await f.invoke('--statusline')).stdout).toContain('FlowCrew: RunOne running');
+    f.publish({...base,...extra});expect((await f.invoke('--statusline')).stdout).toContain('FlowCrew: RunOne · ');
   }
 });
 
@@ -373,7 +373,7 @@ it('author quiet episodes wake once and share live tool facts with task details'
   const value={...base,version:4 as const,host:{interpretation:[],boot:owner.boot,activation:{state:'active' as const,owner,checkedAt:null}},journalCursor:8,activity:[activity],attention:null};
   f.publish(value);
   expect((await f.invoke('Wake')).stderr).toContain('author Bash; stage WorkStage: no observed progress for 10 min');
-  expect(f.entries()[0].description).toContain('author Bash: npm test; last progress 2001-01-01T00:00:00Z');
+  expect(f.entries()[0].description).not.toContain('last progress'); expect(f.entries()[0].description).not.toContain('npm test');
   expect((await observe(f.config,'session-one','Wake')).kind).toBe('wait');
   f.publish({...value,journalCursor:9,attention:null,activity:[{...activity,observation:'progress',notice:undefined}]});
   expect((await observe(f.config,'session-one','Wake')).kind).toBe('wait');

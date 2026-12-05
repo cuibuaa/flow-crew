@@ -14,6 +14,7 @@ import { pathToFileURL } from 'node:url';
 /** @typedef {{key: string, storeRoot?: string, run: string, status?: RunStatusFile, unavailable?: string, closed: boolean}} Observation */
 
 import { parseRunStatusFile, parsePublicRunStatus, statusLabel, activityNotices as notices, consumerDisposition, claudeRequester, reportable, wakeIdentity } from '../../rewrite-src/contract/status.mjs';
+import { progressLine } from '../../rewrite-src/contract/progress.mjs';
 import { recordDelivery } from '../../rewrite-src/host/session-push.mjs';
 /** @param {unknown} value */
 export const valid = value => parsePublicRunStatus(value).ok;
@@ -89,14 +90,18 @@ function entries(directory) {
 
 /** @param {RunStatusFile} status */
 const activityDetails = status => notices(status).map(item => `${'source' in item ? `${item.source} ${item.lastTool ?? 'execution'}` : `command ${item.command}`}; stage ${item.stage ?? 'none'}: ${item.notice?.message}`).join('; ');
-/** @param {RunStatusFile} status */
-const details = status => `${statusLabel(status)}${status.preparationReason ? `: ${status.preparationReason}` : ''}${status.stopReason === null ? '' : ` (${status.stopReason})`}; stage ${status.focus === null ? 'none' : status.focus === status.currentStage ? status.step.stageLabel ?? status.focus : status.focus}; `
-  + `C2 gate ${status.backstop.gateSuffix}/3, failure ${status.backstop.failureSuffix}/4; usage ${status.usage.state}; `
-  + (status.attention ? `attention: ${status.attention.detail}; ` : '')
-  + (activityDetails(status) ? `${activityDetails(status)}; ` : '')
-  + `now ${status.step.label ?? 'unknown'}; `
-  + (status.activity?.filter(item=>item.state === 'current').map(item=>`${item.source} ${item.lastTool ?? 'execution'}: ${item.summary ?? 'progress unknown'}; last progress ${item.lastEventAt ?? 'unknown'}`).join('; ') ?? '')
-  + `step elapsed ${status.step.elapsedMs ?? 'unknown'} ms; historical workflow snapshot published ${status.publishedAt}; cursor ${status.journalCursor}; statusSince ${status.statusSince}`;
+/** The one progress line: elapsed time and stage. @param {RunStatusFile} status @param {number} now */
+const progress = (status, now) => progressLine(status.run, status, now);
+/** Plain words only: no cursor, publication time, raw counters or provider tool events. @param {RunStatusFile} status @param {number} now */
+const details = (status, now) => [
+  `${statusLabel(status)}${status.preparationReason ? `: ${status.preparationReason}` : ''}${status.stopReason === null ? '' : ` (${status.stopReason})`}`,
+  `stage ${status.focus === null ? 'none' : status.focus === status.currentStage ? status.step.stageLabel ?? status.focus : status.focus}`,
+  status.step.label ? `now ${status.step.label}` : '',
+  progress(status, now),
+  status.usage.state === 'unknown' ? '' : `usage ${status.usage.state}`,
+  status.backstop.gateSuffix || status.backstop.failureSuffix ? `gate rejections in a row ${status.backstop.gateSuffix}/3, failures in a row ${status.backstop.failureSuffix}/4` : '',
+  status.attention ? `attention: ${status.attention.detail}` : '',
+  activityDetails(status)].filter(Boolean).join('; ');
 
 /** @param {Observation} observation */
 const transition = ({ key, status }) => status ? JSON.stringify([key, ...wakeIdentity(status)]) : '';
@@ -134,8 +139,8 @@ function install(source, target) {
   try { fsyncSync(fd); } finally { closeSync(fd); }
 }
 
-/** @param {Config} config @param {string} session */
-async function sync(config, session) {
+/** @param {Config} config @param {string} session @param {number} now */
+async function sync(config, session, now) {
   const owner = `claude:${session}`, directory = join(config.tasksRoot, session);
   const records = join(directory, '.flowcrew-state'), reservations = join(records, 'ids');
   durableDirectory(reservations);
@@ -166,7 +171,7 @@ async function sync(config, session) {
     const { storeRoot, run, status } = source, root = join(records, key);
     durableDirectory(root);
     const closed = read(join(root, 'closed')) === true;
-    const text = status ? details(status) : `unavailable; ${source.unavailable ?? 'status.json missing, invalid or unreadable'}`;
+    const text = status ? details(status, now) : `unavailable; ${source.unavailable ?? 'status.json missing, invalid or unreadable'}`;
     /** @param {string} taskId */
     const entry = taskId => ({ id: taskId, subject: `FlowCrew ${run}`, description: text, activeForm: `FlowCrew ${run}: ${text}`,
       status: !status ? 'in_progress' : consumerDisposition(status).task,
@@ -228,17 +233,17 @@ async function sync(config, session) {
   return { observed, runs };
 }
 
-/** @param {readonly Observation[]} observed */
-export function statusLine(observed) {
+/** @param {readonly Observation[]} observed @param {number} [now] */
+export function statusLine(observed, now = Date.now()) {
   const active = observed.filter(({ status, closed }) => status ? consumerDisposition(status).task !== 'completed' : !closed);
-  return active.length ? `FlowCrew: ${active.map(({ run, status, unavailable }) => `${run} ${status ? `${statusLabel(status)}${status.focus ? `/${status.focus === status.currentStage ? status.step.stageLabel ?? status.focus : status.focus}` : ''}${status.step.label ? `; now ${status.step.label}` : ''}` : `unavailable${unavailable ? `; ${unavailable}` : ''}`}`).join(' | ')}\n` : '';
+  return active.length ? `FlowCrew: ${active.map(({ run, status, unavailable }) => `${status ? `${progress(status, now)}${status.status === 'running' && status.step.label ? ` · now ${status.step.label}` : ''}` : `${run} unavailable${unavailable ? `; ${unavailable}` : ''}`}`).join(' | ')}\n` : '';
 }
 
 // Each transition has its own immutable claim. Filesystem exclusivity decides
 // the winner across Stop/statusline/Wake/SessionStart without a session lock.
-/** @param {Config} config @param {string} session @param {string} event */
-export async function observe(config, session, event) {
-  const { observed, runs } = await sync(config, session);
+/** @param {Config} config @param {string} session @param {string} event @param {number} [now] */
+export async function observe(config, session, event, now = Date.now()) {
+  const { observed, runs } = await sync(config, session, now);
   const claims = join(config.tasksRoot, session, '.flowcrew-wakes');
   durableDirectory(claims);
   for (const item of observed) if (read(join(claims, digest(transition(item))))) runs[item.key].reported = transition(item);
@@ -256,7 +261,7 @@ export async function observe(config, session, event) {
     decision.reports = reports;
     decision.kind = reports.length ? 'report' : decideWake(observed, decision.runs).kind;
   }
-  return { ...decision, observed, line: statusLine(observed) };
+  return { ...decision, observed, line: statusLine(observed, now) };
 }
 
 /** @param {Config} config @param {string} session @param {() => Promise<unknown>} pause */
@@ -273,15 +278,15 @@ export async function waitForWake(config, session, pause = () => sleep(1000)) {
     // A claimed report must be returned even if ownership changes afterwards.
     if (snapshot.kind !== 'wait') return {
       code: snapshot.kind === 'report' ? 2 : 0,
-      stderr: snapshot.reports.length ? `${snapshot.reports.map(({ run, status }) => `FlowCrew ${run}: ${details(/** @type {RunStatusFile} */ (status))}`).join('\n')}\nHandle these FlowCrew results or requests for attention in this session.\n` : '',
+      stderr: snapshot.reports.length ? `${snapshot.reports.map(({ run, status }) => `FlowCrew ${run}: ${details(/** @type {RunStatusFile} */ (status), Date.now())}`).join('\n')}\nHandle these FlowCrew results or requests for attention in this session.\n` : '',
     };
     await pause(); // Cadence only; never an age, duration or deadline verdict.
   }
   return { code: 0, stderr: '' };
 }
 
-/** @param {any} payload @param {any} config @param {string} event */
-export async function runHook(payload, config, event = 'Stop') {
+/** @param {any} payload @param {any} config @param {string} event @param {number} [now] */
+export async function runHook(payload, config, event = 'Stop', now = Date.now()) {
   try {
     const session = payload?.session_id;
     if (claudeRequester(session) === undefined) throw new Error('Invalid Claude session_id');
@@ -292,7 +297,7 @@ export async function runHook(payload, config, event = 'Stop') {
     if (new Set(config.storeRoots).size !== config.storeRoots.length) throw new Error('Expected unique storeRoots in hook config');
     if (!['Stop', 'SessionStart', 'Wake', '--statusline'].includes(event)) throw new Error('Unknown hook event');
     if (event === 'Wake') return { ...await waitForWake(config, session), stdout: '' };
-    const snapshot = await observe(config, session, event);
+    const snapshot = await observe(config, session, event, now);
     return { code: 0, stderr: '', stdout: event === '--statusline' ? snapshot.line : '' };
   } catch (error) {
     return { code: 0, stderr: `FlowCrew hook unavailable: ${(/** @type {Error} */ (error)).message}\n`, stdout: event === '--statusline' ? 'FlowCrew: unavailable\n' : '' };

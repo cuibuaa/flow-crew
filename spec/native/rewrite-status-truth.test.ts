@@ -52,7 +52,7 @@ it('one controller identity drives CLI single/list, published v4, monitor and ho
         expect(stalePage).not.toContain('Historical workflow snapshot');
         expect(stalePage).not.toContain('data-label="Now">Command VerifyDeclared</td>');
         const staleLine=await runHook({session_id:'status-session'},config,'--statusline');
-        expect(staleLine.stdout).toContain('Run interrupted');expect(staleLine.stdout).not.toContain('now Command VerifyDeclared');
+        expect(staleLine.stdout).toContain('Run · elapsed');expect(staleLine.stdout).toContain('interrupted');expect(staleLine.stdout).not.toContain('now Command VerifyDeclared');
         expect((await observe(config,'status-session','Wake')).reports[0]?.status.status).toBe('interrupted');
         expect(await readFile(join(f.journal.root,'status.json'),'utf8')).toBe(before);
       }
@@ -76,7 +76,7 @@ it('one controller identity drives CLI single/list, published v4, monitor and ho
       if(mode!=='live')expect(page).not.toContain('data-status="running"');
       if(mode==='live')expect(page).toContain('data-stage="work"');
       const line=await runHook({session_id:'status-session'},config,'--statusline');expect(line.stderr).toBe('');
-      expect(line.stdout).toContain(mode==='live'?`Run ${label}/work; now Command VerifyDeclared`:`Run ${label}`);
+      expect(line.stdout).toContain(mode==='live'?'Run · elapsed':`Run · elapsed`);if(mode==='live')expect(line.stdout).toContain('· work · now Command VerifyDeclared');
       if(mode!=='live')expect(line.stdout).not.toContain('now Command VerifyDeclared');
       expect(line.stdout).not.toContain('unconfined');
       const wake=await observe(config,'status-session','Wake');expect(wake.kind).toBe(mode==='live'||mode==='dead'?'wait':'report');

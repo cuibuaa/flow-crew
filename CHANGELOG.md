@@ -12,6 +12,13 @@ retained as reported release history, not current guarantees or benchmark eviden
 
 ### Added
 
+- The run progress line is back. 0.12.0 dropped the 0.11 progress line from the Claude status line and the task list without
+  saying so. Each active run now shows `<run> · elapsed <t> · <stage>` again, computed by the existing session hook. The 0.11
+  remaining-time estimate and bar are not restored: replayed over a store of completed runs, medians of earlier stage durations
+  missed the real remainder by a median of 81%, because repair rounds and waiting make runs much longer than one pass. The
+  task-list entry is now plain words (state, stage, attempt, elapsed, usage when known, "gate rejections in a row n/3" when nonzero);
+  the journal cursor, `statusSince`, snapshot publication time, raw millisecond counters and provider tool events are gone from it.
+  `status.json`, the CLI and exit codes are unchanged.
 - One session-notification interface for every frontend, with Codex as a second transport. A run bound to `codex:<session id>`
   now gets the notifications the Claude hook reports (a terminal or attention state, a quiet notice, a command past its limit)
   through `codex queue`, sent by one per-run sender (`flowcrew session-push notify <run-id>`, internal) that `start` and
