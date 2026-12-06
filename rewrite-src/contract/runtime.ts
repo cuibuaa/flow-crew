@@ -330,7 +330,6 @@ export interface BackendReply {
   readonly answerBytes?: Ref;
   readonly closure: OwnerState;
   readonly usage: Usage;
-  readonly nativeCommands: readonly Ref[];
   readonly resetAt?: string;
 }
 
@@ -502,6 +501,8 @@ export interface RunTimeline {
 
 // Shared status fields; status.mjs owns the separate file and public-output decoders.
 export interface RunStatusFile {
+  /** Advisory findings of the final accepting review, to check before accepting; absent when it listed none. */
+  readonly advisoryFindings?: readonly { readonly text: string; readonly criterionIds: readonly Id[] }[];
   readonly guidance?: readonly GuideStatus[];
   readonly activity?: readonly ExecutionActivity[];
   /** Declared brief title, otherwise its first level-one heading; absent on historical files. */
@@ -534,7 +535,9 @@ export interface RunStatusFile {
   readonly interruption?: { readonly detail: 'interrupted by restart' | 'interrupted'; readonly resume: string };
   readonly host: { readonly activation?: { readonly owner: Owner | null; readonly state: 'active' | 'inactive' | 'unknown'; readonly checkedAt: string | null }; readonly boot?: string; readonly readiness?: 'applied' | 'unavailable' | 'refused'; readonly interpretation: readonly string[] };
   readonly notification: { readonly session: 'bound' | 'unbound';
-    readonly scope: 'persistent-status; optional bound-session wake'; readonly transport: 'unobserved' };
+    readonly scope: 'persistent-status; optional bound-session wake'; readonly transport: 'unobserved';
+    /** Read-time overlay from the run's session-push records; never present in status.json. */
+    readonly delivery?: { readonly result: 'accepted' | 'failed' | 'timeout' | 'unconfirmed'; readonly detail: string; readonly state: string; readonly exit?: number | null; readonly at?: string } };
   readonly gates: readonly { readonly stage: Id; readonly attempt: Id; readonly scope: 'delivery'; readonly result?: string;
     readonly outcome: GateOutcome; readonly answer: Ref; readonly cursor: number }[];
 }
@@ -573,7 +576,6 @@ export type JournalPayload = (
   | { readonly type: 'process'; readonly receipt: ProcessReceipt }
   | { readonly type: 'invocation_reserved'; readonly invocation: Invocation }
   | { readonly type: 'attempt_received'; readonly receipt: AttemptReceipt }
-  | { readonly type: 'backstop_reconstructed'; readonly basis: number; readonly backstop: Backstop }
   | { readonly type: 'outcome_settled'; readonly address: AttemptAddress; readonly obligation: string; readonly completed: boolean;
     readonly backstop: Backstop }
   | { readonly type: 'attempt_settled'; readonly receipt: AttemptReceipt }

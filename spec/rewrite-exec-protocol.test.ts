@@ -57,7 +57,7 @@ beforeEach(async () => {
     recordProcess: async () => ({ ok: true, value: 1 }) };
   context = { journal, process: ports, privateEnvironment: { PATH: '/explicit/tools', PRIVATE_MARKER: 'synthetic-only' } };
   const schema = answerSchema({ purpose: 'work', criterionIds: ['criterion'], resultIds: [], commandIds: [], checkpointIds: [],
-   roleIds: ['role'], allowBlocked: false, final: false, revision: 'revision', briefTexts: ['Deliver the requested work.'] });
+   roleIds: ['role'], allowBlocked: false, final: false, revision: 'revision' });
   request = { attempt: { run: 'run', stage: 'stage', attempt: 'attempt', invocation: 1 },
     role: { id: 'role', backend: 'codex', model: 'operator-model', effort: 'operator-effort', prompt: 'exact role', description: '' },
     preferences: { model: 'operator-model', effort: 'operator-effort', source: { model: 'role', effort: 'role' } },
@@ -234,12 +234,18 @@ it('preserves native command envelopes without interpreting command strings or o
    aggregated_output: 'auth quota words' } };
   await stream([command, ...success('codex')]);
   const codex = get(await adapter('codex').invoke(request));
-  expect(JSON.parse(await text(codex.nativeCommands[0]))).toEqual(command);
+  const nativeEvents = async (ref: Ref) => {
+    const envelope = JSON.parse(await text(ref));
+    expect(envelope).not.toHaveProperty('nativeCommands');
+    return (await text(envelope.process.stdout)).trim().split('\n').map(line => JSON.parse(line));
+  };
+  expect((await nativeEvents(codex.raw))[0]).toEqual(command);
+  expect([...blobs.values()].some(value => Buffer.from(value).toString() === JSON.stringify(command))).toBe(false);
   const tool = { type: 'assistant', message: { content: [{ type: 'tool_use', id: 'cmd', name: 'Bash', input: { command: 'synthetic' } }] } };
   const completion = { type: 'user', message: { content: [{ type: 'tool_result', tool_use_id: 'cmd', content: 'opaque', is_error: true }] } };
   await stream([tool, completion, ...success('claude')]);
   const claude = get(await adapter('claude').invoke(request));
-  expect(claude.nativeCommands).toHaveLength(2);
+  expect((await nativeEvents(claude.raw)).slice(0, 2)).toEqual([tool, completion]);
   expect(claude.ending).toBe('delivered');
 });
 describe('recorded Codex JSON-document failure envelopes (synthetic)', () => {
@@ -328,10 +334,11 @@ it('both wire translators enforce literal progress/final result boundaries', asy
   ] as const;
   for (const [final, resultIds, outcome, result, expected] of rows) {
     const live = answerSchema({ purpose: 'gate', criterionIds: ['criterion'], resultIds: [...resultIds], commandIds: [],
-      checkpointIds: [], roleIds: ['role'], allowBlocked: true, final, revision: 'revision', briefTexts: ['Deliver the requested work.'] });
+      checkpointIds: [], roleIds: ['role'], allowBlocked: true, final, revision: 'revision' });
     request = { ...request, schema: live.json };
     const value = { kind: 'gate', answer: { outcome, reason: 'observed', criteria: {
-      criterion: { status: 'pass', evidence: 'observed' } }, findings: [], remainingWork: [],
+      criterion: { status: 'pass', evidence: 'observed' } }, remainingWork: [],
+      findings: outcome === 'rejected_repairable' ? [{ id: 'f', class: 'regression', paths: [], reason: 'broke', criterionIds: ['criterion'] }] : [],
       ...(result === undefined ? {} : { result }) } };
     expect(live.parse(value).ok).toBe(expected);
     for (const backend of ['codex', 'claude'] as const) {
@@ -355,16 +362,15 @@ it('retains partial lower counts when a later native usage record is missing one
     { type: 'turn.completed', usage: { input_tokens: 2 } }].map(value => JSON.stringify(value)).join('\n'));
   expect(await readUsage(context.journal, 'codex', [ref])).toMatchObject({ state: 'partial', input: 7, output: 3 });
 });
-it('native schema translations preserve optional commandEvidence fields', async () => {
+it('native schema translations preserve the optional result field', async () => {
   const ajv = new Ajv();
   for (const purpose of ['work', 'gate'] as const) {
     const live = answerSchema({ purpose, criterionIds: ['criterion'], resultIds: ['label'], commandIds: ['command'],
-     checkpointIds: ['checkpoint'], roleIds: ['role'], allowBlocked: true, final: true, revision: 'revision', briefTexts: ['Deliver the requested work.'] });
+     checkpointIds: ['checkpoint'], roleIds: ['role'], allowBlocked: true, final: true, revision: 'revision' });
     request = { ...request, schema: live.json };
-    const finding = { id: 'finding', paths: ['literal.txt'], reason: 'observed', criterionIds: ['criterion'], class: 'criterion_unmet', briefQuote: 'Deliver the requested work.',
-     commandEvidence: request.input };
+    const finding = { id: 'finding', paths: ['literal.txt'], reason: 'observed', criterionIds: ['criterion'], class: 'criterion_unmet' };
     const gateAnswer = { kind: 'gate', answer: { outcome: 'rejected_repairable', reason: 'observed', criteria: { criterion: {
-     status: 'fail', evidence: 'observed', briefQuote: 'Deliver the requested work.' } }, findings: [finding], remainingWork: [], result: 'label' } };
+     status: 'fail', evidence: 'observed' } }, findings: [finding], remainingWork: [], result: 'label' } };
     for (const backend of ['codex', 'claude'] as const) {
       const wire = backend === 'codex' ? codexSchema(live.json) : claudeSchema(live.json);
       const validate = ajv.compile(wire);
@@ -384,9 +390,23 @@ it('native schema translations preserve optional commandEvidence fields', async 
     }
   }
 });
+it.each(['codex', 'claude'] as const)('sends each field description once on the %s wire, however many outcomes share the field', (backend) => {
+  const live = answerSchema({ purpose: 'gate', criterionIds: ['one', 'two'], resultIds: ['label'], commandIds: [], checkpointIds: [],
+    roleIds: ['role'], allowBlocked: true, final: true, revision: 'revision' });
+  const texts: string[] = [];
+  const walk = (value: unknown): void => {
+    if (Array.isArray(value)) value.forEach(walk);
+    else if (value && typeof value === 'object') for (const [key, item] of Object.entries(value)) {
+      if (key === 'description' && typeof item === 'string') texts.push(item); else walk(item);
+    }
+  };
+  walk(backend === 'codex' ? codexSchema(live.json) : claudeSchema(live.json));
+  expect(texts.length).toBeGreaterThan(10);
+  expect(new Set(texts).size).toBe(texts.length);
+});
 it('Codex wire schema obeys strict native object syntax without weakening optional-field grammar', async () => {
   request = { ...request, schema: answerSchema({ purpose: 'gate', criterionIds: ['criterion'], commandIds: ['check'], checkpointIds: ['base'],
-      resultIds: ['result'], roleIds: ['role'], allowBlocked: true, final: false, revision: 'revision', briefTexts: ['Deliver the requested work.'] }).json };
+      resultIds: ['result'], roleIds: ['role'], allowBlocked: true, final: false, revision: 'revision' }).json };
   const wire = codexSchema(request.schema);
   await stream(success('codex'));
   get(await adapter('codex').invoke(request));
@@ -546,7 +566,6 @@ it('Claude observes child-session tools/messages without accepting a child answe
     return { ok: true, value: processReceipt };
   });
   const reply = get(await adapter('claude').invoke(request));
-  expect(reply.nativeCommands).toHaveLength(0);
   expect(JSON.parse(await text(reply.answerBytes!))).toEqual(workAnswer);
   expect(activities.map(event => event.kind)).toEqual(['tool-start', 'message', 'tool-end', 'turn-end']);
   expect(end).toHaveBeenCalledOnce();

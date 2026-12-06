@@ -5,8 +5,8 @@ import { resolve, relative, isAbsolute, dirname } from 'node:path';
 import { isDeepStrictEqual } from 'node:util';
 import type { AnswerSchema } from '../contract/answers.js';
 import { parseBrief, idSchema, type Hash, type Ref, type Result } from '../contract/brief.js';
-import { commandEvidenceLabel, currentCommandReceipts, gateReview, type CommandReceipt, type CommandReuse, type AttemptRequest } from '../contract/runtime.js';
-import { changeSince, type ContentScope } from '../records/content.js';
+import { commandEvidenceLabel, currentCommandReceipts, gateReview, type CommandReceipt, type CommandReuse, type AttemptRequest, type AttemptReceipt } from '../contract/runtime.js';
+import { changeSince, type ChangeView, type ContentScope } from '../records/content.js';
 import { readProjection } from '../records/state.js';
 import { readEvidence, decodeRefusal } from '../records/evidence.js';
 
@@ -59,8 +59,9 @@ export async function composeInput(request: AttemptRequest, schema: AnswerSchema
   const declaration = parseBrief(brief.value);
   if (!declaration.ok) return declaration;
   // Exclusive invocation workspace: a paid call cannot be entered twice.
-  const workspace = resolve(scope.layout.location.storeRoot, 'work', address.run, 'stages', address.stage, address.attempt,
-    String(address.invocation));
+  const workspaceOf = (at: { stage: string; attempt: string; invocation: number }) =>
+    resolve(scope.layout.location.storeRoot, 'work', address.run, 'stages', at.stage, at.attempt, String(at.invocation));
+  const workspace = workspaceOf(address);
   try { await mkdir(dirname(workspace), { recursive: true }); await mkdir(workspace); }
   catch (error) { return { ok: false, kind: (error as NodeJS.ErrnoException).code === 'EEXIST' ? 'conflict' : 'unavailable', detail: String(error) }; }
   try {
@@ -98,8 +99,8 @@ export async function composeInput(request: AttemptRequest, schema: AnswerSchema
     if ('instruction' in stage) add('This stage', stage.instruction);
 
     // Where the model works, and how the task's paths map onto it.
-    add('Working copy', `You work in \`${scope.layout.project}\`, a copy of the read-only source \`${state.launch.setup.project}\`; a path under the source`
-      + ` in the task means the same relative path under the copy. Write scratch files only in \`${workspace}\`.`);
+    add('Working copy', `\`${scope.layout.project}\`, a copy of the read-only source \`${state.launch.setup.project}\`; a source path in the task`
+      + ` means the same path in the copy. Scratch files go in \`${workspace}\`.`);
 
 
     // Command results, as files the model can open.
@@ -132,25 +133,36 @@ export async function composeInput(request: AttemptRequest, schema: AnswerSchema
       const patch = resolve(workspace, 'change.patch'), baseDirectory = resolve(workspace, 'base');
       const change = await changeSince(scope.journal, base, tree, patch, baseDirectory);
       if (!change.ok) return change;
-      add('Change under review', `The base is the project as it was before any stage ran. Selected changes are in \`${change.value.patch}\`:\n\n`
-        + "The working copy has an ordinary root Git repository cloned from the source when the source is the top of a work tree (including a linked worktree), with source HEAD, history, tags, index and filemode, no source remotes or hooks, and all setup working bytes. Other projects have no repository. Root `.git` is checkpointed and restored with the project but never selected for review or delivery. Provider invocations and declared commands use normal Git discovery and any explicitly supplied Git variables, without an invocation-private synthetic Git environment. Internal evidence operations retain their own Git environment. Files tracked at setup remain selected even when ignored; other files follow only the project's per-directory `.gitignore` rules, with every declared output selected even if ignored. Directory outputs contain selected children. Without Git metadata, setup's tracked set is the base minus those ignores. Host global excludes and `.git/info/exclude` do not apply.\n\n"
-        + fenced(change.value.stat || 'No change.')
-        + (change.value.unpatched ? `\n\nThe end of that file also lists ${change.value.unpatched} differences a patch cannot carry (modes, empty directories, special files).` : '')
-        + `\n\nTo get a copy of the base in \`${baseDirectory}\`, run:\n\n${fenced(change.value.baseCommand)}`
-        + '\n\nThe copy has file bytes, executable bits and symlinks only: other modes, empty directories and special files are missing, and a path component'
-        + ' named `.git` or starting `.fcrw-` appears as `.fcrw-` followed by the hex of its name.'
-        + (change.value.otherRoots.length ? `\n\nDeclared outputs outside the working copy also changed: ${change.value.otherRoots.join(', ')} (not in the patch).` : ''));
+      add('Change under review', `The base is the project before any stage ran. The change is in \`${change.value.patch}\`:\n\n`
+        + showChange(change.value)
+        + `\n\nIt covers files tracked at setup, declared outputs, and other files the project's per-directory \`.gitignore\` files do not ignore;`
+        + ' the root `.git` stays in the working copy and is not part of it.'
+        + `\n\nA copy of the base in \`${baseDirectory}\`:\n\n${fenced(change.value.baseCommand)}`
+        + '\n\nThe copy has file bytes, executable bits and symlinks only; a path component named `.git` or starting `.fcrw-` appears as `.fcrw-` and the hex of its name.'
+        + showOutputs(change.value));
+      // A re-review also sees what changed since the tree this same gate last reviewed, whatever it decided.
+      const earlier = state.attempts.findLast(item => item.address.stage === stage.id && delivered(item) && item.answer?.kind === 'gate');
+      if (earlier?.answer?.kind === 'gate') {
+        const delta = await changeSince(scope.journal, base, tree, resolve(workspace, 'since-review.patch'), resolve(workspace, 'reviewed'), earlier.before);
+        if (!delta.ok) return delta;
+        const blocking = earlier.answer.answer.findings.filter(item => item.class !== 'advisory');
+        add('Since the previous review', `The change from the tree this stage last reviewed to this one is in \`${delta.value.patch}\`:\n\n`
+          + showChange(delta.value, true) + showOutputs(delta.value, true)
+          + `\n\nA copy of that earlier tree in \`${resolve(workspace, 'reviewed')}\`:\n\n${fenced(delta.value.baseCommand)}`
+          + (blocking.length ? `\n\nIts blocking findings are claims, not facts. Say in each criterion's evidence whether its finding still reproduces on this tree.`
+            + ` That review's files are in \`${workspaceOf(earlier.address)}\`.\n\n${list(blocking, showFinding)}` : ''));
+      }
     }
 
     // What the previous gate found, for whoever repairs it.
-    const rejection = [...state.transitions].reverse().find(item => item.outcome === 'rejected_repairable' && item.next === stage.id);
-    const verdict = rejection && state.attempts.find(item => item.address.stage === rejection.stage && item.address.attempt === rejection.attempt)?.answer;
-    if (verdict?.kind === 'gate') {
-      const { answer } = verdict, failing = Object.entries(answer.criteria).filter(([, value]) => value.status === 'fail');
-      add('Findings to address', `The independent review rejected the work: ${answer.reason}`
-        + (answer.findings.length ? `\n\n${list(answer.findings, item => `${item.class}${item.paths.length ? ` in ${item.paths.join(', ')}` : ''}: ${item.reason}`
-          + (item.criterionIds.length ? ` (criteria: ${item.criterionIds.join(', ')})` : ''))}` : '')
-        + (failing.length ? `\n\nFailing criteria:\n\n${list(failing, ([id, value]) => `${id}: ${value.evidence}`)}` : ''));
+    const rejection = state.transitions.findLast(item => item.outcome === 'rejected_repairable' && item.next === stage.id);
+    const verdict = rejection && state.attempts.findLast(item => item.address.stage === rejection.stage && item.address.attempt === rejection.attempt && delivered(item));
+    if (verdict?.answer?.kind === 'gate') {
+      const { answer } = verdict.answer;
+      add('Findings to address', list(answer.findings.filter(item => item.class !== 'advisory'), showFinding)
+        + `\n\nWhat that review saw per criterion:\n\n`
+        + list(Object.entries(answer.criteria), ([id, value]) => `${id} (${value.status}): ${value.evidence}`)
+        + `\n\nIts files are in \`${workspaceOf(verdict.address)}\`.`);
     }
 
     // A refused or interrupted earlier answer from this same stage.
@@ -166,8 +178,7 @@ export async function composeInput(request: AttemptRequest, schema: AnswerSchema
       add('Your previous answer was not accepted',
         `Your previous attempt on this stage ended as ${prior.ending}.`
         + (refusals.length ? ` The refusal:\n\n${refusals.map(fenced).join('\n\n')}` : '')
-        + (prior.answerRef ? `\n\nThat answer:\n\n${fenced(await read(prior.answerRef))}` : '')
-        + '\n\nReturn a corrected answer.');
+        + (prior.answerRef ? `\n\nThat answer:\n\n${fenced(await read(prior.answerRef))}` : ''));
     }
 
     if (guides.length) add('Operator guidance', guides.join('\n\n'));
@@ -180,6 +191,15 @@ export async function composeInput(request: AttemptRequest, schema: AnswerSchema
     return { ok: false, kind: 'unavailable', detail: error instanceof Error ? error.message : String(error) };
   }
 }
+
+const delivered = (receipt: AttemptReceipt) => receipt.ending === 'delivered' && receipt.closure === 'dead';
+const showFinding = (item: { class: string; paths: readonly string[]; reason: string; criterionIds: readonly string[] }) =>
+  `${item.class}${item.paths.length ? ` in ${item.paths.join(', ')}` : ''}: ${item.reason}${item.criterionIds.length ? ` (criteria: ${item.criterionIds.join(', ')})` : ''}`;
+const showChange = (view: ChangeView, again = false) => fenced(view.stat || 'No change.')
+  + (view.unpatched ? `\n\n${again ? `As above, ${view.unpatched} more differences are not in the patch.`
+    : `The end of the patch file also lists ${view.unpatched} differences a patch cannot carry (modes, empty directories, special files).`}` : '');
+const showOutputs = (view: ChangeView, again = false) => view.otherRoots.length
+  ? `\n\n${again ? 'Elsewhere, these declared outputs changed too:' : 'Declared outputs outside the working copy also changed:'} ${view.otherRoots.join(', ')} (not in the patch).` : '';
 
 const exitText = (receipt: CommandReceipt) => receipt.execution.state === 'complete' ? `exit ${receipt.execution.exit}`
   : `${receipt.execution.state} (${receipt.execution.reason})`;

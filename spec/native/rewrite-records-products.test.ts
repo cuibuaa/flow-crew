@@ -3,10 +3,10 @@ import { mkdir, writeFile, rm } from 'node:fs/promises';
 import { join } from 'node:path';
 import { execFileSync } from 'node:child_process';
 import { captureGeneration, captureProductBase, selectProducts } from '../../dist-rewrite/records/content.js';
-import { git } from '../../dist-rewrite/records/evidence.js';
-import { root, scope, known, manifest } from './fixtures/rewrite-content.js';
+import { git, publishedEvidence } from '../../dist-rewrite/records/evidence.js';
+import { root, scope, known, manifest, declarations } from './fixtures/rewrite-content.js';
 
-it.each(['ignored new', 'admitted new', 'tracked modified', 'tracked deleted', 'nested negation', 'declared ignored'])(
+it.each(['ignored new', 'admitted new', 'tracked modified', 'tracked deleted', 'nested negation', 'declared ignored', 'ignore removed'])(
   'selects products: %s', async fact => {
     const project = scope.layout.project, source = join(root, 'source');
     await mkdir(source);
@@ -21,8 +21,8 @@ it.each(['ignored new', 'admitted new', 'tracked modified', 'tracked deleted', '
       execFileSync('git', ['init', '--template=', source]);
       execFileSync('git', ['-C', source, 'add', '--force', 'tracked']);
     }
-    const base = known(await captureGeneration(scope));
-    known(await captureProductBase(scope, source, base.sha256));
+    if (fact === 'ignore removed') await writeFile(join(project, 'tracked'), 'preexisting ignored bytes\n');
+    const base = known(await captureProductBase(scope, source));
     // Every exact selection includes a negative control, so all-observed cannot pass a positive-only assertion.
     await writeFile(join(project, 'discard'), 'unselected\n');
     let expected: string[] = [], declared: string[] = [];
@@ -38,10 +38,15 @@ it.each(['ignored new', 'admitted new', 'tracked modified', 'tracked deleted', '
       await mkdir(join(project, 'ignored'));
       await writeFile(join(project, 'ignored/result'), 'product\n');
       declared = ['ignored/result']; expected = ['ignored/result'];
+      declarations([], [{ path: 'ignored/result', kind: 'file', existing: 'replace' }]);
+    } else if (fact === 'ignore removed') {
+      await writeFile(join(project, '.gitignore'), ignore.replace('tracked\n', ''));
+      expected = ['.gitignore'];
     }
     const current = known(await captureGeneration(scope));
-    const snapshots = await Promise.all([base, current].map(async ref => (await manifest(ref)).roots[0].snapshot));
-    const selected = known(await selectProducts(scope.journal, base.sha256, snapshots, declared));
+    const original = known(await publishedEvidence(scope.journal, base));
+    const snapshots = await Promise.all([original, current].map(async ref => (await manifest(ref)).roots[0].snapshot));
+    const selected = known(await selectProducts(scope.journal, base, snapshots, declared));
     const names = (await git(scope.journal, ['diff', '--name-only', selected[0].tree, selected[1].tree])).toString().trim();
     expect(names ? names.split('\n') : []).toEqual(expected);
   });

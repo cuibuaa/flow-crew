@@ -38,7 +38,7 @@ export async function journalFixture(patch: Partial<Brief> = {}, graph?: import(
   const launch: Launch = { run: 'Run', project, brief, runtime, roles: [role], unit, plan: plan, setup: {
    project: join(root, 'source'), target: project, brief: ref.sha256, inputs: [], outputs: [], commands: [] } };
   const authority = get(interpretAuthority(declaration, {
-   project, protectedRoots: [journal.root, ...protectedStatePaths(database)], workRoot: join(root, 'work'), backend: 'codex' },
+   project, protectedRoots: [journal.root, ...protectedStatePaths(database)], workRoot: join(root, 'work') },
    declaration.outputs.map(() => 'absent')));
   const scope = { journal, brief, authority, layout: { location, project, protectedRoots: [journal.root, ...protectedStatePaths(database)] },
     projectClaim, inputBaseline: [] as import('../../dist-rewrite/contract/brief.js').Ref[], outputBaseline: [] as import('../../dist-rewrite/contract/brief.js').Ref[] };

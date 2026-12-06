@@ -19,8 +19,7 @@ flowchart LR
 
 The brief declares criteria, resources, exact commands and allowed results. Setup validates configured roles and declared commands for the [fixed workflow](brief-contract.md). The core executes one stage at a time; dependencies do not promise parallel execution. See [upgrade behavior](operations.md#runtime-pin-and-restart).
 Independent reviewers run without author guidance. The [answer schema](agent-protocol.md#answers-and-gate-verdicts)
-refuses acceptance alongside a declared violation and checks each violation's literal
-brief quote. Settlement owns answer validity; routing consumes settled facts without
+refuses acceptance alongside a declared violation. Settlement owns answer validity; routing consumes settled facts without
 revalidating them against a newer grammar. Declared command
 receipts and output preservation constrain delivery beyond a model's verdict.
 

@@ -11,10 +11,9 @@ import { openJournal, openWriter, appendEvents } from '../records/state.js';
 import { readProjection } from '../records/state.js';
 import { validateRecordRef } from '../records/evidence.js';
 import { validateRecordLayout } from '../records/content.js';
-import { frozenInputsMatch, hashInputs, readCheckpoint, materializeCheckpoint, captureTree } from '../records/content.js';
+import { settleFrozenInputs, readCheckpoint, materializeCheckpoint, captureTree } from '../records/content.js';
 import { type AdmittedPlan } from '../contract/plan.js';
 import { admitLaunch } from '../core/admission.js';
-import { reconstructBackstop } from '../core/retry.js';
 import { runWorkflow } from '../core/loop.js';
 import { settle } from '../core/settlement.js';
 import { commitDecision } from '../core/commit.js';
@@ -51,7 +50,8 @@ export async function operateRun(request: RunOperationRequest, services: RunServ
   if (!parsed.ok) return parsed;
   const { location, intent } = request;
   if (location.run !== intent.run || !idSchema.safeParse(location.run).success) return refusal('invalid', 'Run address mismatch');
-  return underControl(location, intent.unit, async ({ journal, writer, claims }) => {
+  let cancellation: Operation | undefined;
+  const result = await underControl<Operation>(location, intent.unit, async ({ journal, writer, claims }) => {
     const process = services.process(writer);
     const current = await readProjection(journal);
     if (!current.ok) return current;
@@ -124,8 +124,14 @@ export async function operateRun(request: RunOperationRequest, services: RunServ
       }
     }
     // The original pre-admission boundary stays in the intent.
-    const appended = existing ? { ok: true as const, value: intentSeq } : await appendEvents(writer, null, [{ type: 'control_intent', intent }]);
+    let appended = existing ? { ok: true as const, value: intentSeq } : await appendEvents(writer, null, [{ type: 'control_intent', intent }]);
+    if (!appended.ok && intent.kind === 'cancel') {
+      const committed = readIntent(journal, intent.id);
+      if (committed.ok && isDeepStrictEqual(committed.value.intent, intent)) appended = { ok: true, value: committed.value.seq! };
+    }
     if (!appended.ok) return appended;
+    if (intent.kind === 'cancel') cancellation = { intent, state: 'acknowledged', cursor: appended.value, observation: null,
+      evidence: [], detail: 'Cancellation intent is durable' };
     publishRunStatus(location, new Date().toISOString(), null);
     let observation: Operation['observation'] = null;
     let state: Operation['state'] = 'acknowledged';
@@ -138,16 +144,15 @@ export async function operateRun(request: RunOperationRequest, services: RunServ
         : await startRun(intent.unit, entryProgram(location, projection.launch, services), process, services.unitContext);
       if (!host.ok) {
         hostFailure = host;
-        const closurePending = isUnconfirmedClosure(host);
-        state = closurePending ? 'not_confirmed_closed' : host.kind === 'unknown' ? 'unknown' : 'refused'; detail = host.detail;
+        if (!cancellation) state = isUnconfirmedClosure(host) ? 'not_confirmed_closed' : host.kind === 'unknown' ? 'unknown' : 'refused';
+        detail = host.detail;
       } else {
         const checked = parseRunObservation(host.value);
         if (!checked.ok) return checked;
         observation = checked.value;
         if (!isDeepStrictEqual(observation.unit, intent.unit)) return refusal('conflict', 'Host changed run identity');
-        state = observation.state === 'unknown' ? 'unknown'
-          : intent.kind === 'cancel' ? 'acknowledged'
-            : observation.state === 'active' ? 'acknowledged' : 'refused';
+        if (!cancellation) state = observation.state === 'unknown' ? 'unknown'
+          : observation.state === 'active' ? 'acknowledged' : 'refused';
         detail = intent.kind === 'cancel' && ended && state === 'acknowledged' ? 'Already ended' : observation.detail;
       }
     }
@@ -160,6 +165,7 @@ export async function operateRun(request: RunOperationRequest, services: RunServ
     publishRunStatus(location, new Date().toISOString(), null);
     return operation;
   });
+  return result.ok || !cancellation ? result : { ok: true, value: { ...cancellation, detail: result.detail } };
 }
 
 /** Commit the one launch record (admission plus its initial plan, decided earlier by `initialPlan`) for a prepared run. Nothing starts: the run is `pending` until a start intent. */
@@ -204,17 +210,7 @@ export async function runUnitEntry(location: RunLocation, unit: RunRef, services
   const execute = async (): Promise<Result<Conclusion>> => {
     const journal = await openJournal(location, 'read');
     if (!journal.ok) return journal;
-    let current = await readProjection(journal.value);
-    if (!current.ok && current.kind === 'unknown') {
-      const held = await claim(join(journal.value.root, 'execution'), unit, { database: location.database, holder: journal.value.root });
-        if (!held.ok) return held;
-      let recovered: Result<unknown>;
-      try { const writer = await openWriter(journal.value, held.value, 'execution');
-        recovered = writer.ok ? await reconstructBackstop(writer.value) : writer; }
-      catch (error) { recovered = refusal('unknown', String(error)); }
-      const released = await release(held.value); if (!released.ok) return released; if (!recovered.ok) return recovered;
-      current = await readProjection(journal.value);
-    }
+    const current = await readProjection(journal.value);
     if (!current.ok) return current;
     const projection = current.value;
     if (!isDeepStrictEqual(unit, projection.launch.unit)) return refusal('conflict', 'Entry pin mismatch');
@@ -245,6 +241,7 @@ export async function runUnitEntry(location: RunLocation, unit: RunRef, services
       const scope = await scopeFor(location, refreshed.value.launch, writer, project.value, services);
       if (!scope.ok) return scope;
       let recovery = refreshed.value;
+      let verifiedInputs = false;
       const restore = async (): Promise<Result<true>> => {
         const checkpoint = recovery.restoring ? recovery.checkpoints.find(item => item.id === recovery.restoring) : recovery.checkpoints.at(-1);
         if (!checkpoint) return { ok: true, value: true };
@@ -253,6 +250,7 @@ export async function runUnitEntry(location: RunLocation, unit: RunRef, services
         const tree = await captureTree(scope.value); if (!tree.ok) return tree;
         if (recovery.restoring || tree.value !== stored.value.tree) {
           const materialized = await materializeCheckpoint(scope.value, writer, stored.value); if (!materialized.ok) return materialized;
+          verifiedInputs = true;
           publishRunStatus(location, new Date().toISOString(), null);
         }
         return { ok: true, value: true };
@@ -272,11 +270,9 @@ export async function runUnitEntry(location: RunLocation, unit: RunRef, services
       if (!refreshed.value.restoring || recovery.checkpoints.at(-1)?.id !== refreshed.value.checkpoints.at(-1)?.id) {
         const restored = await restore(); if (!restored.ok) return restored;
       }
-      const inputs = await hashInputs(scope.value); if (!inputs.ok) return inputs;
-      const frozen = await frozenInputsMatch(journal.value, recovery.brief, inputs.value, recovery.launch.setup.inputs);
-      if (!frozen.ok) return frozen;
-      if (!frozen.value)
-        return refusal('conflict', 'Frozen input identity changed');
+      if (!verifiedInputs) {
+        const frozen = await settleFrozenInputs(scope.value, false); if (!frozen.ok) return frozen;
+      }
       const ports = services.workflowPorts(scope.value, writer, process, abort);
       return {ok:true,value:{writer,scope:scope.value,ports,abort}};
     };

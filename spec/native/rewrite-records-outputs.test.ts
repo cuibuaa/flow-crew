@@ -39,7 +39,8 @@ describe('records content output preservation and runtime pin', () => {
     const receipt = known(await preserveOutputs(scope, cp));
     expect(receipt.preserved).toBe(false);
     expect(receipt.artifacts).toHaveLength(4);
-    expect(known(await retainOutputs(scope)).preserved).toBe(false); // the absent output remains partial
+    expect(receipt.detail).toContain('Output kind mismatch: missing');
+    expect(known(await retainOutputs(scope)).preserved).toBe(true);
   });
   it('verifies the complete run pin and refuses mutable or aliased carriers', async () => {
     const path = join(root, 'runtime', 'program');

@@ -4,10 +4,10 @@ import { commandBasis, commandEvidenceLabel } from '../dist-rewrite/contract/run
 import { coreProjection } from './fixtures/rewrite-core-projection.js';
 import { requiredCommandResult, selectedCommandIds, reviewCommandEvidence, decidePublication } from '../dist-rewrite/core/decisions.js';
 import { commandDeclarationIdentity } from '../dist-rewrite/exec/command.js';
-import { changedTreePaths, frozenInputsMatch } from '../dist-rewrite/records/content.js';
+import { changedTreePaths } from '../dist-rewrite/records/content.js';
 import { readCommandEvents } from '../dist-rewrite/records/state.js';
 const journal = {root:'/synthetic',database:'/synthetic/state.sqlite'};
-vi.mock('../dist-rewrite/records/content.js', () => ({ changedTreePaths:vi.fn(), frozenInputsMatch:vi.fn() }));
+vi.mock('../dist-rewrite/records/content.js', () => ({ changedTreePaths:vi.fn() }));
 vi.mock('../dist-rewrite/records/state.js', async original => ({...await original<typeof import('../dist-rewrite/records/state.js')>(),readCommandEvents:vi.fn()}));
 
 it.each([
@@ -73,7 +73,6 @@ it.each([
   if (scenario === 'restore') facts.push({seq:facts.length+1,payload:{type:'checkpoint_restore_started',checkpoint:'Earlier'}});
   if (interrupted) facts.push({seq:2,payload:{type:'accounting_interrupted'}});
   vi.mocked(readCommandEvents).mockResolvedValue(scenario === 'unknown history' ? {ok:false,kind:'unknown',detail:'unavailable'} : {ok:true,value:facts});
-  vi.mocked(frozenInputsMatch).mockResolvedValue({ok:true,value:true});
   vi.mocked(changedTreePaths).mockClear();
   vi.mocked(changedTreePaths).mockImplementation(async (_, before) => {
     if (scenario === 'diff throws') throw Error('unavailable');
@@ -128,7 +127,6 @@ function gateFixture(dependsOn: string[] | undefined, source: 'earlier attempt' 
     lineage:[...commands.map(item => ({kind:'command' as const,receipt:item})),{kind:'checkpoint',checkpoint}]};
   const facts: any[] = [...commands.map((item,index) => ({seq:index+1,payload:{type:'command',receipt:item}})),{seq:commands.length+1,payload:{type:'checkpoint',checkpoint}}];
   vi.mocked(readCommandEvents).mockResolvedValue({ok:true,value:facts});
-  vi.mocked(frozenInputsMatch).mockResolvedValue({ok:true,value:true});
   vi.mocked(changedTreePaths).mockResolvedValue({ok:true,value:[]});
   return {p,command,checkpoint,facts,gate:p.plan.plan.stages.find(stage => stage.id === 'gate')!};
 }

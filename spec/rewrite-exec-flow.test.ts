@@ -104,7 +104,7 @@ beforeEach(async () => {
      description: '' },
     invocation: { charge: 'work', address: { kind: 'stage', ...address } }, evidence: [],
     context: { purpose: 'work', criterionIds: ['criterion'], resultIds: [], roleIds: ['role'], commandIds: ['check'], checkpointIds: [],
-     allowBlocked: false, final: false, revision: 'revision', briefTexts: [brief.declaration.body, ...brief.declaration.criteria.map(item => item.text)] } };
+     allowBlocked: false, final: false, revision: 'revision' } };
   ports = { putEvidence: value => putEvidence(scope.journal, value), readEvidence: ref => readEvidence(scope.journal, ref),
    recordProcess: async () => ({ ok: true, value: 1 }) };
   writer = { journal: scope.journal, owner, epoch: 'epoch', kind: 'execution', cursor: 0 };
@@ -125,8 +125,7 @@ beforeEach(async () => {
     const schema = await put(JSON.stringify(backend.schema));
     return { ok: true, value: { raw: await put(JSON.stringify({ attempt: backend.attempt, role: backend.role, input: backend.input,
      schema, answerBytes })),
-        answerBytes, exit: 0, signal: null, ending: 'delivered', closure: 'dead', usage: { state: 'unknown', raw: [] },
-         nativeCommands: [] } };
+        answerBytes, exit: 0, signal: null, ending: 'delivered', closure: 'dead', usage: { state: 'unknown', raw: [] } } };
   });
   processReceipt = { state: 'closed', exit: 0, signal: null, stdout: await put('exact stdout'),
    stderr: await put('exact stderr'), durationMs: 7, owner };
@@ -157,8 +156,7 @@ async function backendReply(change: Partial<BackendReply>, answer: unknown = wor
     const schema = await put(JSON.stringify(backend.schema));
     return { ok: true, value: { raw: await put(JSON.stringify({ attempt: backend.attempt, role: backend.role, input: backend.input,
      schema, answerBytes })),
-        answerBytes, exit: 0, signal: null, ending: 'delivered', closure: 'dead', usage: { state: 'partial', input: 4, raw: [] },
-         nativeCommands: [], ...change } };
+        answerBytes, exit: 0, signal: null, ending: 'delivered', closure: 'dead', usage: { state: 'partial', input: 4, raw: [] }, ...change } };
   });
 }
 describe('input composition', () => {
@@ -201,8 +199,8 @@ describe('input composition', () => {
   it('names the working copy and the read-only source, and maps source paths onto the copy', async () => {
     project();
     const text = await read((await compose()).input);
-    expect(text).toContain(`You work in \`${scope.layout.project}\`, a copy of the read-only source \`${sourceCopy()}\`; a path under the source in the task`
-      + ' means the same relative path under the copy.');
+    expect(text).toContain(`\`${scope.layout.project}\`, a copy of the read-only source \`${sourceCopy()}\`; a source path in the task`
+      + ' means the same path in the copy.');
     expect(text).toContain(`\`${baseDirectory()}\``);
   });
   it('gives the gate the change as a file with its diffstat inline, and a command that extracts the base', async () => {
@@ -251,9 +249,9 @@ describe('input composition', () => {
       return { ok: true, value: { ...view, otherRoots: ['/out/report.txt', '/out/data'], unpatched: 3 } };
     });
     const text = await read((await compose()).input);
-    expect(text).toContain('The end of that file also lists 3 differences a patch cannot carry');
+    expect(text).toContain('The end of the patch file also lists 3 differences a patch cannot carry');
     expect(text).toContain('Declared outputs outside the working copy also changed: /out/report.txt, /out/data');
-    expect(text).toMatch(/other modes, empty directories and special files are missing.*\.fcrw-/);
+    expect(text).toMatch(/file bytes, executable bits and symlinks only.*\.fcrw-/);
   });
   it('says nothing about unpatched differences or other roots when there are none', async () => {
     purpose('gate');
@@ -316,19 +314,73 @@ describe('input composition', () => {
     expect(new Set(sizes).size).toBe(1);
     expect(sizes[0]).toBeLessThan(1500);
   });
-  it('gives a repair author the findings of the rejecting gate and nothing else about it', async () => {
-    const gateAnswer = { kind: 'gate', answer: { outcome: 'rejected_repairable', reason: 'The parser accepts trailing text.',
-      criteria: { criterion: { status: 'fail', evidence: 'Ran parse("1 MB x"): returned 1048576' } },
-      findings: [{ id: 'f1', paths: ['src/parse.py'], reason: 'Trailing input is dropped.', criterionIds: ['criterion'], class: 'regression' }],
-      remainingWork: [] } };
-    const gateAddress = { run: 'run', stage: 'review', attempt: 'gate-attempt', invocation: 1 };
-    project({ attempts: [startAttempt(), { address: gateAddress, before: tree, ending: 'delivered', evidence: [], answer: gateAnswer }],
-      transitions: [{ type: 'gate_transition', stage: 'review', attempt: 'gate-attempt', outcome: 'rejected_repairable', next: request.stage.id,
-        evidence: [] }] });
+  function reviewing(attempt: string) {
+    purpose('gate');
+    const stage = { ...request.stage, id: 'review' }, address = { ...request.address, stage: 'review', attempt };
+    request = { ...request, stage, address, plan: { ...request.plan, plan: { stages: [stage] } }, invocation: { ...request.invocation, address: { kind: 'stage', ...address } } };
+  }
+  const review = (outcome: string, findings: unknown[], criteria: Record<string, unknown>, reason = 'Overall reason.') =>
+    ({ kind: 'gate', answer: { outcome, reason, criteria, findings, remainingWork: [] } });
+  const regression = { id: 'f1', paths: ['src/parse.py'], reason: 'Trailing input is dropped.', criterionIds: ['criterion'], class: 'regression' };
+  const advisory = { id: 'f2', paths: [], reason: 'Naming is odd.', criterionIds: [], class: 'advisory' };
+  const gateReceipt = (attempt: string, invocation: number, outcome: string, findings: unknown[], extra: Record<string, unknown> = {}) => ({
+    address: { run: 'run', stage: 'review', attempt, invocation }, before: h(`tree-${attempt}-${invocation}`), ending: 'delivered', closure: 'dead', evidence: [],
+    answer: review(outcome, findings, { criterion: { status: 'fail', evidence: 'Ran parse("1 MB x"): returned 1048576' },
+      other: { status: 'pass', evidence: 'Ran pytest tests/test_units.py: 41 passed' } }), ...extra });
+  const rejection = (attempt: string) => ({ type: 'gate_transition', stage: 'review', attempt, outcome: 'rejected_repairable', next: 'stage', evidence: [] });
+  it('gives a repair author the blocking findings and every criterion\'s account, from the delivered invocation', async () => {
+    const invalid = { ...gateReceipt('gate-attempt', 1, 'rejected_repairable', []), ending: 'invalid_answer', answer: undefined };
+    project({ attempts: [startAttempt(), invalid, gateReceipt('gate-attempt', 2, 'rejected_repairable', [regression, advisory])],
+      transitions: [rejection('gate-attempt')] });
     const text = await read((await compose()).input);
-    expect(text).toContain('The independent review rejected the work: The parser accepts trailing text.');
     expect(text).toContain('- regression in src/parse.py: Trailing input is dropped. (criteria: criterion)');
-    expect(text).toContain('- criterion: Ran parse("1 MB x"): returned 1048576');
+    expect(text).toContain('- criterion (fail): Ran parse("1 MB x"): returned 1048576');
+    expect(text).toContain('- other (pass): Ran pytest tests/test_units.py: 41 passed');
+    expect(text).toContain(join(scope.layout.location.storeRoot, 'work', 'run', 'stages', 'review', 'gate-attempt', '2'));
+    expect(text).not.toContain('Naming is odd');
+    expect(text).not.toContain('Overall reason');
+    expect(text).not.toContain('Fix every finding');
+    expect(text).toContain('## Findings to address');
+  });
+  it('shows a re-reviewing gate the change since its last review and the earlier blockers as claims, and a first review neither', async () => {
+    reviewing('second');
+    project();
+    expect(await read((await compose()).input)).not.toContain('Since the previous review');
+    nextInvocation();
+    const first = gateReceipt('first', 1, 'rejected_repairable', [regression, advisory]);
+    project({ attempts: [startAttempt(), first] });
+    const text = await read((await compose()).input);
+    const call = vi.mocked(changeSince).mock.calls.at(-1)!;
+    expect(call[1]).toBe(h('base-tree'));
+    expect(call[5]).toBe(first.before);
+    expect(call[3]).toBe(join(baseDirectory(), 'since-review.patch'));
+    expect(text).toContain('## Since the previous review');
+    expect(text).toContain('blocking findings are claims, not facts');
+    expect(text).toContain('- regression in src/parse.py: Trailing input is dropped.');
+    for (const hidden of ['Naming is odd', 'Overall reason', 'rejected_repairable', 'Ran pytest']) expect(text).not.toContain(hidden);
+  });
+  it('starts the delta at the latest review of the stage whatever it decided, and omits claims when it had no blockers', async () => {
+    reviewing('third');
+    const rejected = gateReceipt('first', 1, 'rejected_repairable', [regression]);
+    const accepted = { ...gateReceipt('second', 1, 'accepted', [advisory]), answer: review('accepted', [advisory], { criterion: { status: 'pass', evidence: 'ok' } }) };
+    project({ attempts: [startAttempt(), rejected, accepted] });
+    const text = await read((await compose()).input);
+    expect(vi.mocked(changeSince).mock.calls.at(-1)![5]).toBe(accepted.before);
+    expect(text).toContain('## Since the previous review');
+    expect(text).not.toContain('blocking findings follow');
+  });
+  it('names an external output the repair returned to its setup bytes in the delta, though the change from the base shows nothing', async () => {
+    reviewing('second');
+    project({ attempts: [startAttempt(), gateReceipt('first', 1, 'rejected_repairable', [regression])] });
+    const baseline = vi.mocked(changeSince).getMockImplementation()!;
+    vi.mocked(changeSince).mockImplementation(async (...args) => {
+      const view = get(await baseline(...args));
+      return { ok: true, value: args[5] ? { ...view, otherRoots: ['/out/report.txt'] } : view };
+    });
+    const text = await read((await compose()).input);
+    const [change, delta] = text.split('## Since the previous review');
+    expect(change).not.toContain('outside the working copy');
+    expect(delta).toContain('Elsewhere, these declared outputs changed too: /out/report.txt');
   });
   it('gives guidance verbatim, never to a gate', async () => {
     const content = await put('Exact guidance {unchanged}');
@@ -422,7 +474,7 @@ describe('one attempt', () => {
     await expect(runAttempt(request, context)).rejects.toThrow('Missing criterion');
     expect(context.adapter.invoke).not.toHaveBeenCalled();
   });
-  it('corrects an invalid answer after the next backend input includes the refusal, answer and correction instruction', async () => {
+  it('corrects an invalid answer after the next backend input includes the refusal and the answer', async () => {
     await backendReply({}, '{broken');
     const author = vi.mocked(context.adapter.invoke).getMockImplementation()!;
     let reason: string | undefined;
@@ -430,7 +482,7 @@ describe('one attempt', () => {
       const input = await read(backend.input);
       if (reason) {
         expect(input).toContain('{broken');
-        expect(input).toContain('Return a corrected answer.');
+        expect(input).toContain('## Your previous answer was not accepted');
       }
       if (reason && input.includes(reason)) return author(backend).then(async result => {
         if (!result.ok) return result;
@@ -709,7 +761,7 @@ it.each(['schema', 'answer'] as const)('refuses substituted %s carrier provenanc
     if (carrier === 'answer')
       blobs.delete(answerBytes.path);
     return { ok: true, value: { raw, answerBytes, ending: 'delivered', closure: 'dead', usage: { state: 'unknown', raw: [] }, exit: 0,
-     signal: null, nativeCommands: [] } };
+     signal: null } };
   });
   expect(await runAttempt(request, context)).toMatchObject({ ok: false, kind: carrier === 'schema' ? 'conflict' : 'unavailable' });
 });

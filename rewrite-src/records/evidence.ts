@@ -42,7 +42,7 @@ export async function initializeEvidence(journal: Journal): Promise<void> {
   await nativeExec([await nativeTool('git'), 'init', '--bare', '--template=', repository], { env: environment });
   await mkdir(join(repository, 'info'), { recursive: true });
   const attributes = await open(join(repository, 'info', 'attributes'), 'wx', 0o444);
-  try { await attributes.writeFile('* -text -filter -ident -working-tree-encoding\n'); }
+  try { await attributes.writeFile('* -text -eol -filter -ident -working-tree-encoding\n'); }
   finally { await attributes.close(); }
   const synchronize = async (path: string): Promise<void> => {
     for (const entry of await readdir(path, { withFileTypes: true })) {

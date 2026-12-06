@@ -805,7 +805,7 @@ try {
  assert.deepEqual(JSON.parse(before[0].owner), owner);
  await r.releaseClaims();
  const stopped = known(await cancel('CancelZombie'));
- assert.equal(stopped.state, 'not_confirmed_closed');
+ assert.equal(stopped.state, 'acknowledged');
  assert(stopped.detail.includes('"pid":' + zombie + ',"state":"Z"'));
  assert.equal((await r.projection()).status, 'cancelled');
  const status = known(parseRunStatusFile(JSON.parse(await readFile(join(r.journal.root,'status.json'),'utf8'))));
@@ -852,10 +852,10 @@ sys.exit(code)
   try {
     const exit = await new Promise(resolve => child.once('close', resolve));
     expect(exit, stderr + stdout).toBe(0);
-    expect(JSON.parse(stdout)).toMatchObject({ recovered: true, launch: { state: 'not_confirmed_closed' }, stop: { state: 'not_confirmed_closed' }, parked: 'cancelled', mode: 'record', retainedClaims: 1 });
+    expect(JSON.parse(stdout)).toMatchObject({ recovered: true, launch: { state: 'not_confirmed_closed' }, stop: { state: 'acknowledged' }, parked: 'cancelled', mode: 'record', retainedClaims: 1 });
     process.stderr.write('Native evidence real-invocation-zombie ' + stdout);
   } finally { await writeFile(releasePath, 'reap'); await f.close(); }
-}, 4 * host.GROUP_DRAIN_MS);
+});
 
 // The parent holds waitpid until requested, so this observes a real zombie-only group.
 it('reports native zombie-only group observations without treating EPERM as empty', async () => {

@@ -30,9 +30,16 @@ run's workspace concurrently; unrelated edits cannot be attributed to its author
 `flowcrew setup <brief>` (syntax and printed fields: [CLI](cli.md#setup-and-start)) admits
 and records a run: it captures the brief, checks declarations, input identities, output
 dispositions, source/record separation and effective settings, pins the runtime and prepares
-the project copy. The copy includes everything, including ignored files.
-For a project at the top of a Git work tree (including a linked worktree), setup clones an ordinary root repository with source HEAD, history, tags, index and filemode, without source remotes or hooks, and keeps uncommitted, untracked and ignored working bytes. Other projects have no repository. Root `.git` is checkpointed and restored with the project but never delivered.
-Setup rechecks imported content facts before committing preparation evidence. It executes
+the project copy. The copier reports unreadable entries as invalid setup with the paths it could not read.
+For a project at the top of a Git work tree (including a linked worktree), setup copies working files and clones the source HEAD, history, tags, index and filemode without source remotes or hooks. Each clone holds its own objects. Other projects have no repository.
+Setup keeps a comparison base so later edits to ignore rules can be compared against original working bytes.
+Checkpoints capture tracked-at-setup paths, untracked paths admitted by the project’s `.gitignore` rules,
+and declared project inputs, outputs and command dependencies, including their directory contents.
+Ordinary directories are recorded as parents of selected entries. Declare an empty directory to retain it.
+Restore leaves root `.git` and other ignored paths in place. If a path must change type to restore a checkpoint
+and ignored content occupies that path, restore reports a conflict before changing project files.
+Absolute inputs are audited separately and exact external outputs are retained.
+Setup executes
 no provider or declared command, so success establishes neither command feasibility nor
 validation success. `flowcrew start <run-id>` launches exactly that admitted record.
 A prepared but unstarted run can be cancelled and landed; a failed setup that created a
@@ -157,6 +164,10 @@ for the wire fields. Old files without these fields remain readable; missing fac
 
 Use the [monitor command](cli.md#read-and-steer) to open the read-only dashboard.
 
+When the review that accepted a run lists advisory findings, status, the dashboard and the end-of-run message show them as one
+"To check before accepting" list, each with the criteria it names. Findings from earlier reviews that the final review did not
+repeat are not shown, and a run with none shows no list.
+
 The header counts **Needs you**, **Running** and **Ended · 24h**. It shows one time track per run, a current-stage
 position, owning-session notification binding and collapsed evidence. An ended run that has
 not been landed also shows the space it holds, and the header adds a **held, not landed**
@@ -189,11 +200,9 @@ successful or silently execute again. Historical parks
 do not fence a newly reserved invocation, while cancellation remains terminal.
 
 Cancel records a fence without requiring the operator's cursor to match concurrent
-progress and interrupts work. An operation result of `not_confirmed_closed` retains
-cancelled lifecycle and publishes `closure_unconfirmed` attention until closure can
-be confirmed. Inspect the reported group and reaper, then repeat cancel to retry
-closure. Other refused, unknown or in-progress control results retain their own
-meaning and do not create closure attention. Unconfirmed claim cleanup adds
+progress and interrupts work. Once recorded, cancel returns `acknowledged`.
+Unconfirmed closure appears in the operation detail. A recorded closure obligation appears as `closure_unconfirmed` attention.
+Inspect the reported group and reaper, then repeat cancel to retry closure. Unconfirmed claim cleanup adds
 `claim-unreleased`; interrupted accounting adds `accounting-unsettled`. Status lists
 open obligations (`closure-unconfirmed`, `accounting-unsettled`, `claim-unreleased`)
 as attention on any lifecycle, including final runs. The corresponding attention
@@ -219,6 +228,14 @@ Setup copies the built runtime, configuration, skills and production dependencie
 
 Runs admitted with a model-authored graph are not supported by this version; finish or cancel them before upgrading.
 
+### Stored records before upgrading
+
+Some compatibility readers for older stored records were removed. Before upgrading, use the original runtime to finish
+(or cancel and land) a run that still needs a legacy backstop reconstructed, which shows as `Unsupported stored backstop`,
+and a run whose delivery an older runtime published without a journal record; land refuses to reclaim such a run.
+Deliveries already recorded in the journal remain readable. Provider tool events are kept once, in the process
+receipt's raw stdout, so a tool that read individual `nativeCommands` evidence refs should read that stream instead.
+
 Missing or changed pins refuse continuation with an actionable original-pin restore
 or new-run instruction. A host restart does not automatically resume work or install
 a login item. Status/monitor interpret a differing boot identity as **interrupted by
@@ -230,18 +247,11 @@ signalling anything; no `closure-unconfirmed` obligation is recorded for it.
 Cancel first records durable cancellation, cooperatively wakes the recorded controller,
 then waits for its lifetime lock before reconciliation. Land waits before taking claims
 needed for final capture. The observation window is 30,758 ms (6,500 + 24,258 ms from recorded
-exit/capture observations); it is a refusal backstop, not a healthy-exit bound or kill timer.
-On timeout the unavailable refusal includes the run, controller identity and elapsed wait:
-“Controller exit is not confirmed. Evidence and work are retained. Inspect the controller
-and its capture/I/O; after it exits, repeat `flowcrew cancel <run-id>` to finish reconciliation,
-or `flowcrew land <run-id>` to preserve and land ended work.” Only cancel says
-“Cancellation intent is durable.” Lock-access errors ask for repair before retrying.
-Timeout retains work and evidence; it never kills the recorder or reclaims bytes.
+exit/capture observations). On timeout, the detail names the controller and elapsed wait.
+Work and evidence stay retained. Repeat cancel after the controller exits to finish reconciliation or
+land the ended run. Lock-access errors ask for repair before retrying.
 
-If cancel or land finds a live controller from an earlier build without a lifetime lock, it refuses rather than
-controlling that run through the new build. Follow the refusal's guidance: use the earlier
-build to cancel the run, or wait for it to finish, then retry. Do not delete its
-records or workspace to bypass the refusal.
+For a live controller from an earlier build without a lifetime lock, cancel can record intent and report that closure needs the earlier build. Use that build to stop it or wait for exit before retrying land.
 
 ## Preserve and reclaim
 
@@ -264,7 +274,8 @@ artifact identities match the accepted delivery, or **Unreviewed retained observ
 otherwise. Capture records bytes; the accepted delivery record determines that label.
 Retention never accepts a delivery, resumes a cancelled run, restores frozen inputs or
 overwrites current work with a checkpoint. Output disposition checks remain publication
-obligations; a missing or unreadable output makes retention partial.
+obligations; an output the run never produced is recorded as absent (`absent: true` in
+`manifest.json`) and does not stop reclaim.
 
 When a human accepts an unmet criterion, stop the run with cancel before land. Guidance
 cannot change frozen criteria. Record that decision with a reason:
@@ -325,9 +336,9 @@ deliveries/<run-id>/
   changes.patch   # Selected Git-representable project changes against the setup base
 ```
 
-New manifests are objects: `outputs` lists each declared `path`, `archive` slot and
-retained artifact `ref`; `acceptedUnmet` lists `criterionId`, `status`, `evidence`, `reason`
-and ISO time `at`. Older manifests are output arrays and have no acceptance record.
+In `manifest.json`, `outputs` lists each declared `path`, `archive` slot and retained artifact `ref`.
+An entry with `absent: true` had no bytes to archive. Land preserves that fact for both project and absolute outputs.
+`acceptedUnmet` records the criterion, status, evidence, reason and time of each human acceptance.
 The complete manifest is published with the archive before reclaim. Once a delivery
 exists, land with acceptance records refuses without editing it. Repeat land without
 records to finish interrupted cleanup; this needs only the journal's delivery fact, even
@@ -359,7 +370,7 @@ overwritten.
 An external output extent belongs to execution only while that run can still act on it.
 Terminal runs release these extents after confirmed execution closure and an authenticated
 snapshot of the external bytes during closure reconciliation, independently of land or reclaim.
-If cancel refuses because controller exit is unconfirmed, inspect capture/I/O and repeat
+If cancel reports unconfirmed controller exit, inspect capture/I/O and repeat
 cancel after exit to reconcile before reuse. Closure unknown or a
 failed capture keeps the extent held; a conflicting setup names the holding run and tells
 how to reconcile it. Reconciliation alone decides run closure from the unit observation, owner probes and

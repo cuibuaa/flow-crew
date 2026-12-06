@@ -9,23 +9,87 @@ import { readEvents } from "../../dist-rewrite/records/state.js";
 import { putEvidence, git, evidenceRepository, evidenceOid } from "../../dist-rewrite/records/evidence.js";
 import { root, scope, writer, hash, manifest, known, record, declarations, checkpoint, setScope } from './fixtures/rewrite-content.js';
 describe('records content checkpoint authority', () => {
-  it('captures ignored/untracked/external bytes, modes, symlinks and deletions', async () => {
-    await writeFile(join(scope.layout.project, '.ignored'), 'secret');
+  it('restores declared paths under ignores with untracked and external bytes, modes and symlinks', async () => {
+    const project = scope.layout.project, ignored = join(project, 'ignored');
+    const declared = join(ignored, 'deep', 'declared');
+    await mkdir(declared, { recursive: true });
+    await mkdir(join(project, 'other-cache'));
+    await writeFile(join(project, '.gitignore'), '/ignored/\n/other-cache/\n');
+    await writeFile(join(ignored, 'undeclared'), 'outside checkpoint');
+    await writeFile(join(project, 'other-cache', 'retained'), 'outside checkpoint too');
+    await writeFile(join(declared, 'child'), 'declared directory contents');
     await writeFile(join(scope.layout.project, 'untracked'), 'work');
     await writeFile(join(root, 'artifact'), 'outside');
     await symlink('untracked', join(scope.layout.project, 'link'));
-    declarations([], [{ path: join(root, 'artifact'), kind: 'file', existing: 'replace' }]);
+    declarations([], [{ path: join(root, 'artifact'), kind: 'file', existing: 'replace' },
+      { path: 'ignored/deep/declared', kind: 'directory', existing: 'replace' },
+      { path: 'other-cache/temporary', kind: 'file', existing: 'create' }]);
     const initial = known(await captureTree(scope));
     await chmod(join(scope.layout.project, 'untracked'), 0o755);
     expect(known(await captureTree(scope))).not.toBe(initial);
     const cp = await checkpoint();
+    await writeFile(join(ignored, 'undeclared'), 'ignored edit survives');
+    expect(known(await captureTree(scope))).toBe(cp.tree);
+    await writeFile(join(project, '.gitignore'), '');
+    await writeFile(join(project, 'other-cache', 'temporary'), 'after the checkpoint');
+    await rm(join(declared, 'child'));
     await rm(join(scope.layout.project, 'untracked'));
     await writeFile(join(root, 'artifact'), 'changed');
     expect(known(await captureTree(scope))).not.toBe(cp.tree);
     expect(known(await materializeCheckpoint(scope, writer, cp))).toBe(cp.tree);
     expect((await lstat(join(scope.layout.project, 'untracked'))).mode & 0o777).toBe(0o755);
     expect(await readFile(join(root, 'artifact'), 'utf8')).toBe('outside');
+    expect(await readFile(join(declared, 'child'), 'utf8')).toBe('declared directory contents');
+    expect(await readFile(join(ignored, 'undeclared'), 'utf8')).toBe('ignored edit survives');
+    await expect(lstat(join(project, 'other-cache', 'temporary'))).rejects.toMatchObject({ code: 'ENOENT' });
+    expect(await readFile(join(project, 'other-cache', 'retained'), 'utf8')).toBe('outside checkpoint too');
     expect((await lstat(join(scope.layout.project, 'link'))).isSymbolicLink()).toBe(true);
+  });
+  it('removes selected residue from new directories while leaving ignored children', async () => {
+    const project = scope.layout.project, directory = join(project, 'new', 'nested');
+    const selected = join(directory, 'temporary.txt'), ignored = join(directory, 'cache.log');
+    await writeFile(join(project, '.gitignore'), '*.log\n');
+    const cp = await checkpoint();
+    await mkdir(directory, { recursive: true });
+    await writeFile(ignored, 'ignored residue');
+    const ignoredOnly = known(await captureTree(scope));
+    await writeFile(selected, 'selected residue');
+    expect(known(await captureTree(scope))).not.toBe(cp.tree);
+    expect(known(await materializeCheckpoint(scope, writer, cp))).toBe(cp.tree);
+    await expect(lstat(selected)).rejects.toMatchObject({ code: 'ENOENT' });
+    expect(await readFile(ignored, 'utf8')).toBe('ignored residue');
+    expect(ignoredOnly).toBe(cp.tree);
+  });
+  it.each([false, true])('restores a file over a later directory when ignored children allow it (ignored=%s)', async ignored => {
+    const project = scope.layout.project, target = join(project, 'target');
+    const selected = join(target, 'temporary.txt'), unselected = join(target, 'cache.log');
+    await writeFile(join(project, '.gitignore'), '*.log\n');
+    await writeFile(target, 'checkpoint file');
+    const cp = await checkpoint();
+    await rm(target);
+    await mkdir(target);
+    await writeFile(selected, 'selected residue');
+    if (ignored) await writeFile(unselected, 'ignored residue');
+    const restored = await materializeCheckpoint(scope, writer, cp);
+    if (ignored) {
+      expect(restored).toMatchObject({ ok: false, kind: 'conflict', detail: expect.stringContaining('target') });
+      expect(await readFile(selected, 'utf8')).toBe('selected residue');
+      expect(await readFile(unselected, 'utf8')).toBe('ignored residue');
+    } else {
+      expect(known(restored)).toBe(cp.tree);
+      expect(await readFile(target, 'utf8')).toBe('checkpoint file');
+    }
+  });
+  it('restores original CRLF bytes despite the project attributes', async () => {
+    const project = scope.layout.project, path = join(project, 'file.txt'), bytes = Buffer.from('one\r\ntwo\r\n');
+    await writeFile(join(project, '.gitattributes'), '*.txt text eol=lf\n');
+    await writeFile(path, bytes);
+    const cp = await checkpoint();
+    await writeFile(path, 'changed\n');
+    expect(known(await materializeCheckpoint(scope, writer, cp))).toBe(cp.tree);
+    expect(await readFile(path)).toEqual(bytes);
+    const driver = await git(scope.journal, ['--work-tree=' + project, '-C', project, 'check-attr', 'eol', '--', 'file.txt']);
+    expect(driver.toString()).toBe('file.txt: eol: unset\n');
   });
   it.each(['project-file', 'external-file', 'directory-child', 'external-directory-target'] as const)(
     'replaced output %s retains only symlink bytes and never reads or copies its ungranted target', async placement => {
@@ -195,6 +259,25 @@ it('checkpoint identity cannot substitute a different tree for authenticated Git
   expect((await materializeCheckpoint(scope, writer, forged)).ok).toBe(false);
   expect(await readFile(join(scope.layout.project, 'late-work'), 'utf8')).toBe('must survive refusal');
 });
+it('measures a change from an earlier tree when asked, and from the base otherwise', async () => {
+  const project = scope.layout.project, view = join(root, 'view-from');
+  await mkdir(view);
+  await writeFile(join(project, 'edit.txt'), 'one\n');
+  const base = known(await captureTree(scope));
+  await writeFile(join(project, 'edit.txt'), 'two\n');
+  const middle = known(await captureTree(scope));
+  await writeFile(join(project, 'edit.txt'), 'three\n');
+  const current = known(await captureTree(scope));
+  const patchPath = join(view, 'since.patch');
+  const since = known(await changeSince(scope.journal, base, current, patchPath, join(view, 'reviewed'), middle));
+  const patch = await readFile(patchPath, 'utf8');
+  expect(patch).toContain('-two');
+  expect(patch).not.toContain('-one');
+  execFileSync('sh', ['-c', since.baseCommand]);
+  expect(await readFile(join(view, 'reviewed', 'edit.txt'), 'utf8')).toBe('two\n');
+  known(await changeSince(scope.journal, base, current, patchPath, join(view, 'base')));
+  expect(await readFile(patchPath, 'utf8')).toContain('-one');
+});
 it('describes the change since a base as a patch file, a diffstat, and a command that extracts the base on demand', async () => {
   const project = scope.layout.project, view = join(root, 'view');
   await mkdir(view);
@@ -238,7 +321,7 @@ it('lists what the Git patch cannot carry, in every root, and says what its base
   await mkdir(view);
   await writeFile(artifact, 'outside'); await writeFile(join(project, 'tool.sh'), 'echo\n');
   await chmod(artifact, 0o644); await chmod(join(project, 'tool.sh'), 0o644); await chmod(project, 0o755);   // explicit: the umask must not matter
-  declarations([], [{ path: artifact, kind: 'file', existing: 'replace' }]);
+  declarations([], [{ path: artifact, kind: 'file', existing: 'replace' }, { path: 'empty', kind: 'directory', existing: 'create' }]);
   const base = known(await captureTree(scope));
   // A mode other than the default, an empty directory, a special file, and an external root whose bytes are the same but whose mode is not.
   await chmod(join(project, 'tool.sh'), 0o600); await mkdir(join(project, 'empty')); await chmod(join(project, 'empty'), 0o755);

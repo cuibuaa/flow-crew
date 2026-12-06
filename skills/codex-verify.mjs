@@ -64,12 +64,12 @@ try {
   if (action === 'install') {
     const result = await call('skills/list', { cwds: [cwd], forceReload: true });
     const listed = result.data?.flatMap(row => row.skills || []) || [];
-    for (const [name, path] of [['ship', shipPath], ['fc-status', statusPath]]) {
+    for (const [name, path] of [['fc-ship', shipPath], ['fc-status', statusPath]]) {
       if (!listed.some(entry => entry.name === name && typeof entry.path === 'string' && realpathSync(entry.path) === realpathSync(path) && entry.enabled !== false)) {
         throw new Error(`Codex did not enumerate ${name} at ${path}`);
       }
     }
-    process.stdout.write('  Codex skills/list enumerated ship and fc-status.\n');
+    process.stdout.write('  Codex skills/list enumerated fc-ship and fc-status.\n');
   }
   process.stdout.write('Codex verification verified.\n');
 } catch (error) {

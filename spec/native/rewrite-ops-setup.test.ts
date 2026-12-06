@@ -1,6 +1,6 @@
 import { initializeEvidence } from '../../dist-rewrite/records/evidence.js';
 import { it, expect, vi } from 'vitest';
-import { mkdir, writeFile, readFile, readlink, symlink, link, lstat, readdir, chmod, access, unlink, rename, utimes } from 'node:fs/promises';
+import { mkdir, writeFile, readFile, readlink, symlink, link, lstat, readdir, chmod, access } from 'node:fs/promises';
 import { dirname, join, resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { createHash } from 'node:crypto';
@@ -12,7 +12,24 @@ import { setup } from '../../dist-rewrite/ops/setup.js';
 import { main } from '../../dist-rewrite/ops/main.js';
 import * as host from '../../dist-rewrite/host/process.js';
 import { nativeTool, nativeExec } from '../../dist-rewrite/host/process.js';
-import { contentIdentity, settleFrozenInputs, changedTreePaths } from '../../dist-rewrite/records/content.js';
+import { fileHash, settleFrozenInputs, changedTreePaths } from '../../dist-rewrite/records/content.js';
+async function contentIdentity(root: string, excluded: readonly string[]): Promise<string> {
+  const exclusions = new Set(excluded.map(name => Buffer.from(name).toString('hex')));
+  const hash = createHash('sha256');
+  const visit = async (path: Buffer, parts: readonly Buffer[]): Promise<void> => {
+    const name = parts.map(part => part.toString('hex')).join('2f');
+    if (exclusions.has(name)) return;
+    const stat = await lstat(path);
+    const content = stat.isFile() ? await fileHash(path) : stat.isSymbolicLink()
+      ? (await readlink(path, { encoding: 'buffer' })).toString('hex') : null;
+    hash.update(JSON.stringify([name, stat.mode & 0o170000, stat.mode & 0o7777, content]) + '\n');
+    if (stat.isDirectory()) for (const child of (await readdir(path, { encoding: 'buffer' })).sort(Buffer.compare))
+      await visit(Buffer.concat([path, Buffer.from('/'), child]), [...parts, child]);
+  };
+  await visit(Buffer.from(root), []);
+  return hash.digest('hex');
+}
+
 const module = new URL('../../dist-rewrite/ops/setup.js', import.meta.url).href;
 it(("native selective import preserves raw byte names, modes, links and nested Git; " +
   "excludes root authority; occupied publication refuses"), async () => {
@@ -150,7 +167,7 @@ it.each([false, true])('native no-replace publication race has one winner and ne
       await writeFile(p, String(i));
     const race = () => Promise.all(sources.map(source => state.recordOperation(f.journal, 'construct', { module,
      method: 'importTask', args: [source, target, false] })));
-    const results = noise ? await withCopier(f, 'noise', race) : await race();
+    const results = noise ? await withCopier(f, race) : await race();
     expect(results.filter(r => r.ok)).toHaveLength(1);
     expect(await readFile(target, 'utf8')).toBe(String(results.findIndex(r => r.ok)));
     known(await state.reclaimRecordOperations(f.journal));
@@ -178,58 +195,22 @@ it.each([false, true])('native no-replace publication race has one winner and ne
     await f.close();
   }
 });
-it('import content identity covers raw names, all entry kinds, modes and exact exclusions', async () => {
+it('imports a FIFO and a socket as special entries', async () => {
   const f = await fixture();
   try {
-    const source = join(f.outside, 'identity'), target = join(f.work, 'identity');
-    await mkdir(join(source, '.git'), { recursive: true });
-    await writeFile(join(source, '.git', 'ignored'), 'authority');
-    await mkdir(join(source, 'nested', '.git'), { recursive: true });
-    await writeFile(join(source, 'nested', '.git', 'kept'), 'nested');
-    await writeFile(join(source, 'frozen'), 'excluded');
+    const source = join(f.outside, 'with-specials'), target = join(f.work, 'imported');
+    await mkdir(source);
     const nice = await nativeTool('nice');
     await nativeExec([nice, '-n', '19', await nativeTool('python3'), '-I', '-S', '-B', '-c',
-      'import os,sys,socket; p=os.fsencode(sys.argv[1]); os.mkfifo(p+b"/fifo"); s=socket.socket(socket.AF_UNIX); os.chdir(p); s.bind("socket"); s.close()', source]);
-    const excluded = ['.git', 'frozen'], before = await contentIdentity(source, excluded);
+      'import os,sys,socket; os.chdir(sys.argv[1]); os.mkfifo("fifo"); s=socket.socket(socket.AF_UNIX); s.bind("socket"); s.close()', source]);
     known(await state.recordOperation(f.journal, 'construct', { module, method: 'importTask', args: [source, target, true] }));
-    expect(await contentIdentity(target, excluded)).toBe(before);
     expect((await lstat(join(target, 'fifo'))).isFIFO()).toBe(true);
     expect((await lstat(join(target, 'socket'))).isSocket()).toBe(true);
-    await writeFile(join(source, '.git', 'ignored'), 'new authority');
-    await writeFile(join(source, 'frozen'), 'new excluded bytes');
-    expect(await contentIdentity(source, excluded)).toBe(before);
-    const stable = await contentIdentity(target, excluded);
-    await utimes(join(target, 'nested', '.git', 'kept'), 1, 1);
-    expect(await contentIdentity(target, excluded)).toBe(stable);
-    const raw = Buffer.concat([Buffer.from(target + '/raw-'), Buffer.from([0xfe])]);
-    const byteNames = await writeFile(raw, 'raw').then(() => true, () => false);
-    const observedRaw = byteNames ? raw : Buffer.from(join(target, 'raw-中'));
-    if (!byteNames) await writeFile(observedRaw, 'raw');
-    const changes = [
-      async () => { await writeFile(join(target, 'extra'), 'extra'); },
-      async () => { await mkdir(join(target, 'empty')); },
-      async () => { await chmod(join(target, 'nested'), 0o750); },
-      async () => { await writeFile(join(target, 'nested', '.git', 'kept'), 'changed'); },
-      async () => { await symlink('first', join(target, 'link')); },
-      async () => { await unlink(join(target, 'link')); await symlink('second', join(target, 'link')); },
-      async () => { await chmod(join(target, 'extra'), 0o751); },
-      async () => { await chmod(target, 0o750); },
-      async () => { await unlink(join(target, 'fifo')); await writeFile(join(target, 'fifo'), ''); },
-      async () => { await rename(observedRaw, join(target, 'renamed')); },
-    ];
-    for (const change of changes) {
-      const prior = await contentIdentity(target, excluded);
-      await change();
-      expect(await contentIdentity(target, excluded)).not.toBe(prior);
-    }
   } finally { await f.close(); }
 });
 
-// The real copier still runs. Only its stream or its completed copy is perturbed,
-// deterministically before import resumes its identity checks. Each recordOperation
-// has a fresh process/nativeTool cache, so the first PATH hit is this wrapper.
-async function withCopier<T>(f: Awaited<ReturnType<typeof fixture>>, action: 'noise' | 'source' | 'destination',
-  run: () => Promise<T>): Promise<T> {
+// The real copier emits extra stdout after success. The operation resolves it through this fixture PATH.
+async function withCopier<T>(f: Awaited<ReturnType<typeof fixture>>, run: () => Promise<T>): Promise<T> {
   const real = await nativeTool('rsync'), nice = await nativeTool('nice');
   const bin = join(f.outside, 'bin'), trace = join(f.outside, 'copier-argv');
   await mkdir(bin, { recursive: true });
@@ -243,8 +224,6 @@ child.on('error', error => { throw error; });
 child.on('close', code => {
 if (code !== 0) process.exit(code ?? 1);
 process.stdout.write('>f.......\\n');
-const action = ${JSON.stringify(action)};
-if (action !== 'noise') fs.writeFileSync(args.at(action === 'source' ? -2 : -1), 'changed after copy');
 });
 `, { mode: 0o755 });
   const path = process.env.PATH;
@@ -291,28 +270,13 @@ it('single-file import ignores openrsync-style stdout from the real copier', asy
   try {
     const source = join(f.outside, 'single'), target = join(f.work, 'single');
     await writeFile(source, 'one file');
-    const result = await withCopier(f, 'noise', () => state.recordOperation(f.journal, 'construct', {
+    const result = await withCopier(f, () => state.recordOperation(f.journal, 'construct', {
       module, method: 'importTask', args: [source, target, false] }));
     known(result);
     expect(await readFile(target, 'utf8')).toBe('one file');
     const calls = (await readFile(join(f.outside, 'copier-argv'), 'utf8')).trim().split('\n').map(line => JSON.parse(line));
     expect(calls).toHaveLength(1);
     expect(calls[0]).not.toContain('--itemize-changes');
-  } finally { await f.close(); }
-});
-
-it.each([
-  ['source', 'Source changed during import'],
-  ['destination', 'Imported copy differs from source'],
-] as const)('import refuses a deterministic %s change between copy and check', async (action, detail) => {
-  const f = await fixture();
-  try {
-    const source = join(f.outside, 'single'), target = join(f.work, 'single');
-    await writeFile(source, 'original bytes');
-    const result = await withCopier(f, action, () => state.recordOperation(f.journal, 'construct', {
-      module, method: 'importTask', args: [source, target, false] }));
-    expect(result).toMatchObject({ ok: false, detail });
-    await expect(access(target)).rejects.toMatchObject({ code: 'ENOENT' });
   } finally { await f.close(); }
 });
 

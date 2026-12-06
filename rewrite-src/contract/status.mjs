@@ -22,6 +22,15 @@ const text = value => typeof value === 'string';
 const bool = value => typeof value === 'boolean';
 // Requester is an opaque identity, shared with launch parsing.
 export const validRequester = text;
+/** The `<frontend>:<id>` requester for a session id, or undefined when the id cannot name a watchable session. Shared by setup, start and the session hook.
+ * @param {'claude'|'codex'} frontend @param {unknown} session @returns {string | undefined} */
+export const sessionRequester = (frontend, session) => typeof session === 'string' && /^[A-Za-z0-9_-][A-Za-z0-9._-]*$/.test(session)
+  && /^[A-Za-z0-9._:-]{1,200}$/.test(`${frontend}:${session}`) ? `${frontend}:${session}` : undefined;
+/** @param {unknown} session */
+export const claudeRequester = session => sessionRequester('claude', session);
+/** Every session the environment names; setup binds only when exactly one does. @param {Readonly<Record<string, string | undefined>>} environment */
+export const sessionRequesters = environment => /** @type {string[]} */ ([sessionRequester('claude', environment.CLAUDE_CODE_SESSION_ID),
+  sessionRequester('codex', environment.CODEX_SESSION_ID)].filter(Boolean));
 /** @type {Check} */
 const natural = value => Number.isSafeInteger(value) && value >= 0;
 /** @type {Check} */
@@ -79,6 +88,8 @@ const backstopFields = {rule:one('C2'),gateThreshold:one(3),failureThreshold:one
   settlement:nullable(text),obligation:nullable(text),condition};
 const attentionFields = {reason:one(...stopReasons,'command_limit'),detail:text,condition};
 const attentionOptional = {cursor:positive,obligations:array(record({kind:one('closure-unconfirmed','accounting-unsettled','claim-unreleased'),detail:text,members:array(record({pid:natural,state:text,parent:nullable(natural)}))},{owner:object}))};
+/** One delivery outcome for every frontend, read next to status.json and never published in it; `accepted` is acceptance, not a read receipt. */
+export const validDelivery = record({result:one('accepted','failed','timeout','unconfirmed'),detail:text,state:text},{exit:nullable(number),at:timestamp});
 const statusFields = {
   version:one(4),publishedAt:timestamp,run:id,identity,status:one('preparing','refused','pending','running','parked','complete','accepted_blocked',
     'incomplete','failed','escalated','cancelled','interrupted','unknown'),statusSince:natural,currentStage:nullable(id),focus:nullable(id),journalCursor:natural,
@@ -90,7 +101,7 @@ const statusFields = {
   attention:nullable(record(attentionFields,{...attentionOptional,cause:one('resume_refused')})),
   host:record({interpretation:array(text)},{activation,boot:text,readiness:one('applied','unavailable','refused')}),
   notification:record({session:one('bound','unbound'),scope:one('persistent-status; optional bound-session wake'),
-    transport:one('unobserved')})
+    transport:one('unobserved')},{delivery:validDelivery})
 };
 /** A work stage must carry `carried`; a gate has none of them, so only a gate may omit them (older files still show some).
  * @param {Record<string, Check>} required @param {Record<string, Check>} optional @param {Record<string, Check>} carried @returns {Check} */
@@ -118,7 +129,7 @@ const activity = record({invocation,source:one('author','gate','command'),stage:
   lastTool:nullable(text),summary:nullable(text),toolRunning:bool,observation:one('observing','progress','quiet','unknown')},
   {command:id,notice:record({cursor:positive,message:one('no observed progress for 10 min')})});
 const v4Optional = {activity:array(activity),guidance:array(record({guide:id,state:one('pending','delivered')},{invocation:invocationAddress})),checkpoints:record({count:natural,latestAt:nullable(timestamp)}),title:text,heldBytes:natural,heldSpacePending:one(true),retainedPaths:record({run:path,project:path,work:path,pin:path}),briefDigest:hash,sourceProject:text,preparationReason:text};
-const statusOptional = {...v4Optional,startedAt:timestamp,lastActivityAt:timestamp,endedAt:timestamp,stages:array(withCarried(stageFields,stageOptional,stageCarried)),plan:record({revision:id,pending:record({stages:stageDefinitions},
+const statusOptional = {...v4Optional,advisoryFindings:array(record({text,criterionIds:array(id)})),startedAt:timestamp,lastActivityAt:timestamp,endedAt:timestamp,stages:array(withCarried(stageFields,stageOptional,stageCarried)),plan:record({revision:id,pending:record({stages:stageDefinitions},
   {observations:array(object)})}),journalStatus:one('preparing','refused','pending','running','parked','complete','accepted_blocked','incomplete','failed','escalated','cancelled'),commandActivity:array(record({command:id,stage:nullable(id),state:one('observing','progress','quiet','unknown')},
   {notice:record({cursor:value => natural(value) && value > 0,message:one('no observed progress for 10 min')})})),unconfinedCommands:array(id),reclaimed:record({at:timestamp,delivery:path}),
   interruption:record({detail:one('interrupted by restart','interrupted'),resume:text}),requester:validRequester,authority:validAuthority};
@@ -279,3 +290,22 @@ export const consumerDisposition = snapshot => ({
   parked:{task:'in_progress',report:true}, escalated:{task:'in_progress',report:true},
   interrupted:{task:'in_progress',report:true}, unknown:{task:'in_progress',report:true}
 })[snapshot.status];
+
+/** Action identity excludes additive observation metadata and object field order.
+ * @param {RunStatusFile} status */
+const actionIdentity = status => [
+  status.attention && [status.attention.reason, ...(commandLimit(status) ? [status.attention.cursor] : []), status.attention.detail, status.attention.condition,
+    (status.attention.obligations ?? []).map(({kind,detail,owner,members}) => [kind,detail,
+      owner && [owner.pid,owner.start,owner.boot,owner.group,owner.authority],
+      members.map(({pid,state,parent}) => [pid,state,parent]).sort((a,b) => Number(a[0])-Number(b[0]))])],
+  status.interruption && [status.interruption.detail,status.interruption.resume]
+];
+/** The one Wake rule, shared by the Claude hook and every push transport: a terminal or attention state, a quiet notice, or a command past its limit.
+ * @param {RunStatusFile} status */
+export const reportable = status => consumerDisposition(status).report || !!status.interruption || activityNotices(status).length > 0 || !!commandLimit(status);
+/** The transition a snapshot shows (the Claude hook prefixes its run key). @param {RunStatusFile} status */
+export const wakeIdentity = status => [statusLabel(status), status.statusSince, actionIdentity(status), ...activityNotices(status).map(item => item.notice?.cursor)];
+
+/** The advisory findings to check before accepting, as plain lines; empty when there are none. One wording for the CLI-adjacent readers, the monitor and the end-of-run message.
+ * @param {RunStatusFile} status @returns {string[]} */
+export const advisoryLines = status => (status.advisoryFindings ?? []).map(item => `${item.text}${item.criterionIds.length ? ` (${item.criterionIds.join(', ')})` : ''}`);

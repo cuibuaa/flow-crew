@@ -1,12 +1,12 @@
 ---
-name: ship
+name: fc-ship
 description: Turn the current conversation into a self-contained FlowCrew brief, prepare a run, get explicit confirmation, and start that run. Use when the user asks to hand off or ship work to FlowCrew.
 ---
-<!-- flowcrew-skill-revision: 76 -->
+<!-- flowcrew-skill-revision: 77 -->
 
 # Ship a conversation to FlowCrew
 
-Use `/ship` in Claude Code or `$ship` in Codex. The run never sees this conversation, only
+Use `/fc-ship` in Claude Code or `$fc-ship` in Codex. The run never sees this conversation, only
 the saved brief. Detailed facts live in the bundled [brief contract](../guide/brief-contract.md),
 [CLI](../guide/cli.md) and [operations](../guide/operations.md).
 `flowcrew` must be installed ([getting started](../guide/getting-started.md)); installing
@@ -37,7 +37,7 @@ flowcrew setup <brief>
 ```
 
 `<brief>` is the saved file's path. Optional `--project <dir>`, `--backend codex|claude`,
-`--config <file>` and `--requester <session>` belong to setup
+`--config <file>` and `--requester <session>` belong to setup (inside Claude Code or Codex, setup binds the run to the calling session by default; `--requester` overrides it, and a shell that names both sessions binds neither)
 ([defaults](../guide/cli.md#setup-and-start)). Setup admits a run and prints `run`; it
 creates a runtime pin and project copy but runs no provider or declared command.
 Correct refusals and show any retired-key advisory from stderr. Setup success does not

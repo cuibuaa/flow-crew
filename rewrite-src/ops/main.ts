@@ -1,6 +1,9 @@
 import { outputAdmission } from '../exec/policy.js';
 import { recorderFactory, workflowPorts } from './ports.js';
-import { ownIdentity, performOperation } from '../host/process.js';
+import { notify, ownIdentity, performOperation, pushes } from '../host/process.js';
+import { spawn } from 'node:child_process';
+import { homedir } from 'node:os';
+import { fileURLToPath } from 'node:url';
 import { parseArgs } from 'node:util';
 import { randomUUID } from 'node:crypto';
 import { createHash } from 'node:crypto';
@@ -15,12 +18,12 @@ import { createPreparation, readPreparation, endPreparation, listRuns } from '..
 import type { Creation } from '../records/state.js';
 import * as fs from 'node:fs/promises';
 import { join, resolve, dirname } from 'node:path';
-import { z } from 'zod';
 import { idSchema, parseValue, type Ref, type Result } from '../contract/brief.js';
 import { readEvidence } from '../records/evidence.js';
 import { openJournal, readHostState } from '../records/state.js';
 import { readProjection } from '../records/state.js';
 import { verifyRuntime } from '../records/content.js';
+import { sessionRequesters } from '../contract/status.mjs';
 import type { RunContext } from '../host/process.js';
 import { admitRun, operateRun, runUnitEntry, underControl, type RunServices } from './run.js';
 import { setup } from './setup.js';
@@ -52,13 +55,13 @@ export const HELP = `Usage: flowcrew <command>
                                             Watch the read-only dashboard (127.0.0.1:8795)
   status [<run-id> [--brief]]                Read one run (--brief prints its stored brief) or list; never rewrite status.json
   guide <run-id> <text>                       Queue author guidance; never interrupt
-  cancel <run-id>                            Request exit and reconcile; 30,758-ms wait, retained-work refusal; repeat safely
+  cancel <run-id>                            Record cancellation, then wait for exit and reconcile; repeat safely
   resume <run-id>                            Continue using the original runtime pin
   land <run-id> [--accept-unmet C3=reason ...]
                                             Record human acceptance of unmet criteria, preserve outputs, selected project changes and manifest.json, then reclaim
   --help                                    Show this help
 
-Project defaults to the current directory. Backend defaults to the configured first role.
+Project defaults to the current directory. --backend replaces every role's backend; without it each role uses its configured backend.
 Storage defaults to $XDG_STATE_HOME/flowcrew (or $HOME/.local/state/flowcrew).
 FC_HOME overrides the database directory; FLOWCREW_STORE_ROOT overrides its store directory.
 FLOWCREW_RUNTIME_ROOT overrides the installed package used for new runs.
@@ -76,6 +79,7 @@ export async function main(argv: readonly string[], context: MainContext): Promi
       await context.stdout(Buffer.from(HELP)); return 0;
     }
     const command = argv[0];
+    if (command === 'session-push') return sessionPush(argv.slice(1), context);
     // Setup records every option that shapes the run; start takes none.
     const grammar: Record<string, Record<string, { type: 'string' | 'boolean'; multiple?: boolean }>> = {
       setup: { project: { type: 'string' }, backend: { type: 'string' }, config: { type: 'string' }, requester: { type: 'string' } }, start: {},
@@ -120,22 +124,38 @@ export async function main(argv: readonly string[], context: MainContext): Promi
       const advisory = (line: string) => { void context.stderr(Buffer.from(line + '\n')); };
       const declaration = get(parseBrief(bytes, advisory));
       const source = resolve(import.meta.dirname, '../..');
-      const configuration = get(parseRuntime(parseJSON(await operand(() => fs.readFile(values.config ? resolve(context.cwd, String(values.config))
-        : join(source, 'config', 'runtime.json'), 'utf8'))), advisory));
-      const backend = values.backend ?? configuration.roles[0].backend;
-      if (backend !== 'codex' && backend !== 'claude') throw new InputError('Backend must be codex or claude');
-      const selected: RuntimeConfig = { ...configuration, roles: values.backend ? configuration.roles.map(role => ({ ...role, backend })) : configuration.roles };
+      // Order: --config, then the user's own file when it exists, then the installed default. A user file that exists is never skipped.
+      const userDirectory = context.environment.XDG_CONFIG_HOME || join(context.environment.HOME || homedir(), '.config');
+      const userFile = join(userDirectory, 'flowcrew', 'runtime.json');
+      const userText = values.config ? undefined : await fs.readFile(userFile, 'utf8').catch(error => {
+        if ((error as NodeJS.ErrnoException).code === 'ENOENT') return undefined;
+        throw new InputError(`User default configuration ${userFile} is not readable: ${String(error)}`);
+      });
+      const configFile = values.config ? resolve(context.cwd, String(values.config)) : userText === undefined ? join(source, 'config', 'runtime.json') : userFile;
+      const configuration = userText === undefined ? get(parseRuntime(parseJSON(await operand(() => fs.readFile(configFile, 'utf8'))), advisory))
+        : (() => {
+          try { return get(parseRuntime(parseJSON(userText), advisory)); }
+          catch (error) { throw new InputError(`User default configuration ${userFile} is not valid: ${error instanceof FailureError ? error.failure.detail : String(error)}`); }
+        })();
+      if (values.backend !== undefined && values.backend !== 'codex' && values.backend !== 'claude') throw new InputError('Backend must be codex or claude');
+      const backend = values.backend;
+      const selected: RuntimeConfig = { ...configuration, roles: backend ? configuration.roles.map(role => ({ ...role, backend })) : configuration.roles };
       // Operand validity precedes the record; content admission still belongs to the completed copy.
       const plan = get(initialPlan(declaration, selected.roles));
       if (!(await operand(() => fs.stat(project))).isDirectory()) throw new InputError('Project is not a directory');
       for (const item of [...declaration.inputs, ...declaration.outputs.filter(output =>
         outputAdmission(output.existing) === 'present')]) await operand(() => fs.lstat(resolve(project, item.path)));
       const brief = { bytes: identifyEvidence(bytes), digest: createHash('sha256').update(bytes).digest('hex'), declaration };
+      // One owner for the binding: an explicit flag wins; otherwise the one calling session the environment names (Claude Code or Codex), never a guess between two.
+      const sessions = sessionRequesters(context.environment);
+      const requester = values.requester !== undefined ? String(values.requester) : sessions.length === 1 ? sessions[0] : undefined;
+      if (values.requester === undefined && sessions.length > 1) advisory(`FlowCrew: not bound to a session (both CLAUDE_CODE_SESSION_ID and CODEX_SESSION_ID are set); `
+        + `to be told when the run ends, set it up with --requester ${sessions[0]} (Claude Code) or --requester ${sessions[1]} (Codex)`);
       const authority = randomUUID(), owner = await ownIdentity();
       const location = { storeRoot, database: join(home, 'state.sqlite'), run };
       const created = await createPreparation(location, {
         project, brief, authority, owner,
-        ...(values.requester === undefined ? {} : { requester: String(values.requester) })
+        ...(requester === undefined ? {} : { requester })
       });
       creation = created.creation;
       preparationJournal = get(created);
@@ -145,13 +165,13 @@ export async function main(argv: readonly string[], context: MainContext): Promi
       // The pinned entry receives values, never operator syntax. It owns its recorded outcome.
       preparationJournal = undefined;
       get(await enterPinned(runtime, { command: 'setup', options: {
-        run, unit: JSON.stringify(unit), backend,
-        ...(values.requester === undefined ? {} : { requester: String(values.requester) })
+        run, unit: JSON.stringify(unit),
+        ...(requester === undefined ? {} : { requester })
       } }, { ...context, storeRoot, home, runtimeRoot: pinnedRoot,
         stdin: json({ project, target, brief, runtime, plan, bytes: bytes.toString('base64') }),
         stdout: async () => undefined }));
       const projection = get(await readProjection(get(created))), prepared = projection.launch.setup;
-      await context.stdout(json({ run, brief: briefPath, project: prepared.project, briefDigest: projection.brief.digest, executionBoundary, interpretation: prepared.interpretation ?? [],
+      await context.stdout(json({ run, brief: briefPath, config: configFile, project: prepared.project, briefDigest: projection.brief.digest, executionBoundary, interpretation: prepared.interpretation ?? [],
         commands: projection.brief.declaration.commands.map(item => item.id),
         detail: `Run prepared and admitted; nothing has started. Launch it with: flowcrew start ${run}` }));
       return 0;
@@ -202,14 +222,26 @@ export async function main(argv: readonly string[], context: MainContext): Promi
     const intent = { id: command + '_' + randomUUID(), kind: command, run, unit, ...(command === 'start' ? {} : { expectedCursor: projection.cursor }),
       ...(command === 'guide' ? { intervention: { kind: 'guide', address: projection.invocations.flatMap(item => item.address.kind === 'stage'
         ? [{ run: item.address.run, stage: item.address.stage, attempt: item.address.attempt, invocation: item.address.invocation }] : []).at(-1) ?? null } } : {}) };
-    return await entry([command, '--run', run, '--intent', JSON.stringify(intent), ...(command === 'guide' ? ['--guidance', '-'] : [])],
+    const code = await entry([command, '--run', run, '--intent', JSON.stringify(intent), ...(command === 'guide' ? ['--guidance', '-'] : [])],
       { ...context, runtimeRoot: dirname(join(storeRoot, unit.runtime.path)), stdin: Buffer.from(positionals[1] ?? ''),
         stdout: command !== 'start' ? context.stdout : async result => context.stdout(json({ run, briefDigest: projection.brief.digest, executionBoundary,
           operation: JSON.parse(Buffer.from(result).toString()) })) });
+    // The sender takes this command's own environment, which is the bound session's PATH and CODEX_HOME; a start or resume elsewhere is shown as unconfirmed.
+    if (code === 0 && (command === 'start' || command === 'resume') && pushes(projection.launch.requester))
+      spawn(process.execPath, [fileURLToPath(new URL('../cli.js', import.meta.url)), 'session-push', 'notify', run],
+        { env: { ...context.environment, FLOWCREW_STORE_ROOT: storeRoot, FC_HOME: home }, detached: true, stdio: 'ignore' }).unref();
+    return code;
   } catch (error) {
     await refusePreparation(preparationJournal, error instanceof Error ? error.message : String(error), context);
     return reportFailure(error, context, creation);
   }
+}
+
+/** `flowcrew session-push notify <run>`: the per-run sender that start and resume launch for a pushed frontend; it answers to the environment it inherits. */
+async function sessionPush([verb, run, ...rest]: readonly string[], context: MainContext): Promise<0> {
+  if (verb !== 'notify' || run === undefined || rest.length) throw new InputError('Usage: flowcrew session-push notify <run-id>');
+  await notify(join(resolve(context.cwd, context.storeRoot), 'runs', get(parseValue(idSchema, run))), context.environment);
+  return 0;
 }
 
 /** Commit refusal through the existing writer; the transition owns admission conflicts. */
@@ -250,7 +282,7 @@ export async function executeOperation(argv: readonly string[] | DecodedEntry, c
     const options = new Map(Object.entries(values));
     const required = (key: string) => { const value = options.get(key); if (value === undefined) throw new InputError(`Missing --${key}`);
       return value; };
-    for (const key of (command === 'setup' ? ['run', 'unit', 'backend'] : command === 'unit-entry' ? ['run', 'unit'] : command === 'land' || command === 'status' ? ['run'] : command === 'guide' ? ['run', 'intent', 'guidance'] : ['run', 'intent'])) required(key);
+    for (const key of (command === 'setup' ? ['run', 'unit'] : command === 'unit-entry' ? ['run', 'unit'] : command === 'land' || command === 'status' ? ['run'] : command === 'guide' ? ['run', 'intent', 'guidance'] : ['run', 'intent'])) required(key);
     const stdin = () => { try { return parseJSON(new TextDecoder('utf-8', { fatal: true }).decode(context.stdin)); } catch {
       throw new InputError('Invalid UTF-8 JSON input'); } };
     const storeRoot = resolve(context.cwd, context.storeRoot);
@@ -318,15 +350,14 @@ export async function executeOperation(argv: readonly string[] | DecodedEntry, c
         workflowPorts: (scope, writer, process, abort) => workflowPorts(scope, writer, process, abort, configRoot, context.environment)
       };
       if (command === 'setup') {
-        const backend = get(parseValue(z.enum(['codex', 'claude']), required('backend')));
         const prepared = await setup(setupRequest!, {
-          briefBytes: Buffer.from(String(bytes), 'base64'), backend, location, unit, configRoot,
+          briefBytes: Buffer.from(String(bytes), 'base64'), location, unit, configRoot,
           configuration, environment: context.environment
         });
         // Preparation ends in recording the admission: what start launches is this record, not a second reading of anything.
         // Config roles decided the graph before the record; project admission decided only on the completed copy.
         const admitted = !prepared.ok ? prepared : await admitRun(location, get(parseLaunch({
-          backend, run: location.run, project: setupRequest!.target, brief: setupRequest!.brief, roles: configuration.roles,
+          run: location.run, project: setupRequest!.target, brief: setupRequest!.brief, roles: configuration.roles,
           runtime: setupRequest!.runtime, setup: prepared.value, unit, ...(options.has('requester') ? { requester: required('requester') } : {})
         })), plan as AdmittedPlan, services);
         result = admitted.ok ? prepared : admitted;

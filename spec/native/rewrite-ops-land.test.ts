@@ -45,6 +45,26 @@ it('uses real content and SQL to land a closed delivery: preserve, materialize, 
   await expect(access(f.project)).rejects.toMatchObject({ code: 'ENOENT' });
 });
 
+it('lands absent project and absolute outputs and retains their absence after reclaim', async () => {
+  const previous = f, external = join(previous.root, 'external');
+  await writeFile(external, 'original external output');
+  f = await stateFixture({ outputs: [{ path: 'missing', kind: 'file', existing: 'create' },
+    { path: external, kind: 'file', existing: 'replace' }] });
+  try {
+    await f.admit();
+    await rm(external);
+    await f.append(f.execution, [{ type: 'lifecycle', conclusion: { status: 'cancelled', reason: 'cancelled', detail: 'Retain work' } }]);
+    await f.releaseClaims();
+    const report = get(await land(f.location, runServices(f).process, f.unitContext));
+    expect(report.state).toBe('reclaimed');
+    const manifest = JSON.parse(await readFile(join(report.delivery!, 'manifest.json'), 'utf8'));
+    expect(manifest.outputs).toEqual([expect.objectContaining({ path: 'missing', absent: true }),
+      expect.objectContaining({ path: external, absent: true })]);
+    for (const { archive } of manifest.outputs)
+      await expect(access(join(report.delivery!, archive))).rejects.toMatchObject({ code: 'ENOENT' });
+  } finally { await previous.close(); }
+});
+
 it.each(['removed', 'moved'])('repeat land without acceptance finishes interrupted cleanup after delivery is %s', async disposition => {
   await checkpoint();
   await f.append(f.execution, [{ type: 'lifecycle', conclusion: { status: 'cancelled', reason: 'cancelled', detail: 'Retained work' } }]);
@@ -145,15 +165,14 @@ it('land refuses identical or changed acceptance after publication before its jo
   expect(await readFile(join(delivery, 'manifest.json'))).toEqual(bytes);
 });
 
-it('land recovers an unacknowledged base delivery without widening its patch or trusting changed bytes', async () => {
+it('land authenticates an unacknowledged delivery against its current-format patch and artifacts', async () => {
   await checkpoint();
   await writeFile(join(f.project, 'extra'), 'undeclared project change\n');
   const artifacts = get(await captureExecutionOutputs(f.journal, f.scope.authority.outputs)).artifacts;
   const delivery = join(f.location.storeRoot, 'deliveries', f.location.run);
   get(await materializeDelivery(f.journal, artifacts, delivery, f.launch.setup.tree));
-  // Patch bytes published by the base writer for this declared output against the empty setup tree.
-  const patch = 'diff --git a/delivery b/delivery\nnew file mode 100644\nindex 0000000..6e30ca8\n--- /dev/null\n+++ b/delivery\n@@ -0,0 +1 @@\n+preserved bytes\n\\ No newline at end of file\n';
-  await writeFile(join(delivery, 'changes.patch'), patch);
+  const patch = await readFile(join(delivery, 'changes.patch'), 'utf8');
+  expect(patch).toContain('undeclared project change');
   const manifest = await readFile(join(delivery, 'manifest.json'));
   await f.append(f.execution, [{ type: 'lifecycle', conclusion: { status: 'cancelled', reason: 'cancelled', detail: 'Interrupted publication' } }]);
   await f.releaseClaims();
@@ -508,7 +527,7 @@ it('delivery captures the current project with no relative outputs and distingui
   expect(await readFile(join(unknown, 'project', 'delivery'), 'utf8')).toBe('retained bytes');
 });
 
-it('delivery recovery preserves acceptance time and authenticates immutable bytes and legacy arrays', async () => {
+it('delivery recovery authenticates current archives and leaves legacy arrays alone', async () => {
   await writeFile(join(f.project, 'delivery'), 'retained bytes');
   const artifacts = get(await captureExecutionOutputs(f.journal, f.scope.authority.outputs)).artifacts;
   const destination = join(f.root, 'archive');
@@ -521,10 +540,10 @@ it('delivery recovery preserves acceptance time and authenticates immutable byte
   const changed = get(await captureExecutionOutputs(f.journal, []));
   expect(await materializeDelivery(f.journal, changed.artifacts, destination)).toMatchObject({ ok: false, kind: 'conflict' });
   expect(await readFile(join(destination, 'manifest.json'))).toEqual(bytes);
-  // Old array deliveries remain readable and authenticatable without rewriting them.
+  // A legacy archive without a delivery fact cannot authorize reclaim.
   const manifest = JSON.parse(bytes.toString());
   await writeFile(join(destination, 'manifest.json'), JSON.stringify(manifest.outputs));
   const legacyBytes = await readFile(join(destination, 'manifest.json'));
-  expect(get(await materializeDelivery(f.journal, artifacts, destination))).toEqual([]);
+  expect(await materializeDelivery(f.journal, artifacts, destination)).toMatchObject({ ok: false, kind: 'conflict' });
   expect(await readFile(join(destination, 'manifest.json'))).toEqual(legacyBytes);
 });

@@ -5,7 +5,7 @@ import { resolve } from 'node:path';
 import type { Adapter, BackendReply, BackendRequest, Ending } from '../contract/runtime.js';
 import type { LiveInvocation } from '../contract/live.js';
 import type { Result } from '../contract/brief.js';
-import { invokeBackend, observeActivity, completeBackend, type TransportContext } from './transport.js';
+import { invokeBackend, observeActivity, completeBackend, describedOnce, type TransportContext } from './transport.js';
 
 const object = (v: unknown): Record<string, unknown> => v !== null && typeof v === 'object' && !Array.isArray(v) ? v as Record<string, unknown> : {};
 // The saved native corpus establishes success envelopes only. No error-code vocabulary is verified.
@@ -13,11 +13,11 @@ const object = (v: unknown): Record<string, unknown> => v !== null && typeof v =
 
 // Lossless wire encoding of this contract's JSON Schema into Codex strict syntax.
 // Optional fields become explicit presence/absence object variants, never nullable defaults.
-export function generationSchema(value: unknown): unknown {
-  if (Array.isArray(value)) return value.map(generationSchema);
+function encode(value: unknown): unknown {
+  if (Array.isArray(value)) return value.map(encode);
   if (value === null || typeof value !== 'object') return value;
   const source = value as Record<string, unknown>;
-  const result = Object.fromEntries(Object.entries(source).filter(([key]) => key !== '$schema').map(([key, v]) => [key, generationSchema(v)]));
+  const result = Object.fromEntries(Object.entries(source).filter(([key]) => key !== '$schema').map(([key, v]) => [key, encode(v)]));
   if (source.type === 'array' && Object.keys(object(object(source.items).not)).length === 0 && object(source.items).not !== undefined) {
     result.items = { type: 'string' }; result.maxItems = 0;
   }
@@ -34,6 +34,8 @@ export function generationSchema(value: unknown): unknown {
   }
   return variants.length === 1 ? variants[0] : { anyOf: variants };
 }
+
+export const generationSchema = (value: unknown): unknown => describedOnce(encode(value));
 
 /** Translate one Codex exec stream, preserving native codes and bound schema bytes. */
 export function createCodexAdapter(context: TransportContext): Adapter & LiveInvocation {
@@ -52,7 +54,6 @@ export function createCodexAdapter(context: TransportContext): Adapter & LiveInv
       try { await writeFile(schemaPath, JSON.stringify(wire), { flag: 'wx', mode: 0o444 }); }
       catch (error) { return { ok: false, kind: 'unavailable', detail: String(error) }; }
       const settings = request.preferences;
-      const commandEvents: string[] = [];
       let answer: string | undefined;
       let terminal: { ending: Ending } = { ending: 'provider_unknown' };
       const native = await invokeBackend(request, {
@@ -68,8 +69,6 @@ export function createCodexAdapter(context: TransportContext): Adapter & LiveInv
         if (event.type === 'item.completed' && item.type === 'agent_message' && typeof item.text === 'string') answer = item.text;
         if (event.type === 'message' && event.role === 'assistant' && typeof event.content === 'string') answer = event.content;
         const tool = ['command_execution', 'mcp_tool_call', 'collab_tool_call', 'web_search', 'file_change'].includes(String(item.type));
-        if ((event.type === 'item.started' || event.type === 'item.completed') && item.type === 'command_execution')
-          commandEvents.push(JSON.stringify(event));
         if (tool && (event.type === 'item.started' || event.type === 'item.completed'))
           observeActivity(request.live, event.type === 'item.started' ? 'tool-start' : 'tool-end', String(item.type));
         if (event.type === 'item.completed' && item.type === 'agent_message' || event.type === 'message' && event.role === 'assistant')
@@ -83,7 +82,7 @@ export function createCodexAdapter(context: TransportContext): Adapter & LiveInv
       let ending = terminal.ending;
       if (ending === 'delivered' && (answer === undefined || native.value.malformed)) ending = 'invalid_answer';
       if (process.exit !== 0 && ending === 'delivered') ending = 'provider_unknown';
-      return completeBackend(request, context, native.value, schema.value, generation.value, commandEvents,
+      return completeBackend(request, context, native.value, schema.value, generation.value,
         answer, ending);
     }
   };

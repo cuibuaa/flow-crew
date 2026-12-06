@@ -59,7 +59,7 @@ it.each(restorationCases)('restores exact output baseline $existing/$kind/presen
     expect(known(await preserveOutputs(scope, altered)).preserved).toBe(false);
   }
 });
-it('restores nested external original absence through its single declared containing root', async () => {
+it.each([false, true])('restores nested external outputs from their containing root (present=%s)', async present => {
   const parent = join(root, 'external-parent'), child = join(parent, 'nested', 'child');
   const outputs = [{ path: parent, kind: 'directory' as const, existing: 'create' as const }, { path: child, kind: 'file' as const,
    existing: 'create' as const }];
@@ -67,11 +67,16 @@ it('restores nested external original absence through its single declared contai
   const baseline = known(await hashInputs(scope));
   declarations([], outputs);
   setScope({ ...scope, outputBaseline: baseline });
+  if (present) {
+    await mkdir(join(parent, 'nested'), { recursive: true });
+    await writeFile(child, 'checkpoint bytes');
+  }
   const cp = await checkpoint();
   await mkdir(join(parent, 'nested'), { recursive: true });
   await writeFile(child, 'later authored output');
   expect(known(await materializeCheckpoint(scope, writer, cp))).toBe(cp.tree);
-  await expect(lstat(parent)).rejects.toMatchObject({ code: 'ENOENT' });
+  if (present) expect(await readFile(child, 'utf8')).toBe('checkpoint bytes');
+  else await expect(lstat(parent)).rejects.toMatchObject({ code: 'ENOENT' });
   const retained = known(await readEvents(scope.journal, 0)).findLast(event => event.payload.type === 'outputs_preserved');
   expect(retained?.payload).toMatchObject({ type: 'outputs_preserved', receipt: { artifacts: expect.any(Array) } });
   expect(retained?.payload.type === 'outputs_preserved' && retained.payload.receipt.artifacts.length).toBe(2);

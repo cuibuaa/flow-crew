@@ -333,6 +333,16 @@ it.each(['accepted','accepted_blocked','rejected_repairable','rejected_irreparab
   expect(validStatus(emitted)).toBe(true);
 });
 
+it('reads a stored rejection whose failing criterion and blocking finding carry the retired brief quote',async()=>{
+  const tree=await f.tree(), address={run:'Run',stage:'gate',attempt:'Attempt',invocation:1};
+  const receipt:any={address,ending:'delivered',answer:{kind:'gate',answer:{outcome:'rejected_repairable',reason:'opaque',
+    criteria:{correct:{status:'fail',evidence:'bytes',briefQuote:'Deliver reviewed work'}},
+    findings:[{id:'unmet',class:'criterion_unmet',paths:[],reason:'bytes',criterionIds:['correct'],briefQuote:'Deliver reviewed work'}],remainingWork:[]}},
+    answerRef:f.ref,before:tree,after:tree,audit:f.ref,closure:'dead',usage:{state:'known',raw:[],input:1},evidence:[],inputChars:10};
+  await f.append(f.execution,[{type:'invocation_reserved',invocation:{charge:'work',address:{kind:'stage',...address}}},{type:'attempt_settled',receipt}]);
+  expect(get(publish()).gates).toMatchObject([{stage:'gate',outcome:'rejected_repairable'}]);
+});
+
 it.each(['claim-unreleased','closure-unconfirmed'] as const)('keeps the %s park reason while status lists every current obligation in recording order', async firstKind => {
   const secondKind = firstKind === 'claim-unreleased' ? 'closure-unconfirmed' : 'claim-unreleased';
   const first = {kind:firstKind,detail:'Parking obligation',members:[]};

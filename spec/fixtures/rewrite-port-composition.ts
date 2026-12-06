@@ -23,9 +23,8 @@ async function bindAfterClaim(location: RunLocation, unit: RunRef, factory: Proc
   const process: ProcessPorts = factory(writer.value);
   return process;
 }
-function composeSetup(location: RunLocation, unit: RunRef, services: RunServices, briefBytes: Uint8Array,
- backend: SetupContext['backend']): SetupContext {
-  return { briefBytes, backend, location, unit, configRoot: services.configRoot, configuration: services.configuration, environment: services.privateEnvironment };
+function composeSetup(location: RunLocation, unit: RunRef, services: RunServices, briefBytes: Uint8Array): SetupContext {
+  return { briefBytes, location, unit, configRoot: services.configRoot, configuration: services.configuration, environment: services.privateEnvironment };
 }
 function boundConsumers(writer: Writer, scope: ContentScope, services: RunServices, abort: AbortSignal) {
   const process = services.process(writer);

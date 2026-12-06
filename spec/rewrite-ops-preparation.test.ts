@@ -10,7 +10,7 @@ afterEach(async () => { await f.clean(); });
 it('preparation refuses dependencies through symlinks and allows future project paths', async () => {
   await symlink(f.root,join(f.source,'alias'));
   const runtime = {source:f.source,project:join(f.root,'work','Dependencies','project'),
-    workRoot:join(f.root,'work','Dependencies'),protectedRoots:[f.source],backend:'codex' as const,environment:{}};
+    workRoot:join(f.root,'work','Dependencies'),protectedRoots:[f.source],environment:{}};
   const command = {id:'Check',argv:['/synthetic/check'],env:{},inputs:[],required:true};
   const declaration = {...f.brief.declaration,commands:[{...command,dependsOn:['alias/target']}]};
   expect(await admitPreparation(declaration,f.configuration,runtime)).toMatchObject({ok:false,kind:'invalid',detail:expect.stringContaining('checkpoint trees record symlinks')});
@@ -24,7 +24,7 @@ it('preparation owns raw root identities and refuses engine destination overlap'
   expect(await preparationPaths({ project: sourceAlias, storeRoot: storeAlias,
     home: join(storeAlias, 'future-state') }, 'Parity')).toEqual(ok({ ...canonical, target: join(f.root, 'work', 'Parity', 'project') }));
   const runtime = { source: f.source, project: join(f.root, 'work', 'Parity', 'project'),
-    workRoot: join(f.root, 'work', 'Parity'), protectedRoots: [f.source], backend: 'codex' as const, environment: {} };
+    workRoot: join(f.root, 'work', 'Parity'), protectedRoots: [f.source], environment: {} };
   const configuration = { ...f.configuration, devices: [] };
   const physical = await admitPreparation(f.brief.declaration, configuration, runtime);
   expect(physical.ok).toBe(true);
@@ -53,6 +53,6 @@ it.each(['missing', 'kind', 'symlink', 'digest', 'valid'] as const)('input admis
 it('copy preparation refuses an output beneath a non-directory parent', async () => {
   const brief = { ...f.brief.declaration, outputs: [{ path: 'ignored.txt/child', kind: 'file' as const, existing: 'replace' as const }] };
   expect(await admitPreparation(brief, f.configuration, { source: f.source, project: f.source,
-    protectedRoots: [], workRoot: join(f.root, 'work'), backend: 'codex', environment: {} }))
+    protectedRoots: [], workRoot: join(f.root, 'work'), environment: {} }))
     .toMatchObject({ ok: false, kind: 'invalid' });
 });

@@ -2,9 +2,9 @@
 
 ## Ponytail
 
-The "Ponytail" section of `config/roles/work.md` is adapted from Ponytail
-(https://github.com/DietrichGebert/ponytail, `skills/ponytail/SKILL.md`): the session-mode line and the
-test rule were removed. It is used under the following license.
+`config/roles/work.md` is adapted from Ponytail
+(https://github.com/DietrichGebert/ponytail, `skills/ponytail/SKILL.md`): the session-mode line, the test rule and the
+lines that restate other texts were removed, and its wording was condensed. It is used under the following license.
 
 ```
 MIT License

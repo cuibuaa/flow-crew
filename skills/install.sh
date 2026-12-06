@@ -7,8 +7,8 @@ set -e
 usage() {
   printf '%s\n' 'Usage: ./install.sh [--claude] [--codex] [--global|--project] [--uninstall]'
   printf '%s\n' ''
-  printf '%s\n' '  --claude   Install /ship and /fc-status for Claude Code'
-  printf '%s\n' '  --codex    Install ship and fc-status skills for Codex'
+  printf '%s\n' '  --claude   Install /fc-ship and /fc-status for Claude Code'
+  printf '%s\n' '  --codex    Install fc-ship and fc-status skills for Codex'
   printf '%s\n' '  --global   Install to user-level agent directories'
   printf '%s\n' '  --project  Install to project-level agent directories'
   printf '%s\n' ''
@@ -60,7 +60,7 @@ fi
 
 install_bundles() {
   "$NODE_BIN" --input-type=module - "$SCRIPT_DIR" "$1" "${2:-}" "$UNINSTALL" <<'NODE'
-import { mkdirSync, readFileSync, unlinkSync, writeFileSync } from 'node:fs';
+import { lstatSync, mkdirSync, readFileSync, unlinkSync, writeFileSync } from 'node:fs';
 import { dirname, relative, resolve, sep } from 'node:path';
 
 const [sourceDir, targetRoot, legacyRoot, uninstall] = process.argv.slice(2);
@@ -93,7 +93,7 @@ function bundle(name) {
 }
 
 // Read the complete sources before changing either installed definition.
-const bundles = ['ship', 'fc-status'].map(bundle);
+const bundles = ['fc-ship', 'fc-status'].map(bundle);
 if (uninstall === 'true') {
   for (const { root, files } of bundles) {
     for (const [path, content] of files) {
@@ -124,6 +124,13 @@ for (const { root, files } of bundles) {
     }
   }
 }
+// Claude Code reserves the name ship, so FlowCrew's skill is now fc-ship. The installer deletes no
+// skill directory; it only names an entry called ship (lstat only: never opened, read or followed).
+const oldShip = resolve(targetRoot, 'ship');
+try {
+  lstatSync(oldShip);
+  process.stdout.write(`  Found ${oldShip}: FlowCrew's skill is now fc-ship. If FlowCrew installed that ship, it can be removed.\n`);
+} catch { /* no ship entry, or it cannot be checked: the notice is advisory */ }
 if (legacyRoot) {
   for (const name of ['ship', 'fc-status']) {
     try { unlinkSync(resolve(legacyRoot, `${name}.md`)); }
@@ -187,9 +194,8 @@ if [ -n "$CLAUDE_BIN" ]; then
     printf '%s\n' 'Claude Code FlowCrew integration removed; changed skill files are preserved.'
   else
   printf '✓ Claude Code skills installed and byte-verified at %s/\n' "$CLAUDE_TARGET"
-  printf '%s\n' '  /ship       — write a brief and prepare a FlowCrew run'
+  printf '%s\n' '  /fc-ship    — write a brief and prepare a FlowCrew run'
   printf '%s\n' '  /fc-status  — check run progress'
-  printf '%s\n' '  Restart Claude Code to load the Stop wake hook (Claude >= 2.1.308).'
   INSTALLED_CLAUDE=true
   fi
 fi
@@ -202,7 +208,7 @@ if [ -n "$CODEX_BIN" ]; then
     CODEX_TARGET=".agents/skills"
     CODEX_ROOT=".codex"
   fi
-  CODEX_SHIP="$CODEX_TARGET/ship/SKILL.md"
+  CODEX_SHIP="$CODEX_TARGET/fc-ship/SKILL.md"
   CODEX_STATUS="$CODEX_TARGET/fc-status/SKILL.md"
   install_bundles "$CODEX_TARGET"
   if $UNINSTALL; then
@@ -221,7 +227,7 @@ if [ -n "$CODEX_BIN" ]; then
     exit 1
   fi
   printf '✓ Codex skills installed and enumerated at %s/\n' "$CODEX_TARGET"
-  printf '%s\n' '  $ship       — write a brief and prepare a FlowCrew run (or choose ship from /skills)'
+  printf '%s\n' '  $fc-ship    — write a brief and prepare a FlowCrew run (or choose fc-ship from /skills)'
   printf '%s\n' '  $fc-status  — check run progress (or choose fc-status from /skills)'
   INSTALLED_CODEX=true
   fi
@@ -233,11 +239,14 @@ if $UNINSTALL; then
   exit 0
 fi
 if $INSTALLED_CLAUDE && $INSTALLED_CODEX; then
-  printf '%s\n' 'Done. In Claude Code use /ship; in Codex use $ship or choose ship from /skills.'
+  printf '%s\n' 'Done. In Claude Code use /fc-ship; in Codex use $fc-ship or choose fc-ship from /skills.'
 elif $INSTALLED_CLAUDE; then
-  printf '%s\n' 'Done. In Claude Code use /ship.'
+  printf '%s\n' 'Done. In Claude Code use /fc-ship.'
 elif $INSTALLED_CODEX; then
-  printf '%s\n' 'Done. In Codex use $ship or choose ship from /skills.'
+  printf '%s\n' 'Done. In Codex use $fc-ship or choose fc-ship from /skills.'
 else
   printf '%s\n' 'Done. No skills were installed because no requested agent CLI was found.'
+fi
+if $INSTALLED_CLAUDE; then
+  printf '%s\n' 'Next step: restart Claude Code to load the Stop wake hook (Claude >= 2.1.308).'
 fi

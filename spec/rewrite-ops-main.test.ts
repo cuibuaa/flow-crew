@@ -131,15 +131,15 @@ it.each(['start', 'cancel', 'resume',
    expect.objectContaining({ privateEnvironment: ctx.environment, configRoot: f.configRoot, process: expect.any(Function) }));
   expect(runUnitEntry).not.toHaveBeenCalled();
 });
-it('setup admits what it prepared: backend and requester flow verbatim into the launch record, start has no requester option', async () => {
-  const setupArgs = (requester: string) => ({ command: 'setup', options: { backend: 'codex', run: f.location.run, unit: JSON.stringify(f.unit), requester } });
+it('setup admits what it prepared: the requester flows verbatim into the launch record, start has no requester option', async () => {
+  const setupArgs = (requester: string) => ({ command: 'setup', options: { run: f.location.run, unit: JSON.stringify(f.unit), requester } });
   expect(await main(setupArgs('frontend:session_123'), { ...ctx, stdin: setupInput() })).toBe(0);
-  expect(admitRun).toHaveBeenCalledExactlyOnceWith(f.location, expect.objectContaining({ backend: 'codex', run: f.location.run, unit: f.unit,
+  expect(admitRun).toHaveBeenCalledExactlyOnceWith(f.location, expect.objectContaining({ run: f.location.run, unit: f.unit,
    requester: 'frontend:session_123', roles: f.configuration.roles, setup: f.setup }), f.plan, expect.any(Object));
   expect(await main(['start', '--run', f.location.run, '--intent', JSON.stringify(addressed('start')), '--requester', 'frontend:x'], ctx)).toBe(2);
 });
 it('setup carries original bytes/environment without a workload recorder; unit-entry and land use their sole ports', async () => {
-  expect(await main({ command: 'setup', options: { backend: 'codex', run: f.location.run, unit: JSON.stringify(f.unit) } }, {
+  expect(await main({ command: 'setup', options: { run: f.location.run, unit: JSON.stringify(f.unit) } }, {
    ...ctx, stdin: setupInput() })).toBe(0);
   // Pinned setup receives the original bytes and explicit config/environment to decide admission on its copy.
   expect(setup).toHaveBeenCalledWith(f.request, expect.objectContaining({ briefBytes: Buffer.from(f.briefBytes),
@@ -164,7 +164,7 @@ it.each([
   expect(await main('status' in value ? ['unit-entry','--run',f.location.run,'--unit',JSON.stringify(f.unit)] : argv('cancel'), ctx)).toBe(exit);
 });
 it('rejects malformed JSON/schema, repeated options, mismatched addresses and runtime root', async () => {
-  const setupArgs = { command: 'setup', options: { backend: 'codex', run: f.location.run, unit: JSON.stringify(f.unit) } };
+  const setupArgs = { command: 'setup', options: { run: f.location.run, unit: JSON.stringify(f.unit) } };
   expect(await main(setupArgs, { ...ctx, stdin: encode({ invalid: true }) })).toBe(2);
   expect(await main(setupArgs, { ...ctx, stdin: new TextEncoder().encode('{') })).toBe(2);
   expect(await main([...argv('status'), '--run', f.location.run], ctx)).toBe(2);
@@ -200,7 +200,7 @@ it('resolves explicitly supplied relative store/runtime/setup locators against M
   const relative = { ...ctx, storeRoot: '.', runtimeRoot: 'pins/run_a' };
   expect(await main(argv('cancel'), relative)).toBe(0);
   expect(operateRun).toHaveBeenCalledWith(expect.objectContaining({ location: f.location }), expect.any(Object));
-  expect(await main({ command: 'setup', options: { backend: 'codex', run: f.location.run, unit: JSON.stringify(f.unit) } }, {
+  expect(await main({ command: 'setup', options: { run: f.location.run, unit: JSON.stringify(f.unit) } }, {
    ...relative, stdin: setupInput({ ...f.request, project: 'source', target: 'project' }) })).toBe(0);
   expect(setup).toHaveBeenCalledWith(f.request, expect.any(Object));
 });
@@ -328,17 +328,19 @@ it('setup records the options that shape the run; start takes none and reads no 
   const metadata = { criteria: [{ id: 'correct', text: 'Synthetic admission' }], inputs: [], outputs: [], results: [], allowBlocked: false, commands: [] };
   const brief = join(f.root, 'recorded.md');
   await writeFile(brief, '---\n' + JSON.stringify(metadata) + '\n---\nSynthetic.');
-  await writeFile(config, JSON.stringify({ ...f.configuration, roles: graphRoles() }));
+  const kept = graphRoles()[0].backend, flipped = kept === 'claude' ? 'codex' : 'claude';
+  const mixed = graphRoles().map((role, i) => ({ ...role, backend: i === 1 ? flipped : kept }));
+  await writeFile(config, JSON.stringify({ ...f.configuration, roles: mixed }));
   const context = { ...ctx, storeRoot: join(f.root, 'recorded-store'), home: join(f.root, 'recorded-state') };
   const call = dispatched();
   try {
-    const configured = graphRoles()[0].backend, other = configured === 'claude' ? 'codex' : 'claude';
-    for (const [extra, backend] of [[[], configured], [['--backend', other], other]] as const) {
+    for (const [extra, backends] of [[[], mixed.map(r => r.backend)], [['--backend', flipped], mixed.map(() => flipped)],
+      [['--backend', kept], mixed.map(() => kept)]] as const) {
       vi.mocked(pinRuntime).mockClear(); call.mockClear();
       expect(await humanMain(['setup', brief, '--project', f.source, '--config', config, '--requester', 's', ...extra], context)).toBe(0);
       // The pin is where the selected config lives: its roles carry the chosen backend.
-      expect(vi.mocked(pinRuntime).mock.calls[0][3]).toMatchObject({ roles: graphRoles().map(() => ({ backend })) });
-      expect(call.mock.calls[0][0].args[0]).toMatchObject({ command: 'setup', options: { backend, requester: 's' } });
+      expect(vi.mocked(pinRuntime).mock.calls[0][3]).toMatchObject({ roles: backends.map(backend => ({ backend })) });
+      expect(call.mock.calls[0][0].args[0]).toMatchObject({ command: 'setup', options: { requester: 's' } });
     }
     for (const option of [['--config', config], ['--project', f.source], ['--backend', 'codex'], ['--requester', 's']])
       expect(await humanMain(['start', 'run_a', ...option], context)).toBe(2);
@@ -462,7 +464,7 @@ it('public controls preserve invalid stored bytes and runtime failures as exit 2
 
 it('pinned setup records one refusal through a held writer', async () => {
   vi.mocked(setup).mockResolvedValue({ ok: false, kind: 'conflict', detail: 'Recorded refusal' });
-  expect(await main({ command: 'setup', options: { backend: 'codex', run: f.location.run, unit: JSON.stringify(f.unit) } },
+  expect(await main({ command: 'setup', options: { run: f.location.run, unit: JSON.stringify(f.unit) } },
     { ...ctx, stdin: setupInput() })).toBe(1);
   expect(endPreparation).toHaveBeenCalledExactlyOnceWith(f.writer, 'refused', 'Recorded refusal');
   expect(openWriter).toHaveBeenCalledExactlyOnceWith(f.journal, {...f.claim,unit:null}, 'control');

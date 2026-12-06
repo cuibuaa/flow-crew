@@ -1,4 +1,4 @@
-import {activityNotices, commandLimit, consumerDisposition} from '../rewrite-src/contract/status.mjs';
+import {advisoryLines, activityNotices, commandLimit, consumerDisposition} from '../rewrite-src/contract/status.mjs';
 import type { RunStatusFile, RunStageStatus, StageSegment } from '../rewrite-src/contract/runtime.js';
 
 export const styles = `
@@ -154,6 +154,7 @@ td.res{min-width:260px;color:var(--muted);white-space:normal}
 .tally{display:inline-flex;gap:3px;color:var(--x);padding-top:3px}
 .tally .i{width:12px;height:12px;stroke-width:2.4}
 .h3{margin:0 0 8px;font-size:11.5px;font-weight:600;letter-spacing:.08em;text-transform:uppercase;color:var(--faint)}
+.tocheck{margin-top:10px}
 .why{display:grid;gap:6px;margin:0;padding:0;list-style:none;font-size:13.5px}
 .why li{display:flex;gap:9px;align-items:flex-start}
 .why .i{margin-top:3px;color:var(--muted)}
@@ -258,7 +259,7 @@ function owner(s: RunStatusFile) {
   const prefix = separator < 0 ? requester : requester.slice(0,separator), session = separator < 0 ? '' : requester.slice(separator+1);
   const kind = ownerKinds.get(prefix) ?? prefix;
   return {label:`${kind} · ${session.slice(0,4)}…`,icon:'bell',
-    tip:`${kind} session ${session} is bound to this run; delivery unobserved`};
+    tip:`${kind} session ${session} is bound to this run; ${s.notification.delivery ? `delivery ${s.notification.delivery.result} (${s.notification.delivery.state}): ${s.notification.delivery.detail}` : 'delivery unobserved'}`};
 }
 const endingTone = (ending: StageSegment['ending'] | null) => !ending ? 'idle'
   : ending === 'delivered' ? 'dlv' : ending === 'cancelled' ? 'off' : ending === 'invalid_answer' ? 'wait' : 'bad';
@@ -334,6 +335,9 @@ function details(s: RunStatusFile, now: number): string {
   return `<div class="tbl"><table><thead><tr><th>Stage</th><th>Tries</th><th>Time</th><th>Result</th></tr></thead><tbody>${rows}</tbody></table></div><ul class="why">${why}${message}<li>${icon(o.icon)}<span>${escape(o.tip)}</span></li>${checkpoints}</ul><div class="cols">${usage}${safety}</div>`;
 }
 const more = (key: string) => `<button type="button" class="iconbtn more-btn" data-key="more" aria-expanded="false" aria-controls="m-${escape(key)}" aria-label="Details" data-tip="Details">${icon('chev')}</button>`;
+/** The advisory findings to check before accepting; nothing at all when there are none. */
+const toCheck = (s: RunStatusFile) => advisoryLines(s).length
+  ? `<div class="tocheck" data-key="tocheck"><p class="h3">To check before accepting</p><ul class="why">${advisoryLines(s).map(line => `<li>${icon('hand')}<span>${escape(line)}</span></li>`).join('')}</ul></div>` : '';
 export function runCard(run: string, s: RunStatusFile | string | null, now: number, key: string): string {
   const shortId = run.slice(0,16);
   if (!s || typeof s === 'string') return `<article class="glass row unavailable s-idle" data-key="${escape(key)}" data-status="unavailable"><div class="r1"><span class="badge" ${tip(s || 'Snapshot missing, unreadable or unsupported.')}>${icon('idle')}</span><h3 ${tip(run,false)}>${escape(shortId)}</h3><span class="unknown-state">${escape(s || 'No status')}</span></div></article>`;
@@ -351,7 +355,7 @@ export function runCard(run: string, s: RunStatusFile | string | null, now: numb
   const attentionLabel = commandLimit(s) ? 'Past its time limit' : notices.length ? 'No observed progress' : s.status === 'parked' && s.attention?.cause === 'resume_refused' ? 'Resume refused'
     : s.status === 'parked' && s.attention?.reason === 'backstop' ? 'Paused at run limit' : stateLabel;
   const attention = needsYou(s) && !isEnded ? `<div class="r3" data-key="attention"><span class="status s-${tone}" ${tip(notices.map(item=>item.notice?.message).join('; ') || s.attention?.detail || stateLabel,false)}>${icon('hand')}${escape(attentionLabel)}</span><span class="goto" ${tip(o.tip)}>${icon('arrow')}${icon(o.icon)}${escape(o.label)}</span></div>` : '';
-  return `<article class="glass ${isEnded ? 'row' : 'run'} s-${tone}" data-key="${escape(key)}" data-status="${escape(s.status)}"><div class="r1" data-key="heading">${title}${isEnded ? track(s,now,true)+held+endedAge : fresh+held}${!needsYou(s) && !isEnded ? `<span class="own" ${tip(o.tip)}>${icon(o.icon)}</span>` : ''}${more(key)}</div>${isEnded ? '' : `<div class="trackrow" data-key="track">${track(s,now)}${elapsed}</div>${under(s,now)}${attention}`}<div class="more-body" data-key="details" id="m-${escape(key)}" hidden>${details(s,now)}</div></article>`;
+  return `<article class="glass ${isEnded ? 'row' : 'run'} s-${tone}" data-key="${escape(key)}" data-status="${escape(s.status)}"><div class="r1" data-key="heading">${title}${isEnded ? track(s,now,true)+held+endedAge : fresh+held}${!needsYou(s) && !isEnded ? `<span class="own" ${tip(o.tip)}>${icon(o.icon)}</span>` : ''}${more(key)}</div>${isEnded ? '' : `<div class="trackrow" data-key="track">${track(s,now)}${elapsed}</div>${under(s,now)}${attention}`}${toCheck(s)}<div class="more-body" data-key="details" id="m-${escape(key)}" hidden>${details(s,now)}</div></article>`;
 }
 export function summary(statuses: readonly RunStatusFile[], now: number, unavailable = false): string {
   const groups = [['wait','Needs you',statuses.filter(needsYou).length],['run','Running',statuses.filter(s=>s.status === 'running').length],['off','Ended · 24h',statuses.filter(s=>ended(s) && s.endedAt && now-Date.parse(s.endedAt) <= 86400000 && now >= Date.parse(s.endedAt)).length]] as const;

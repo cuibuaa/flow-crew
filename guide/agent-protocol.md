@@ -23,19 +23,29 @@ The generated schema is authoritative. Answers carry `kind` and `answer`:
   context-permitted `result`.
 
 Each criterion has pass/fail evidence. Findings have IDs, literal paths, reasons,
-criterion IDs and class `criterion_unmet`, `regression` or `advisory`, with optional
-command evidence. Every failing criterion and every `criterion_unmet` or `regression`
-finding requires `briefQuote`: the complete violated sentence copied verbatim from the
-brief. The receiving schema checks substring membership in the engine-owned brief body,
-title or one criterion text, collapsing whitespace and trimming edges while preserving
-case and punctuation. It does not split sentences or enforce sentence boundaries; the
-gate is responsible for copying the whole sentence and judging whether it applies.
-Quotes cannot span separate declarations. Passing criteria and advisory findings omit
-`briefQuote` in new answers.
+criterion IDs and class `criterion_unmet`, `regression` or `advisory`. No answer quotes the
+brief: a blocking finding is judged on what the reviewer ran, not on a sentence it matched. Answers
+settled before this change may carry `briefQuote` on failing criteria and findings; the stored-answer
+reader below keeps them readable, and no engine step consumes the field.
 
 Both `accepted` and `accepted_blocked` refuse any `fail` criterion or `criterion_unmet`
 or `regression` finding. Advisory findings are allowed with acceptance and do not create
 another repair/routing channel.
+
+A `rejected_repairable` answer must list at least one `criterion_unmet` or `regression`
+finding; an answer with none is refused at receipt, naming that rule, and the gate answers again.
+
+**Repair input.** The repair stage receives only the blocking findings (`criterion_unmet`,
+`regression`) of the latest rejection, with their text; every criterion's status with the
+reviewer's account of what it ran and saw; and the absolute path of that review's files. It does
+not receive advisories or the review's overall reason. It is asked to resolve the blocking findings;
+its stage instruction names that outcome.
+
+**Re-review input.** A gate that reviews again also receives the change since the tree that same
+gate stage last reviewed, whatever that review decided (`since-review.patch` in its workspace,
+including changes to declared outputs outside the working copy), and that review's blocking
+findings as claims to recheck, not as established facts. The whole change from the base is still
+under review. The first review of a run is unchanged.
 `accepted_blocked` requires brief `allowBlocked`. A final accepting gate must select a
 declared result if finite result labels exist; their text/IDs are opaque to code.
 
@@ -46,13 +56,21 @@ Author gaps remain evidence for review, not permission to waive a criterion.
 
 A settled, authenticated gate answer keeps the validity it had at settlement. Routing
 consumes that recorded disposition without applying today's answer grammar again. Old
-stored answers without `briefQuote`, including acceptances the current schema would
-refuse, remain readable and keep routing. The stored-answer reader deliberately uses a
-looser structural grammar: optional `briefQuote` metadata is readable even on passing
-criteria and advisory findings. It preserves historical records, including old answers
-without quotes, without retroactively imposing today's field or verdict restrictions.
+stored answers, including acceptances the current schema would refuse and answers
+that carry a retired `briefQuote`, remain readable and keep routing. The stored-answer
+reader deliberately uses a looser structural grammar: optional `briefQuote` metadata is
+readable on any criterion or finding. It preserves historical records without
+retroactively imposing today's field or verdict restrictions.
 This reader does not admit new answers; answers awaiting settlement use the current
 receiving schema. Authentication and transition consistency still apply.
+
+## Model-facing text
+
+The gate role text, the answer-schema descriptions, repair's stage instruction and the engine's own prose in the gate's and
+repair's input are written to one standard: who the model is and the outcome of its stage; facts it cannot know (what
+happens to its writes, where its outputs go, which inputs it has); and the output contract the engine parses. Each
+answer-schema field is described once, in one line, and a description is sent once on the wire however many outcomes share
+the field.
 
 ## Scope
 

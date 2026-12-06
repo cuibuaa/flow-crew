@@ -1,7 +1,7 @@
 import { commandDeclarationIdentity } from '../exec/command.js';
 import { commandContext } from '../exec/policy.js';
 import { readCommandEvents } from '../records/state.js';
-import { hashInputs, type ContentScope, changedTreePaths, frozenInputsMatch } from '../records/content.js';
+import { hashInputs, type ContentScope, changedTreePaths } from '../records/content.js';
 import { nextLifecycle, reservationOpen, attemptOpen, pendingGuidance } from '../records/state.js';
 import { isDeepStrictEqual } from 'node:util';
 import type { AnswerContext } from '../contract/answers.js';
@@ -206,8 +206,6 @@ export function stageDepends(projection: Pick<RunProjection,'plan'>, id: string,
 function stageContext(projection: RunProjection, stage: Stage, final: boolean): AnswerContext {
   return {purpose:stage.purpose,final,revision:projection.plan.revision,roleIds:projection.launch.roles.map(role=>role.id),
     commandIds:projection.brief.declaration.commands.map(command=>command.id),
-    briefTexts:[projection.brief.declaration.body, ...(projection.brief.declaration.title ? [projection.brief.declaration.title] : []),
-      ...projection.brief.declaration.criteria.map(item=>item.text)],
     criterionIds:projection.brief.declaration.criteria.map(item=>item.id),resultIds:projection.brief.declaration.results.map(item=>item.id),
     allowBlocked:projection.brief.declaration.allowBlocked};
 }
@@ -239,9 +237,6 @@ export async function decidePublication(journal: import('../contract/runtime.js'
   if (next.value.kind !== 'publication' || !same(next.value.checkpoint, checkpoint)
     || checkpoint.state !== 'safe' || checkpoint.brief !== projection.brief.digest)
     return invalid('Publication requires the current gate and selected safe delivery tree');
-  const frozen = await frozenInputsMatch(journal, projection.brief, checkpoint.inputHashes, projection.launch.setup.inputs);
-  if (!frozen.ok) return frozen;
-  if (!frozen.value) return invalid('Publication requires the current gate and selected safe delivery tree');
   const receipt = projection.attempts.find(item => same(item.address, checkpoint.address));
   if (!receipt || receipt.answer?.kind !== 'gate' || !receipt.answerRef || receipt.before !== checkpoint.tree)
     return invalid('Gate is not bound to delivery tree');

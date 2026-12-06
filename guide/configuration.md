@@ -1,7 +1,9 @@
 # Effective configuration
 
-For operators choosing runtime roles and storage. Setup selects the installed package's
-`config/runtime.json` unless `--config <file>` selects another file. It checks declarations,
+For operators choosing runtime roles and storage. Setup uses `--config <file>` when given, otherwise
+`$XDG_CONFIG_HOME/flowcrew/runtime.json` (`~/.config/flowcrew/runtime.json` when `XDG_CONFIG_HOME` is unset or empty) if you
+have written that file, otherwise the installed package's `config/runtime.json`; an invalid user file is refused, never skipped,
+and FlowCrew never creates it. Setup's output names the file it used. It checks declarations,
 input/output facts and effective settings, then records the configuration and pins the
 runtime. Start launches that record; resume uses its original pin. Project-local defaults
 do not select configuration.
@@ -18,9 +20,11 @@ the [brief contract](brief-contract.md#inputs-outputs-and-validation).
 
 ## Precedence and adapters
 
-Setup's `--backend codex|claude` replaces the backend of every role; without it, the run uses
-the first configured role's backend. Setup records the settings start will use. Give all roles of a
-configuration the same backend; a role whose backend differs from the run's is refused when it is first invoked.
+Each role runs on its own configured backend, so one role may use Codex and another Claude (for example Codex writes and
+Claude reviews). Setup's `--backend codex|claude` replaces the backend of every role; without it, each role keeps its
+configured backend. Setup records each role's backend and settings, and start uses them. A model named in a role goes to
+that role's backend unchanged: the backend and its model must match, and a model that backend does not accept fails as
+that backend reports it.
 There is no automatic installed-provider chooser. Live work needs that provider
 installed and authenticated. A role's explicit model and effort take precedence. The value `default` selects native
 settings and then built-in defaults; setup records each selected value and its source.

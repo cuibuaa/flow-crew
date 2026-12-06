@@ -16,7 +16,7 @@ export const outputAdmission = (existing: Brief['outputs'][number]['existing']) 
 /** One owner of admission, write, baseline and delivery semantics; cost is declarations, never tree size. */
 export function interpretAuthority(brief: Brief,
   runtime: {
-    project: string; protectedRoots: readonly string[]; workRoot: string; backend?: Role['backend'];
+    project: string; protectedRoots: readonly string[]; workRoot: string;
     environment?: Readonly<Record<string, string>>; parents?: RunAuthority['parents']
   }, facts: readonly OutputFact[]): Result<RunAuthority> {
   if (facts.length !== brief.outputs.length) return { ok: false, kind: 'invalid', detail: 'Output observation count mismatch' };
@@ -63,25 +63,24 @@ export function interpretAuthority(brief: Brief,
   ];
   return {
     ok: true, value: {
-      project: runtime.project, backend: runtime.backend, preferences: [], interpretation, parents: runtime.parents ?? [], resources, outputs, commands
+      project: runtime.project, preferences: [], interpretation, parents: runtime.parents ?? [], resources, outputs, commands
     }
   };
 }
 
 /** Freeze model/effort and their provenance in the same resource interpretation before execution. */
 export async function preparePolicy(brief: Brief, config: RuntimeConfig,
-  runtime: Parameters<typeof interpretAuthority>[1] & { backend: Role['backend']; environment: Readonly<Record<string, string>> },
+  runtime: Parameters<typeof interpretAuthority>[1] & { environment: Readonly<Record<string, string>> },
   facts: readonly OutputFact[]): Promise<Result<RunAuthority>> {
   const interpreted = interpretAuthority(brief, runtime, facts);
   if (!interpreted.ok) return interpreted;
   const preferences: RunAuthority['preferences'][number][] = [];
   const interpretation = [...interpreted.value.interpretation];
   for (const role of config.roles) {
-    const selected = { ...role, backend: runtime.backend };
-    const settings = await providerSettings(selected, runtime.environment);
+    const settings = await providerSettings(role, runtime.environment);
     if (!settings.ok) return settings;
-    preferences.push({ role: role.id, backend: runtime.backend, settings: settings.value });
-    interpretation.push(`Role ${role.id}: backend=${runtime.backend}, ` +
+    preferences.push({ role: role.id, backend: role.backend, settings: settings.value });
+    interpretation.push(`Role ${role.id}: backend=${role.backend}, ` +
       `model=${settings.value.model ?? 'provider default'} (${settings.value.source.model}), ` +
       `effort=${settings.value.effort ?? 'provider default'} (${settings.value.source.effort})`);
   }

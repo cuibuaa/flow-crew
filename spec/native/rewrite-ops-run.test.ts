@@ -116,7 +116,7 @@ it('persistent EPERM closure publishes cancelled attention and retains the unres
     })]));
     clearTimeout(timer);
     expect(signalled).toBe(true);
-    expect(result).toMatchObject({ state: 'not_confirmed_closed' });
+    expect(result).toMatchObject({ state: 'acknowledged' });
     expect(result.detail).toContain('Not confirmed closed:');
     expect(get(readStatusFile(f.location))).toMatchObject({ status: 'cancelled', attention: { reason: 'closure_unconfirmed', detail: result.detail } });
     const db = new DatabaseSync(f.database);
@@ -143,7 +143,9 @@ it.each(['cancel', 'status'] as const)('claim cleanup after %s durably publishes
   try {
     const result = await operateRun({ location: f.location, intent: { id: 'Cleanup', kind, run: 'Run',
       unit: f.launch.unit, expectedCursor: (await f.projection()).cursor } }, runServices(f));
-    expect(result).toMatchObject({ ok: false, kind: 'unknown', detail: 'Claim cleanup closure was not confirmed' });
+    expect(result).toMatchObject(kind === 'cancel'
+      ? { ok: true, value: { state: 'acknowledged', detail: 'Claim cleanup closure was not confirmed' } }
+      : { ok: false, kind: 'unknown', detail: 'Claim cleanup closure was not confirmed' });
     const p = await f.projection();
     expect(p.operations).toHaveLength(kind === 'cancel' ? 1 : 2);
     expect(p.operations.at(-1)).toMatchObject({ intent: { id: 'Cleanup', kind }, state: 'acknowledged' });
@@ -235,12 +237,22 @@ it('cancel reports unconfirmed closure at the recorder backstop without closing 
     closure:{state:'not_confirmed_closed',owner:f.owner,observation:'live',members:[]}});
   const result = get(await operateRun({location:f.location,intent:{id:'Closing',kind:'cancel',run:'Run',unit:f.launch.unit,
     expectedCursor:(await f.projection()).cursor}},runServices(f)));
-  expect(result).toMatchObject({state:'not_confirmed_closed',observation:null});
+  expect(result).toMatchObject({state:'acknowledged',observation:null,detail:'Controller closure backstop reached'});
   const p = await f.projection();
   expect(p.status).toBe('cancelled');
   expect(p.obligations).toEqual([expect.objectContaining({kind:'closure-unconfirmed',owner:f.owner})]);
   expect(p.intervals).toEqual([expect.objectContaining({id:'Live',spentMs:null})]);
   expect(p.intervals[0].closed).toBeUndefined();
+});
+
+it('acknowledges a recorded cancellation when reconciliation returns a conflict', async () => {
+  await f.releaseClaims();
+  vi.mocked(host.stopRun).mockResolvedValue({ok:false,kind:'conflict',detail:'Predecessor claim remains held'});
+  const intent = {id:'Cancel',kind:'cancel' as const,run:'Run',unit:f.launch.unit,expectedCursor:(await f.projection()).cursor};
+  const accepted = get(await operateRun({location:f.location,intent},runServices(f)));
+  expect(accepted).toMatchObject({state:'acknowledged',detail:'Predecessor claim remains held'});
+  expect((await f.projection())).toMatchObject({status:'cancelled',intents:[expect.objectContaining(intent)],
+    operations:[expect.objectContaining(accepted)]});
 });
 
 /** One launch rule: a recorded run is launched by `start` (first launch) or `resume` (later ones) under the same input identity check. */
@@ -258,22 +270,23 @@ it('start refuses only a second start: a cursor older than the journal is not a 
 });
 
 
-it('a failed control publishes events committed before its returned failure', async () => {
+it.each(['control_intent', 'control_settled'] as const)('acknowledges cancellation when the %s response is lost', async type => {
   const records = await import('../../dist-rewrite/records/state.js');
   await f.releaseClaims();
   const append = records.appendEvents;
   const injected = vi.spyOn(records, 'appendEvents').mockImplementation(async (...args) => {
     const result = await append(...args);
-    return result.ok && args[2].some(payload => payload.type === 'control_settled')
+    return result.ok && args[2].some(payload => payload.type === type)
       ? { ok: false, kind: 'unknown', detail: 'Injected failure after control commit' } : result;
   });
   try {
     const before = await f.projection();
     expect(await operateRun({ location: f.location, intent: { id: 'Cancel', kind: 'cancel', run: 'Run', unit: f.launch.unit,
-      expectedCursor: before.cursor } }, runServices(f))).toMatchObject({ ok: false, detail: 'Injected failure after control commit' });
+      expectedCursor: before.cursor } }, runServices(f))).toMatchObject({ ok: true, value: { state: 'acknowledged' } });
+    expect(host.stopRun).toHaveBeenCalledOnce();
     const current = await f.projection();
     expect(current.cursor).toBeGreaterThan(before.cursor);
-    expect(get(readStatusFile(f.location)).journalCursor, 'failed controls publish every committed event').toBe(current.cursor);
+    expect(get(readStatusFile(f.location)).journalCursor).toBe(current.cursor);
   } finally { injected.mockRestore(); }
 });
 

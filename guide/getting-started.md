@@ -86,6 +86,10 @@ directories under the selected project. For Claude Code the installer also regis
 `--uninstall` removes that registration; see the current
 [integration limitation](session-push.md#installation-boundary).
 
-Invoke `/ship` in Claude Code or `$ship` in Codex. The [ship procedure](../skills/ship.md)
+Earlier versions installed the skill as `ship`; Claude Code now reserves that name. The installer
+deletes no skill directory: if it finds a `ship` entry in the target directory it prints its path, and you can
+remove it yourself when FlowCrew installed it. Restart Claude Code after installing.
+
+Invoke `/fc-ship` in Claude Code or `$fc-ship` in Codex. The [fc-ship procedure](../skills/fc-ship.md)
 writes the brief with you, runs setup, shows both, waits for new explicit confirmation,
 then starts the admitted run id. `/fc-status` or `$fc-status` displays store/run status.

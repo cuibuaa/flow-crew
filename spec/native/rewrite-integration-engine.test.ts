@@ -65,9 +65,9 @@ it.each(['valid', 'candidate-edit'] as const)('P6 fresh final receipts and indep
     }
     if (!reportSnapshots.length) {
       const answer: StageAnswer = { kind: 'gate', answer: { outcome: 'rejected_repairable', reason: 'Report missing',
-        criteria: { correct: { status: 'fail', evidence: 'REPORT.md is absent', briefQuote: f.brief.declaration.criteria[0].text } },
+        criteria: { correct: { status: 'fail', evidence: 'REPORT.md is absent' } },
         findings: [{ id: 'report', paths: ['REPORT.md'], reason: 'Write a report from the measured receipts',
-          criterionIds: ['correct'], class: 'criterion_unmet', briefQuote: f.brief.declaration.criteria[0].text }], remainingWork: ['Write report'] } };
+          criterionIds: ['correct'], class: 'criterion_unmet' }], remainingWork: ['Write report'] } };
       return { ok: true, value: await receipt(request, before, answer) };
     }
     // The doubled independent reviewer owns semantic meaning, using actual stdout/product/report and source bytes.
@@ -84,7 +84,7 @@ it.each(['valid', 'candidate-edit'] as const)('P6 fresh final receipts and indep
     const answer: StageAnswer = { kind: 'gate', answer: { outcome: accepted ? 'accepted' : 'rejected_irreparable',
      reason: truthful ? 'Full source/result/report relation verified' : 'Actual evidence mismatch', criteria: { correct: {
      status: accepted ? 'pass' : 'fail', evidence: 'Actual native result, every execution, report and source bytes',
-     ...(accepted ? {} : { briefQuote: f.brief.declaration.criteria[0].text }) } }, findings: [],
+     } }, findings: [],
      remainingWork: [], result: measured.label } };
     return { ok: true, value: await receipt(request, before, answer) };
   };

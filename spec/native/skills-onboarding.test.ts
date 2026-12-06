@@ -3,6 +3,7 @@ import { spawnSync } from 'node:child_process';
 import {
   chmodSync,
   existsSync,
+  lstatSync,
   mkdirSync,
   mkdtempSync,
   readFileSync,
@@ -126,7 +127,7 @@ function installFakeClaude(fixture: OnboardingFixture): void {
 function installFakeCodex(fixture: OnboardingFixture, omit: string | undefined = undefined): void {
   executable(join(fixture.bin, 'codex'), [
     `#!${process.execPath}`,
-    "import { existsSync, readFileSync, readdirSync } from 'node:fs';",
+    "import { existsSync, readFileSync, readdirSync, statSync } from 'node:fs';",
     "import { createInterface } from 'node:readline';",
     "import { join, resolve } from 'node:path';",
     "import process from 'node:process';",
@@ -137,7 +138,7 @@ function installFakeCodex(fixture: OnboardingFixture, omit: string | undefined =
     '  for (const entry of readdirSync(root, { withFileTypes: true })) {',
     '    if (!entry.isDirectory()) continue;',
     "    const path = join(root, entry.name, 'SKILL.md');",
-    '    if (!existsSync(path)) continue;',
+    '    if (!existsSync(path) || statSync(path).isDirectory()) continue;',
     "    const source = readFileSync(path, 'utf8');",
     "    const frontmatter = /^---\\r?\\n([\\s\\S]*?)\\r?\\n---(?:\\r?\\n|$)/.exec(source)?.[1];",
     "    const name = frontmatter && /^name:\\s*(\\S+)\\s*$/m.exec(frontmatter)?.[1];",
@@ -225,15 +226,15 @@ describe('FlowCrew skill installer', () => {
       expect(result.error).toBeUndefined();
       expect(result.status, output).toBe(0);
 
-      const codexShip = join(fixture.home, '.agents', 'skills', 'ship', 'SKILL.md');
+      const codexShip = join(fixture.home, '.agents', 'skills', 'fc-ship', 'SKILL.md');
       const codexStatus = join(fixture.home, '.agents', 'skills', 'fc-status', 'SKILL.md');
-      const claudeShip = join(fixture.home, '.claude', 'skills', 'ship', 'SKILL.md');
+      const claudeShip = join(fixture.home, '.claude', 'skills', 'fc-ship', 'SKILL.md');
       const claudeStatus = join(fixture.home, '.claude', 'skills', 'fc-status', 'SKILL.md');
       if (setup.codex) {
-        expect(output).toContain('Codex skills/list enumerated ship and fc-status');
+        expect(output).toContain('Codex skills/list enumerated fc-ship and fc-status');
         expect(output).toContain('✓ Codex skills installed and enumerated');
-        expect(output).toContain('$ship');
-        expect(readFileSync(codexShip, 'utf-8')).toBe(installedSkillSource('ship'));
+        expect(output).toContain('$fc-ship');
+        expect(readFileSync(codexShip, 'utf-8')).toBe(installedSkillSource('fc-ship'));
         expect(readFileSync(codexStatus, 'utf-8')).toBe(installedSkillSource('fc-status'));
       } else {
         expect(output).toContain('Codex CLI not found; skipped');
@@ -242,7 +243,7 @@ describe('FlowCrew skill installer', () => {
       }
       if (setup.claude) {
         expect(output).toContain('✓ Claude Code skills installed and byte-verified');
-        expect(readFileSync(claudeShip, 'utf-8')).toBe(installedSkillSource('ship'));
+        expect(readFileSync(claudeShip, 'utf-8')).toBe(installedSkillSource('fc-ship'));
         expect(readFileSync(claudeStatus, 'utf-8')).toBe(installedSkillSource('fc-status'));
       } else {
         expect(output).toContain('Claude Code CLI not found; skipped');
@@ -251,7 +252,7 @@ describe('FlowCrew skill installer', () => {
       }
       if (!setup.codex && !setup.claude) {
         expect(output).toContain('No skills were installed because no requested agent CLI was found');
-        expect(output).not.toContain('use /ship');
+        expect(output).not.toContain('use /fc-ship');
       }
     });
   }
@@ -318,14 +319,14 @@ describe('FlowCrew skill installer', () => {
     const childPid = Number.parseInt(readFileSync(pidFile, 'utf8'), 10);
     expect(Number.isSafeInteger(childPid)).toBe(true);
     expect(() => process.kill(childPid, 0)).toThrow();
-    const skillPath = join(fixture.home, '.agents/skills/ship/SKILL.md');
+    const skillPath = join(fixture.home, '.agents/skills/fc-ship/SKILL.md');
     const completed = readFileSync(skillPath, 'utf8');
     expect(existsSync(join(fixture.codexHome, 'hooks/flowcrew-session.json'))).toBe(false);
     expect(existsSync(join(fixture.codexHome, 'hooks.json'))).toBe(false);
     installFakeCodex(fixture);
     const retry = runInstaller(fixture, ['--codex']);
     expect(retry.status, `${retry.stdout}${retry.stderr}`).toBe(0);
-    expect(retry.stdout).toContain('Codex skills/list enumerated ship and fc-status');
+    expect(retry.stdout).toContain('Codex skills/list enumerated fc-ship and fc-status');
     expect(readFileSync(skillPath, 'utf8')).toEqual(completed);
     const repeated = runInstaller(fixture, ['--codex']);
     expect(repeated.status, repeated.stderr).toBe(0);
@@ -340,8 +341,8 @@ describe('FlowCrew skill installer', () => {
     const output = `${result.stdout}${result.stderr}`;
 
     expect(result.status, output).toBe(0);
-    expect(existsSync(join(fixture.project, '.agents', 'skills', 'ship', 'SKILL.md'))).toBe(true);
-    expect(existsSync(join(fixture.project, '.claude', 'skills', 'ship', 'SKILL.md'))).toBe(true);
+    expect(existsSync(join(fixture.project, '.agents', 'skills', 'fc-ship', 'SKILL.md'))).toBe(true);
+    expect(existsSync(join(fixture.project, '.claude', 'skills', 'fc-ship', 'SKILL.md'))).toBe(true);
     expect(existsSync(join(fixture.home, '.agents'))).toBe(false);
     expect(existsSync(join(fixture.home, '.claude'))).toBe(false);
   });
@@ -362,7 +363,7 @@ describe('FlowCrew skill installer', () => {
     const snapshot = () => {
       const files = new Map<string, string>();
       for (const agent of ['.claude', '.agents']) {
-        for (const name of ['ship', 'fc-status']) {
+        for (const name of ['fc-ship', 'fc-status']) {
           const root = join(fixture.home, agent, 'skills', name);
           const paths = readdirSync(root, { recursive: true, withFileTypes: true })
             .filter((entry) => entry.isFile()).map((entry) => join(entry.parentPath, entry.name));
@@ -403,11 +404,58 @@ describe('FlowCrew skill installer', () => {
     install();
     expect(snapshot()).toEqual(first);
     for (const name of ['ship', 'fc-status']) expect(existsSync(join(commands, `${name}.md`))).toBe(false);
-    const reference = join(fixture.home, '.claude', 'skills', 'ship', 'references', 'brief-contract.md');
+    const reference = join(fixture.home, '.claude', 'skills', 'fc-ship', 'references', 'brief-contract.md');
     for (const corrupt of [() => writeFileSync(reference, 'locally changed\n'), () => rmSync(reference)]) {
       corrupt();
       install();
       expect(snapshot()).toEqual(first);
     }
+  });
+
+  const skillRoots = (fixture: { home: string }) => ['.claude', '.agents'].map((agent) => join(fixture.home, agent, 'skills'));
+
+  it('names an existing ship entry (directory, symlink, plain file) and leaves it untouched', () => {
+    const fixture = onboardingFixture();
+    installFakeClaude(fixture);
+    installFakeCodex(fixture);
+    const [claudeRoot, codexRoot] = skillRoots(fixture);
+    const target = join(fixture.home, 'elsewhere');
+    mkdirSync(join(target, 'references'), { recursive: true });
+    writeFileSync(join(target, 'SKILL.md'), 'target\n');
+    const cases: Array<[string, (path: string) => void, (path: string) => void]> = [
+      ['directory', (path) => { mkdirSync(path); writeFileSync(join(path, 'SKILL.md'), '---\nname: ship\n---\nOld.\n'); },
+        (path) => expect(readFileSync(join(path, 'SKILL.md'), 'utf8')).toBe('---\nname: ship\n---\nOld.\n')],
+      ['symlink', (path) => { symlinkSync(target, path); },
+        (path) => { expect(lstatSync(path).isSymbolicLink()).toBe(true); expect(readFileSync(join(target, 'SKILL.md'), 'utf8')).toBe('target\n'); }],
+      ['plain file', (path) => { writeFileSync(path, 'not a skill\n'); },
+        (path) => expect(readFileSync(path, 'utf8')).toBe('not a skill\n')],
+    ];
+    for (const [label, make, check] of cases) {
+      for (const root of [claudeRoot, codexRoot]) {
+        rmSync(join(root, 'ship'), { recursive: true, force: true });
+        mkdirSync(root, { recursive: true });
+        make(join(root, 'ship'));
+      }
+      const result = runInstaller(fixture, ['--claude', '--codex', '--global']);
+      const output = `${result.stdout}${result.stderr}`;
+      expect(result.status, `${label}: ${output}`).toBe(0);
+      for (const root of [claudeRoot, codexRoot]) {
+        const path = join(root, 'ship');
+        check(path);
+        expect(output, label).toContain(`Found ${path}: FlowCrew's skill is now fc-ship.`);
+        expect(existsSync(join(root, 'fc-ship', 'SKILL.md')), label).toBe(true);
+      }
+    }
+  });
+
+  it('prints no ship notice when there is no ship entry', () => {
+    const fixture = onboardingFixture();
+    installFakeClaude(fixture);
+    installFakeCodex(fixture);
+    const result = runInstaller(fixture, ['--claude', '--codex', '--global']);
+    const output = `${result.stdout}${result.stderr}`;
+
+    expect(result.status, output).toBe(0);
+    expect(output).not.toContain('is now fc-ship');
   });
 });

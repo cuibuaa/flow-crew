@@ -94,7 +94,7 @@ it.each(['provider_unknown'] as const)('an unaccepted %s ending retains a reject
   ports.attempt = async (request) => { const r = get(await native(request)); if (request.stage.purpose !== 'gate')
     return { ok: true, value: r }; return { ok: true, value: { ...await answerReceipt(r, { kind: 'gate', answer: {
      outcome: 'rejected_irreparable', reason: 'Unaccepted terminal envelope', criteria: { correct: { status: 'fail',
-     evidence: 'Retained answer', briefQuote: 'Deliver reviewed work' } }, findings: [], remainingWork: [] } }), ending } }; };
+     evidence: 'Retained answer' } }, findings: [], remainingWork: [] } }), ending } }; };
   expect(get(await runWorkflow({ writer: f.execution, scope: f.scope, ports, abort: new AbortController().signal })).status).toBe('parked');
   expect((await f.projection()).backstop).toMatchObject({ gateSuffix: 0, failureSuffix: 0, bestPassCount: null });
   expect(seen.filter(r => r.stage.purpose === 'gate')).toHaveLength(1);

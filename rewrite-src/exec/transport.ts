@@ -60,6 +60,14 @@ export interface ProviderStream extends Pick<InvocationIO, 'input' | 'onReady'> 
   readonly event: (event: Record<string, unknown>) => void;
 }
 
+/** Outcome branches and presence variants repeat fields: a description text is sent once, where it first appears. */
+export function describedOnce(value: unknown, seen = new Set<string>()): unknown {
+  if (Array.isArray(value)) return value.map(item => describedOnce(item, seen));
+  if (value === null || typeof value !== 'object') return value;
+  return Object.fromEntries(Object.entries(value).flatMap(([key, v]) => key === 'description' && typeof v === 'string'
+    ? (seen.has(v) ? [] : (seen.add(v), [[key, v]])) : [[key, describedOnce(v, seen)]]));
+}
+
 /** Activity is advisory; consumer failures cannot interrupt authoritative decoding. */
 export function observeActivity(live: LiveHooks | undefined, kind: ActivityKind, tool?: string): void {
   try {
@@ -88,12 +96,8 @@ export async function invokeBackend(request: BackendRequest, program: OwnedProgr
 
 /** Provider grammar has already selected its terminal result; storage and receipt assembly are shared. */
 export async function completeBackend(request: BackendRequest, context: TransportContext, native: NativeReply,
-  schema: Ref, generationSchema: Ref, commandEvents: readonly string[], answer: string | undefined, ending: Ending): Promise<Result<BackendReply>> {
-  const process = native.process, commands: Ref[] = [];
-  for (const event of commandEvents) {
-    const saved = await putEvidence(context.journal, new TextEncoder().encode(event));
-    if (!saved.ok) return saved; commands.push(saved.value);
-  }
+  schema: Ref, generationSchema: Ref, answer: string | undefined, ending: Ending): Promise<Result<BackendReply>> {
+  const process = native.process;
   let answerBytes: Ref | undefined;
   if (answer !== undefined) {
     const saved = await putEvidence(context.journal, new TextEncoder().encode(answer));
@@ -103,8 +107,8 @@ export async function completeBackend(request: BackendRequest, context: Transpor
   else if (request.abort.aborted) ending = 'cancelled';
   const raw = await putEvidence(context.journal, new TextEncoder().encode(JSON.stringify({
     attempt: request.attempt, role: request.role, input: request.input, instruction: request.instruction, schema, generationSchema,
-    settings: request.preferences, process, raw: native.raw, nativeCommands: commands, answerBytes,
+    settings: request.preferences, process, raw: native.raw, answerBytes,
   })));
   return raw.ok ? { ok: true, value: { raw: raw.value, exit: process.exit, signal: process.signal, ending, answerBytes,
-    closure: process.state === 'closure_unknown' ? 'unknown' : 'dead', usage: native.usage, nativeCommands: commands } } : raw;
+    closure: process.state === 'closure_unknown' ? 'unknown' : 'dead', usage: native.usage } } : raw;
 }

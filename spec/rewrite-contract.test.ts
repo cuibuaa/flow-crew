@@ -1,4 +1,4 @@
-import {displayedStageState,currentStatus} from '../rewrite-src/contract/status.mjs';
+import {displayedStageState,currentStatus,claudeRequester} from '../rewrite-src/contract/status.mjs';
 import {wireStatus} from './fixtures/rewrite-status.js';
 import { readFileSync } from 'node:fs';
 import { describe, expect, it, vi } from 'vitest';
@@ -31,7 +31,7 @@ function plan() {
 }
 const gateContext: AnswerContext = {
   ...planContext, purpose: 'gate', criterionIds: ['c1'], resultIds: ['delivered'],
-  allowBlocked: false, final: true, revision: 'revision_a', briefTexts: ['Deliver independently reviewed evidence.'],
+  allowBlocked: false, final: true, revision: 'revision_a',
 };
 function gate() {
   return { kind: 'gate', answer: {
@@ -212,7 +212,8 @@ describe('rewrite contract: executable graph and repair references', () => {
 });
 describe('rewrite contract: one typed answer owner', () => {
   const pending = { status: 'not_assessed', reason: 'pending_work', evidence: 'The declared later work has not run.' };
-  const failed = { status: 'fail', evidence: 'A declared criterion remains unsatisfied.', briefQuote: 'Deliver independently reviewed evidence.' };
+  const blocker = { id: 'f1', class: 'criterion_unmet', paths: [], reason: 'Unmet.', criterionIds: ['c1'] };
+  const failed = { status: 'fail', evidence: 'A declared criterion remains unsatisfied.' };
   const gateCases: [
     string,
     AnswerContext,
@@ -235,13 +236,19 @@ describe('rewrite contract: one typed answer owner', () => {
     ['required final result', gateContext, { ...gate(), answer: { ...gate().answer, result: undefined } }, false],
     ['intermediate result label', { ...gateContext, final: false }, gate(), false],
     ['rejected result label', gateContext, { ...gate(), answer: { ...gate().answer, outcome: 'rejected_repairable', criteria: {
-     c1: failed } } }, true],
+     c1: failed }, findings: [blocker] } }, true],
     ['unknown outcome', gateContext, { ...gate(), answer: { ...gate().answer, outcome: 'maybe' } }, false],
     ['unknown nested answer field', gateContext, { ...gate(), answer: { ...gate().answer, effectivePass: true } }, false],
     ['unknown criterion field', gateContext, { ...gate(), answer: { ...gate().answer, criteria: { c1: { ...gate().answer.criteria.c1,
      score: 1 } } } }, false],
     ['wrong purpose envelope', { ...gateContext, purpose: 'work' }, gate(), false],
   ];
+  it('refuses a repairable rejection without a blocking finding on receipt only; the wire schema is unchanged', () => {
+    const value = { ...gate(), answer: { ...gate().answer, outcome: 'rejected_repairable', criteria: { c1: failed } } };
+    const schema = answerSchema(gateContext);
+    expect(schema.parse(value).ok).toBe(false);
+    expect(z.fromJSONSchema(schema.json).safeParse(value).success).toBe(true);
+  });
   it.each(gateCases)('%s', (_name, context, value, admitted) => {
     const schema = answerSchema(context);
     expect(schema.parse(value).ok).toBe(admitted);
@@ -265,7 +272,7 @@ describe('rewrite contract: one typed answer owner', () => {
   ] as const;
   it.each(labelCases)('result grammar final=%s labels=%j outcome=%s result=%j', (final, resultIds, outcome, result, expected) => {
     const schema = answerSchema({ ...gateContext, final, resultIds: [...resultIds], allowBlocked: true });
-    const value = { ...gate(), answer: { ...gate().answer, outcome, result } };
+    const value = { ...gate(), answer: { ...gate().answer, outcome, result, findings: outcome === 'rejected_repairable' ? [blocker] : [] } };
     expect(schema.parse(value).ok).toBe(expected);
     expect(z.fromJSONSchema(schema.json).safeParse(value).success).toBe(expected);
   });
@@ -322,6 +329,12 @@ describe('rewrite contract: one pinned unit per run and addressed journal comman
      value: { backend, roles: [{ ...role, backend }, { ...role, id: 'gate', backend }] } });
     expect(parseLaunch(launch)).toMatchObject({ ok: true, value: { roles: [role] } });
     expect(parseLaunch({ ...launch, backend: 'other' }).ok).toBe(false);
+  });
+  it('a launch recorded without a backend keeps each role on its own; a stored one with a backend still applies it', () => {
+    const mixed = [role, { ...role, id: 'gate', backend: 'claude' }];
+    expect(parseLaunch({ ...launch, roles: mixed })).toMatchObject({ ok: true, value: { roles: mixed } });
+    expect(parseLaunch({ ...launch, backend: 'claude', setup: { ...setup, backend: 'claude' }, roles: mixed })).toMatchObject({ ok: true,
+     value: { roles: [{ ...role, backend: 'claude' }, mixed[1]] } });
   });
   it.each(parsers)('%s has a strict parser and refuses unknown keys', (_name, parse, value) => {
     expect(parse(value).ok).toBe(true);
@@ -409,6 +422,10 @@ describe('rewrite contract: one pinned unit per run and addressed journal comman
       expect(parseSetupEvidence({ ...setup, commands: [{ ...receipt, execution: { ...execution, extra: true } }] }).ok).toBe(false);
     }
   });
+  it.each([['sess-1', 'claude:sess-1'], ['3f2a9c1e-0000-4000-8000-000000000000', 'claude:3f2a9c1e-0000-4000-8000-000000000000'],
+    ['a.b_c-d', 'claude:a.b_c-d'], ['', undefined], ['.hidden', undefined], ['a/b', undefined], ['has space', undefined],
+    ['a:b', undefined], ['x'.repeat(200), undefined], [undefined, undefined], [42, undefined]])(
+    'a Claude session id %j forms requester %j', (session, expected) => { expect(claudeRequester(session)).toBe(expected); });
   it.each(['opaque identity with spaces', '', 'a/b', 'x'.repeat(201), 'claude:session', 42, null])(
     'launch and status share the opaque requester rule: %j', requester => {
       const accepted = typeof requester === 'string';

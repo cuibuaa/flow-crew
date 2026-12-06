@@ -19,7 +19,7 @@ const recoveryCases = [
   {reason:'restore',phase:'installed',control:'resume',scenario:'matrix-restore-installed-resume'},
   {reason:'dead',phase:'command',control:'resume',scenario:'matrix-dead-command-resume'},
 ];
-export const acceptanceCases = ['host-claude', 'host-codex', 'fixed-graph', 'fixed-repair', 'run-repo', 'frozen-copy',
+export const acceptanceCases = ['host-claude', 'host-codex', 'fixed-graph', 'fixed-repair', 'fixed-mixed', 'run-repo', 'frozen-copy',
   'dependency-reuse', 'many-command-later-gate', 'stale-source', 'mutable-input', 'frozen-input',
   'dead-controller', 'external-signal', 'reconcile', 'fresh-request', 'inactivity', 'inactivity-unknown', 'fatal-result', 'cancel-stage-start', 'resume-guide', 'resume-direct', 'command-preparation', 'gate-tree',
   ...recoveryCases.map(cell=>cell.scenario),
@@ -88,13 +88,17 @@ export async function provider() {
     const actual = { head: git('rev-parse', 'HEAD'), index: git('ls-files', '--stage', '-z') };
     const expected = kind === 'work' && prompt.section('Findings to address') === undefined ? fixture.gitBase
       : JSON.parse(fs.readFileSync(join(fixture.root, 'author-git'), 'utf8'));
-    assert.deepEqual(actual, expected, 'author, command and repair share the checkpoint HEAD and index');
+    assert.deepEqual(actual, expected, 'author, command and repair share the author’s HEAD and index');
+    if (prompt.section('Findings to address') !== undefined)
+      assert(!fs.existsSync(join(prompt.project, 'gate-byproduct')), 'restored work excludes the gate write');
   }
   assert.equal(process.env.PRIVATE_ONLY, 'adapter-only');
   assert.equal(process.env.SSL_CERT_FILE, fixture.ca);
   assert.equal(process.env.HTTPS_PROXY, 'http://synthetic.invalid');
   assert.equal(process.env.CLAUDE_CODE_TMPDIR, fixture.nativeTmp);
-  assert(process.argv.includes('synthetic-model'));
+  // `default` passes no --model: the backend picks its own.
+  assert.equal(process.argv.includes('synthetic-model'), fixture.scenario !== 'fixed-mixed');
+  if (fixture.scenario === 'fixed-mixed') assert(!process.argv.includes('--model'));
   fs.writeFileSync(join(String(process.env.TMPDIR), 'provider-scratch'), 'native context');
   trace({ event: 'entered', pid: process.pid, parent: process.ppid, project: prompt.project });
   // Four actual malformed author answers exercise C2 through the native adapter.
@@ -137,6 +141,7 @@ export async function provider() {
       // The repair author (the only work stage that follows a rejection) receives the gate's findings only through its actual input.
       const found = prompt.section('Findings to address');
       assert(found.includes('Synthetic finding to repair'), 'repair author receives the rejecting gate findings through its actual input');
+      assert(!found.includes('Synthetic first rejection.'), 'repair author is not sent the gate\'s overall reason');
       trace({ event: 'repair-findings', finding: found });
       answer = {status:'delivered',summary:'Addressed the finding.',caveats:[],remainingWork:[],blocks:null};
     } else if (fixture.scenario === 'dependency-reuse' && prompt.section('Findings to address') !== undefined) {
@@ -169,7 +174,7 @@ export async function provider() {
       }
       if(['mutable-input','frozen-input'].includes(fixture.scenario))fs.writeFileSync(fixture.input,'changed between stages');
       if (fixture.scenario === 'run-repo') {
-        for (const args of [['add', 'sum.mjs'], ['-c', 'user.name=Fixture', '-c', 'user.email=fixture@example.invalid', 'commit', '-m', 'authored']]) {
+        for (const args of [['add', '--force', 'sum.mjs', 'ignored'], ['-c', 'user.name=Fixture', '-c', 'user.email=fixture@example.invalid', 'commit', '-m', 'authored']]) {
           const result = call(['git', ...args]); assert.equal(result.status, 0, result.stderr);
         }
         /** @param {string[]} args */
@@ -198,7 +203,7 @@ export async function provider() {
       assert(!fs.readFileSync(patch, 'utf8').includes('command-residue'), 'gate patch excludes ignored command bytes');
       assert(!change.includes('command-residue'), 'gate stat excludes ignored command bytes');
     }
-    const baseCommand = /run:\n\n(`+)\n(.+)\n\1/.exec(change)?.[2];
+    const baseCommand = /copy of the base in [^\n]*:\n\n(`+)\n(.+)\n\1/.exec(change)?.[2];
     assert(baseCommand, 'gate input gives a command that extracts the base');
     const extracted = spawnSync('sh', ['-c', baseCommand], { encoding: 'utf8', env: { ...process.env, PATH: `${process.env.PATH}:/usr/bin:/bin` } });
     assert.equal(extracted.status, 0, extracted.stderr);
@@ -212,13 +217,10 @@ export async function provider() {
       const counter = join(fixture.root,'reviews');
       const count = fs.existsSync(counter) ? Number(fs.readFileSync(counter,'utf8')) : 0;
       fs.writeFileSync(counter,String(count+1));
-      if (count === 0 && fixture.scenario === 'run-repo') {
-        const reset = call(['git', 'reset', '--mixed', fixture.gitBase.head.trim()]); assert.equal(reset.status, 0, reset.stderr);
-        const stage = call(['git', 'add', 'future.txt']); assert.equal(stage.status, 0, stage.stderr);
-      }
+      if (count === 0 && fixture.scenario === 'run-repo') fs.writeFileSync(join(prompt.project, 'gate-byproduct'), 'restore this write away');
       if (count === 0) answer = { outcome: 'rejected_repairable', reason: 'Synthetic first rejection.',
-        criteria: { correct: { status: 'fail', evidence: 'Synthetic failing evidence.', briefQuote: 'Match the host measurement.' } },
-        findings: [{ id: 'finding_one', paths: [], reason: 'Synthetic finding to repair', criterionIds: ['correct'], class: 'criterion_unmet', briefQuote: 'Match the host measurement.' }], remainingWork: ['Repair'] };
+        criteria: { correct: { status: 'fail', evidence: 'Synthetic failing evidence.' } },
+        findings: [{ id: 'finding_one', paths: [], reason: 'Synthetic finding to repair', criterionIds: ['correct'], class: 'criterion_unmet' }], remainingWork: ['Repair'] };
     }
     if (fixture.scenario === 'dependency-reuse') {
       if (answer.outcome === 'accepted') {
@@ -277,7 +279,7 @@ export async function publicAcceptance({ packageRoot, scenario, evidenceDirector
         if(!fs.existsSync(root+'/recovery-release')){fs.writeFileSync(root+'/recovery-ready',String(globalThis.process.pid));
           while(!fs.existsSync(root+'/recovery-release'))await new Promise(resolve=>setTimeout(resolve,25));}`;
       if (recovery?.reason === 'restore') {
-        const point = 'const frozen = known(await settleFrozenInputs(scope));';
+        const point = 'known(await settleFrozenInputs(scope, false));';
         await replaceArtifact(packageRoot,'records/content.js',point,`{${barrier}}\n`+point);
       } else if (scenario !== 'reclaim-user-directory') {
         /** @type {Record<string,[string,string]>} */
@@ -346,7 +348,7 @@ const timeout=globalThis.setTimeout;globalThis.setTimeout=(fn,ms,...args)=>timeo
 `);
     fixture.preload = preload;
   }
-  const env = { PATH: bin + ':' + process.env.PATH, HOME: home, USERPROFILE: home, FC_HOME: fcHome,
+  const env = { PATH: bin + ':' + process.env.PATH, HOME: home, USERPROFILE: home, XDG_CONFIG_HOME: join(home, '.config'), FC_HOME: fcHome,
     CODEX_HOME: join(home, '.codex'), FLOWCREW_STORE_ROOT: storeRoot, ACCEPTANCE_FIXTURE: join(root, 'fixture.json'),
     PRIVATE_ONLY: 'adapter-only', SSL_CERT_FILE: fixture.ca, HTTPS_PROXY: 'http://synthetic.invalid',
     CLAUDE_CODE_TMPDIR: fixture.nativeTmp, NODE_NO_WARNINGS: '1',
@@ -418,7 +420,7 @@ const timeout=globalThis.setTimeout;globalThis.setTimeout=(fn,ms,...args)=>timeo
     // A Unix socket path is limited to 104 (macOS) or 108 (Linux) bytes, so bind by name inside root, as check.mjs connects.
     await new Promise((resolve, reject) => { hostServer.once('error', reject); const cwd = process.cwd(); process.chdir(root);
       try { hostServer.listen('host.sock', ()=>resolve(undefined)); } finally { process.chdir(cwd); } });
-    if (scenario === 'fixed-graph') await fs.writeFile(join(source, '.gitignore'), 'command-residue\n');
+    if (scenario === 'fixed-graph') await fs.writeFile(join(source, '.gitignore'), 'command-residue/\n');
     await fs.writeFile(join(source, 'sum.mjs'), 'export const sum = (a,b) => a - b;\n');
     await fs.writeFile(join(source, 'spec.txt'), 'Synthetic frozen specification.\n');
     await fs.link(join(source, 'spec.txt'), join(root, 'spec-alias'));
@@ -432,7 +434,7 @@ socket.on('end',()=>{const challenge=JSON.parse(bytes);const actual=sum(challeng
 console.log(JSON.stringify({...challenge,actual}));process.exitCode=actual===challenge.expected?0:1});\n`);
     const measurementCode = `const result=cp.spawnSync('nice',['-n','19',process.execPath,'check.mjs',${JSON.stringify(socket)}],{env:{},encoding:'utf8'});
 if(result.status===0)fs.writeFileSync('product.json',result.stdout);
-${scenario === 'fixed-graph' ? "fs.writeFileSync('command-residue','ignored command bytes');" : ''}
+${scenario === 'fixed-graph' ? "fs.mkdirSync('command-residue',{recursive:true});fs.writeFileSync('command-residue/unreadable','ignored command bytes',{mode:0});" : ''}
 ${scenario==='many-command-later-gate'?"const prior=Number(fs.readFileSync('phase.txt','utf8'));fs.writeFileSync('phase.txt',String(prior+1));":''}
 process.stdout.write(result.stdout);process.stderr.write(result.stderr);process.exit(result.status??1);`;
     const commandEnvironment = `const fs=require('node:fs'),cp=require('node:child_process'),assert=require('node:assert/strict');
@@ -480,6 +482,7 @@ fs.appendFileSync(${JSON.stringify(join(root,'command-dispatches'))},process.env
       /** @param {string} cwd @param {string[]} args */
       const git = (cwd, ...args) => { const result = spawnSync('git', ['-C', cwd, ...args], { env, encoding: 'utf8' }); assert.equal(result.status, 0, result.stderr); return result.stdout; };
       await fs.writeFile(join(source, '.gitignore'), 'ignored\n');
+      await fs.writeFile(join(source, 'ignored'), 'ignored even when the author commits it\n');
       git(source, 'init', '--template='); git(source, 'add', '.');
       git(source, '-c', 'user.name=Fixture', '-c', 'user.email=fixture@example.invalid', 'commit', '-m', 'base');
       fixture.gitBase = { head: git(source, 'rev-parse', 'HEAD'), index: git(source, 'ls-files', '--stage', '-z') };
@@ -495,7 +498,7 @@ assert.equal(fs.readFileSync(exported+'sum.mjs','utf8'),fs.readFileSync('sum.mjs
 assert.equal(git('-C',${JSON.stringify(other)},'rev-parse','HEAD'),${JSON.stringify(otherHead)});
 `;
       declaration.commands[0].argv[declaration.commands[0].argv.length-1] = commandEnvironment + probe + measurementCode;
-      declaration.outputs.push({path:'sum.mjs',kind:'file',existing:'update'}, {path:'.git',kind:'directory',existing:'replace'}, {path:'.git/config',kind:'file',existing:'replace'});
+      declaration.outputs.push({path:'sum.mjs',kind:'file',existing:'update'});
     }
     await fs.writeFile(join(root,'fixture.json'),JSON.stringify(fixture));
     const brief = join(root, 'brief.md'), bytes = Buffer.from('---\n' + JSON.stringify(declaration) + '\n---\nUse measured host feedback.\n');
@@ -506,7 +509,9 @@ assert.equal(git('-C',${JSON.stringify(other)},'rev-parse','HEAD'),${JSON.string
     await fs.writeFile(custom, JSON.stringify({ ...config,
       ...(scenario === 'host-claude' ? {bounds:{actions:908172635},adapterInputLimitChars:{codex:908172636,claude:908172637}} : {}), sharedCaches: [source], devices: ['missing'], providerHomes: { ignored: true },
       roles: ['work', 'gate'].map(purpose => ({ id: purpose, description: purpose, prompt: rolePrompt(purpose),
-        backend, model: 'synthetic-model', effort: 'low' })) }));
+        // fixed-mixed: work runs on Codex, review on Claude, each with its own backend's default model and effort.
+        ...scenario === 'fixed-mixed' ? { backend: purpose === 'work' ? 'codex' : 'claude', model: 'default', effort: 'default' }
+          : { backend, model: 'synthetic-model', effort: 'low' } })) }));
     const args = [brief, '--project', source, '--config', custom];
     const setup = await invoke(['setup', ...args, '--requester', 'claude:synthetic-acceptance']);
     assert(setup.stderr.includes('these keys constrain nothing'));
@@ -928,7 +933,7 @@ assert.equal(git('-C',${JSON.stringify(other)},'rev-parse','HEAD'),${JSON.string
       }
       if (scenario.startsWith('fixed-') || scenario === 'run-repo') {
         assertComplete(p);
-        assert.deepEqual(p.attempts.map(/** @param {any} attempt */ attempt=>attempt.address.stage), scenario === 'fixed-graph' ? ['work','gate'] : ['work','gate','repair','gate'],
+        assert.deepEqual(p.attempts.map(/** @param {any} attempt */ attempt=>attempt.address.stage), ['fixed-graph','fixed-mixed'].includes(scenario) ? ['work','gate'] : ['work','gate','repair','gate'],
           'the fixed graph runs work, then the gate, and after a rejection repair, then the gate again');
         assert.equal(p.revisions.length, 1, 'no planner ever revised the graph');
         assert(p.attempts.every(/** @param {any} attempt */ attempt=>['work','gate'].includes(attempt.answer?.kind ?? '')));
@@ -936,6 +941,11 @@ assert.equal(git('-C',${JSON.stringify(other)},'rev-parse','HEAD'),${JSON.string
         assert(gate && !Object.hasOwn(gate, 'instruction'), 'the admitted gate stage has no instruction');
         const rows = (await fs.readFile(trace,'utf8')).trim().split('\n').map(row=>JSON.parse(row));
         assert(!rows.some(row=>row.kind==='plan'), 'no planner provider call');
+        if (scenario === 'fixed-mixed') {
+          assert.deepEqual(rows.filter(row=>row.event==='entered').map(row=>[row.kind,row.backend]), [['work','codex'],['gate','claude']]);
+          assert(setup.json().interpretation.some(/** @param {string} line */ line=>/^Role gate: backend=claude, model=provider default \(builtin\)/.test(line)));
+          assert(setup.json().interpretation.some(/** @param {string} line */ line=>/^Role work: backend=codex, model=provider default \(builtin\)/.test(line)));
+        }
         if (['fixed-repair','run-repo'].includes(scenario)) {
           assert.equal(rows.filter(row=>row.event==='repair-findings').length, 1);
           assert.deepEqual(p.transitions.map(item=>item.outcome),['rejected_repairable','accepted']);
@@ -1008,13 +1018,14 @@ assert.equal(git('-C',${JSON.stringify(other)},'rev-parse','HEAD'),${JSON.string
       const gate = p.attempts.find(a => a.address.stage === 'gate');
       const repair = p.attempts.find(a => a.address.stage === 'repair');
       assert(work && gate && repair);
-      assert.notEqual(gate.before, gate.after, 'gate perturbed repository bytes before restore');
+      assert.notEqual(gate.before, gate.after, 'gate perturbed working bytes before restore');
       assert.equal(repair.before, gate.before, 'repair begins from the restored checkpoint');
       const landed = (await invoke(['land', run])).json();
       assert.equal(landed.state, 'reclaimed');
       const delivery = join(storeRoot, 'deliveries', run), patch = await fs.readFile(join(delivery, 'changes.patch'), 'utf8');
       assert(!patch.includes('.git'), 'land patch excludes root metadata');
       assert(patch.includes('a * b'), 'land retains the author commit');
+      assert(!patch.includes('ignored even when'), 'a new commit does not change delivery membership');
       await assert.rejects(fs.stat(join(delivery, 'project', '.git')), {code:'ENOENT'});
       assert((await fs.readFile(join(delivery, 'project', 'sum.mjs'), 'utf8')).includes('a * b'));
     }
@@ -1022,9 +1033,11 @@ assert.equal(git('-C',${JSON.stringify(other)},'rev-parse','HEAD'),${JSON.string
       const p = await projection(), content = await load('records/content.js'), evidence = await load('records/evidence.js');
       const command = p.commands.find(command => command.command === 'Verify');
       assert(command?.delta && command.before && command.after);
-      assert(value(await content.changedTreePaths(journal, command.before, command.after)).includes('command-residue'), 'raw command generations retain ignored bytes');
+      assert.deepEqual(command.execution, {state:'complete',exit:0});
+      assert(value(await content.changedTreePaths(journal, command.before, command.after)).every(/** @param {string} path */ path => !path.startsWith('command-residue')));
       const delta = JSON.parse(Buffer.from(value(await evidence.readEvidence(journal, command.delta))).toString());
-      assert(delta.deltas.some(/** @param {any} row */ row => Buffer.from(row.git, 'base64').includes(Buffer.from('command-residue'))), 'raw command delta retains ignored bytes');
+      assert(delta.deltas.every(/** @param {any} row */ row => !Buffer.from(row.git, 'base64').includes(Buffer.from('command-residue'))));
+      assert.equal((await fs.stat(join(copied, 'command-residue', 'unreadable'))).mode & 0o777, 0);
       assert.equal((await invoke(['land', run])).json().state, 'reclaimed');
       const delivery = join(storeRoot, 'deliveries', run), patch = await fs.readFile(join(delivery, 'changes.patch'), 'utf8');
       assert(!patch.includes('command-residue'), 'land excludes ignored command bytes');

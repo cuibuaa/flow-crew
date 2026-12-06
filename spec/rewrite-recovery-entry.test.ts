@@ -26,8 +26,7 @@ vi.mock('../dist-rewrite/records/content.js', async original => ({
   readCheckpoint:vi.fn(async(_journal,id)=>({ok:true,value:{id,tree:'b'.repeat(64)}})),
   captureTree:vi.fn(async()=>({ok:true,value:'c'.repeat(64)})),
   materializeCheckpoint:vi.fn(async()=>{facts.projection={...facts.projection,restoring:null};return {ok:true,value:true};}),
-  hashInputs:vi.fn(async()=>({ok:true,value:[]})),
-  frozenInputsMatch:vi.fn(async()=>({ok:true,value:true})),
+  settleFrozenInputs:vi.fn(async()=>({ok:true,value:{state:'unchanged',inputs:[],evidence:[]}})),
 }));
 vi.mock('../dist-rewrite/core/settlement.js',()=>({settle:vi.fn(async p=>({ok:true,value:{projection:{...p,received:[]}}}))}));
 vi.mock('../dist-rewrite/core/loop.js',()=>({runWorkflow:vi.fn(async()=>({ok:true,value:{status:'complete',reason:'completed',detail:'Workflow owns settlement'}}))}));
@@ -67,7 +66,6 @@ it('recovery admits frozen identity after restore and before workflow effects', 
     privateEnvironment:{},workflowPorts:vi.fn(()=>({}))} as unknown as RunServices;
   const result=await runUnitEntry({run:p.run,storeRoot:'/synthetic/store',database:'/synthetic/state.sqlite'},p.launch.unit,services,new AbortController().signal);
   expect(result).toMatchObject({ok:true,value:{status:'complete'}});
-  expect(content.hashInputs).toHaveBeenCalledOnce();
-  expect(vi.mocked(content.materializeCheckpoint).mock.invocationCallOrder[0]).toBeLessThan(vi.mocked(content.hashInputs).mock.invocationCallOrder[0]);
-  expect(vi.mocked(content.frozenInputsMatch).mock.invocationCallOrder[0]).toBeLessThan(vi.mocked(services.workflowPorts).mock.invocationCallOrder[0]);
+  expect(content.settleFrozenInputs).not.toHaveBeenCalled();
+  expect(vi.mocked(content.materializeCheckpoint).mock.invocationCallOrder[0]).toBeLessThan(vi.mocked(services.workflowPorts).mock.invocationCallOrder[0]);
 });

@@ -1,18 +1,18 @@
 import { ignoreRetired } from './retirement.mjs';
 import { z } from 'zod';
-import { idSchema, declaredPathSchema, refSchema, parseValue, type Id, type Ref, type Result } from './brief.js';
+import { idSchema, declaredPathSchema, parseValue, type Id, type Ref, type Result } from './brief.js';
 import { validatePlanContext, type PlanContext, type Stage } from './plan.js';
 
 /** Name the four reviewer dispositions; core routes them without reclassifying narrative evidence. */
 export type GateOutcome = 'accepted' | 'accepted_blocked' | 'rejected_repairable' | 'rejected_irreparable';
-/** Carry pass/fail evidence; stored failures may predate briefQuote. */
+/** Carry pass/fail evidence; stored failures may carry the retired briefQuote. */
 export type CriterionAnswer = { readonly status: 'pass'; readonly evidence: string }
   | { readonly status: 'fail'; readonly evidence: string; readonly briefQuote?: string };
 /** Bind independent review evidence to canonical criteria and literal paths; findings never create a second routing channel. */
 export interface Finding {
   readonly id: Id; readonly paths: readonly string[]; readonly reason: string;
   readonly criterionIds: readonly Id[]; readonly class: 'criterion_unmet' | 'regression' | 'advisory';
-  /** Stored decisive findings may predate required quotes. */
+  /** Retired: stored findings may carry a brief quote or command evidence; new answers carry neither. */
   readonly briefQuote?: string; readonly commandEvidence?: Ref;
 }
 /** Report work delivery or declared obstacles; author claims cannot override the independent gate. */
@@ -35,8 +35,6 @@ export interface AnswerContext extends PlanContext {
   readonly purpose: Stage['purpose']; readonly criterionIds: readonly Id[];
   readonly resultIds: readonly Id[]; readonly allowBlocked: boolean;
   readonly final: boolean; readonly revision: Id;
-  /** Canonical body, optional title and criterion texts, kept separate to prevent stitched quotes. */
-  readonly briefTexts: readonly string[];
 }
 /** Expose one generated JSON schema and receiving parser; parsing returns invalid rather than making a product verdict. */
 export interface AnswerSchema {
@@ -45,10 +43,10 @@ export interface AnswerSchema {
 }
 
 const GATE_OUTCOMES: Record<GateOutcome, string> = {
-  accepted: 'The change meets every criterion; no criterion fails and no criterion_unmet or regression finding exists.',
-  accepted_blocked: 'The change is accepted with an obstacle the brief explicitly allows; no criterion fails and no criterion_unmet or regression finding exists.',
-  rejected_repairable: 'A criterion fails or a regression exists, and the author can fix it. List each in findings.',
-  rejected_irreparable: 'The brief cannot be met by further repair. Say why in reason.',
+  accepted: 'Every criterion passes and no blocking finding exists.',
+  accepted_blocked: 'Accepted with an obstacle the brief allows.',
+  rejected_repairable: 'A criterion fails or a regression exists, and the author can fix it.',
+  rejected_irreparable: 'No repair can meet the brief.',
 };
 
 /** Build one purpose/scope-bound generation and receiving grammar; bad context throws, bad answers return invalid, labels stay opaque. */
@@ -63,50 +61,44 @@ export function answerSchema(context: AnswerContext): AnswerSchema {
     throw new Error('Missing criterion or revision context');
   const member = (ids: readonly Id[]) => ids.length ? z.enum(ids) : z.never();
   const criterionId = member(context.criterionIds);
-  const evidenceText = z.string().min(1).describe('What you ran or read and what it showed. Name the commands, inputs and paths so another reader can repeat it.');
-  const pass = z.strictObject({ status: z.literal('pass'), evidence: evidenceText }).describe('The criterion holds.');
-  const normalise = (text: string) => text.replace(/\s+/g, ' ').trim();
-  const briefTexts = context.briefTexts.map(normalise);
-  const briefQuote = z.string().min(1).refine(value => {
-    const quote = normalise(value);
-    return quote.length > 0 && briefTexts.some(text => text.includes(quote));
-  }, { message: 'briefQuote must occur verbatim in the brief (whitespace normalised).' })
-    .describe('The brief sentence this violates, quoted verbatim. Whitespace may vary; case and punctuation must match.');
-  const fail = z.strictObject({ status: z.literal('fail'), evidence: evidenceText, briefQuote }).describe('The criterion does not hold.');
+  const evidenceText = z.string().min(1).describe('What you ran or read and what it showed.');
+  const pass = z.strictObject({ status: z.literal('pass'), evidence: evidenceText });
+  const fail = z.strictObject({ status: z.literal('fail'), evidence: evidenceText });
   const paths = z.array(declaredPathSchema).describe('Literal paths of the files involved.');
   const findingFields = z.strictObject({
-    id: idSchema.describe('A short identifier you choose for this finding.'), paths,
+    id: idSchema.describe('A short identifier you choose.'), paths,
     reason: z.string().min(1).describe('What is wrong and how you showed it.'),
-    criterionIds: z.array(criterionId).describe('The criteria this finding affects.'),
-    commandEvidence: refSchema.optional().describe('Omit unless you hold a command evidence reference.'),
+    criterionIds: z.array(criterionId).describe('The criteria affected.'),
   });
   const advisory = findingFields.extend({ class: z.literal('advisory').describe('Worth knowing; does not block acceptance.') });
   const finding = z.union([advisory, findingFields.extend({
     class: z.enum(['criterion_unmet', 'regression'])
       .describe('criterion_unmet: a criterion fails. regression: behaviour that worked before the change now breaks.'),
-    briefQuote,
   })]);
   const author = z.strictObject({
     status: z.enum(['delivered', 'blocked', 'environment_gap'])
-      .describe('delivered: the stage goal is met in the working copy. blocked: you could not meet it. environment_gap: a resource you are entitled to use is unavailable. Choose from what you observed.'),
-    summary: z.string().min(1).describe('What you delivered, or why you could not.'),
-    caveats: z.array(z.string()).describe('What you could not verify, and obstacles you met; empty when none.'),
+      .describe('delivered: the stage goal is met in the working copy and you saw it work. blocked: you could not meet it. environment_gap: a resource you are entitled to use is unavailable.'),
+    summary: z.string().min(1).describe('What you delivered, or why you could not: what you tried, the exact error, your suspected cause.'),
+    caveats: z.array(z.string()).describe('What you skipped or could not verify, and any risk; empty when none.'),
     remainingWork: z.array(z.string()).describe('Work still to do; empty when none.'),
-    blocks: z.strictObject({ criterionIds: z.array(criterionId).describe('The criteria the obstacle affects.'), paths }).nullable()
-      .describe('null unless status is blocked or environment_gap; then the criteria and literal paths the obstacle affects.'),
+    blocks: z.strictObject({ criterionIds: z.array(criterionId).describe('The criteria affected.'), paths }).nullable()
+      .describe('null unless status is blocked or environment_gap; then what the obstacle affects.'),
   });
   const gateBranch = (outcome: GateOutcome) => {
     const accepted = outcome === 'accepted' || outcome === 'accepted_blocked';
     const criterion = accepted ? pass : z.union([pass, fail]);
     const criteria = z.strictObject(Object.fromEntries(context.criterionIds.map((id) => [id, criterion])))
-      .describe('One verdict for each criterion, keyed by criterion id.');
+      .describe('One verdict per criterion.');
     const result = !context.final || !context.resultIds.length ? z.never().optional()
       : (accepted ? member(context.resultIds) : member(context.resultIds).optional()).describe('The brief result label that describes what was delivered.');
-    return z.strictObject({
-      outcome: z.literal(outcome), reason: z.string().min(1).describe('Why this outcome, with the decisive evidence.'), criteria,
-      findings: z.array(accepted ? advisory : finding).describe('Each defect or regression you found; empty when none.'),
+    const object = z.strictObject({
+      outcome: z.literal(outcome), reason: z.string().min(1).describe('The decisive evidence for the outcome, and what you did not check.'), criteria,
+      findings: z.array(accepted ? advisory : finding).describe('Each defect, regression or advisory you found; empty when none.'),
       remainingWork: z.array(z.string()).describe('What must still happen before the brief is met; empty when none.'), result,
     }).describe(GATE_OUTCOMES[outcome]);
+    // Receive-side only: the wire schema does not show it.
+    return outcome !== 'rejected_repairable' ? object : object.refine(value => value.findings.some(item => item.class !== 'advisory'),
+      { message: 'A repairable rejection must list at least one criterion_unmet or regression finding.', path: ['findings'] });
   };
   const branches = [gateBranch('accepted'), gateBranch('rejected_repairable'), gateBranch('rejected_irreparable')];
   if (context.allowBlocked) branches.push(gateBranch('accepted_blocked'));

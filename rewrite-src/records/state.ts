@@ -146,7 +146,6 @@ const schemas: Partial<Record<JournalPayload['type'], z.ZodType>> = {
   }),
   invocation_reserved: z.strictObject({ type: z.literal('invocation_reserved'), invocation: invocationSchema }),
   attempt_received: z.strictObject({ type: z.literal('attempt_received'), receipt: attemptSchema }),
-  backstop_reconstructed: z.strictObject({ type: z.literal('backstop_reconstructed'), basis: natural, backstop: backstopSchema }),
   outcome_settled: z.strictObject({ type: z.literal('outcome_settled'), address: addressSchema, obligation: z.string(), completed: z.boolean(),
     backstop: backstopSchema }),
   attempt_settled: z.strictObject({ type: z.literal('attempt_settled'), receipt: attemptSchema }),
@@ -467,13 +466,12 @@ export function readAccountingPending(journal: Journal): Result<boolean> {
   return withState(journal.database, false, db => valid(unsettledAccounting(db, journal)));
 }
 const afterFence = new Set<JournalPayload['type']>(['control_intent', 'control_settled', 'run_observed', 'ownership', 'process',
-  'preparation_ended', 'obligation', 'accounting_interrupted', 'owner_closed', 'delivery_preserved', 'run_reclaimed', 'reclaim_completed', 'held_measured', 'attempt_received', 'attempt_settled', 'command', 'checkpoint', 'outputs_preserved', 'active_time_closed', 'backstop_reconstructed']);
+  'preparation_ended', 'obligation', 'accounting_interrupted', 'owner_closed', 'delivery_preserved', 'run_reclaimed', 'reclaim_completed', 'held_measured', 'attempt_received', 'attempt_settled', 'command', 'checkpoint', 'outputs_preserved', 'active_time_closed']);
 function transition(db: DatabaseSync, journal: Journal, events: readonly JournalEvent[]): Result<number> {
   const saved = current(db, journal); if (!saved) return bad('unavailable', 'Run state unavailable');
   const run = basename(journal.root), start = saved.cursor;
   let { backstop, launch, plan, setup, authority, status, statusSince, conclusion, currentStage, restoring, fenced } = saved.value;
-  if (!backstopSchema.safeParse(backstop).success && !(events.length === 1 &&
-    events[0].payload.type === 'backstop_reconstructed')) return bad('unknown', 'Canonical C2 history must be reconstructed before continuation');
+  if (!backstopSchema.safeParse(backstop).success) return bad('unknown', 'Unsupported stored backstop');
   const batchStatus = status;
   let stepStartedAt = saved.value.stepStartedAt ?? null;
   let hostClosure = saved.value.hostClosure;
@@ -592,11 +590,6 @@ function transition(db: DatabaseSync, journal: Journal, events: readonly Journal
         raw.set(key, receipt);
         break;
       }
-      case 'backstop_reconstructed':
-        if (backstopSchema.safeParse(backstop).success || fact.basis !== start) return bad('conflict',
-          'Backstop reconstruction requires the original unsupported cursor');
-        backstop = fact.backstop;
-        break;
       case 'outcome_settled': {
         const stage = stageStates.get(fact.address.stage), key = addressOf(fact.address);
         if (!stage || stage.obligation !== fact.obligation || outcomes.has(key) || !events.slice(0,
@@ -962,7 +955,7 @@ function appendTransaction(db: DatabaseSync, writer: Writer, expectedCursor: num
     encode(writer.owner))) return bad('conflict', 'Writer claim is no longer held');
   if (expectedCursor !== null && saved.cursor !== expectedCursor) return { ok: false, kind: 'conflict', detail: 'Stale expected cursor', staleCursor: true };
   const executionOnly = new Set(['invocation_reserved', 'command_reserved', 'stage_settled', 'gate_transition', 'outcome_settled',
-    'backstop_reconstructed', 'checkpoint_materialized']);
+    'checkpoint_materialized']);
   for (const payload of payloads) if (writer.kind === 'execution' && ['control_intent', 'control_settled', 'admitted'].includes(payload.type) ||
     writer.kind === 'control' && executionOnly.has(payload.type)) return bad('conflict', 'Wrong writer kind');
   const at = new Date().toISOString();
@@ -1003,7 +996,7 @@ export async function readProjection(journal: Journal): Promise<Result<RunProjec
   return withState(journal.database, false, db => {
     const saved = current(db, journal); if (!saved) return bad('unavailable', 'Run state unavailable');
     const { launch, plan, authority, ...state } = saved.value;
-    if (!backstopSchema.safeParse(state.backstop).success) return bad('unknown', 'Canonical C2 history must be reconstructed before continuation');
+    if (!backstopSchema.safeParse(state.backstop).success) return bad('unknown', 'Unsupported stored backstop');
     if (!launch || !plan) return bad('unavailable', 'Run is not atomically admitted with a plan');
     const list = <T>(kind: string) => rows<T>(db, journal.root, kind).values();
     // The acceptance record binds the last delivery receipt before its lifecycle transition.
@@ -1530,12 +1523,17 @@ export function statusView(db: DatabaseSync, journal: Journal, publishedAt: stri
   const pending = state.plan ? {...state.plan.plan,stages:state.plan.plan.stages.filter(stage =>
     !stages.some(item => item.id === stage.id && ['settled','skipped'].includes(item.state)))} : undefined;
   const held = state.heldSpace?.bytes;
+  // Only the last delivered review decides the outcome; advisories of earlier reviews it did not repeat are not open items.
+  const finalReview = attempts.filter(item => item.ending === 'delivered' && item.answer?.kind === 'gate').at(-1)?.answer;
+  const advisories = finalReview?.kind === 'gate' && finalReview.answer.outcome.startsWith('accepted')
+    ? finalReview.answer.findings.filter(item => item.class === 'advisory').map(item => ({text:item.reason,criterionIds:item.criterionIds})) : [];
   const activityOwners = currentActivityOwners(db, journal), executions = currentExecutionActivities(db, journal, activityOwners);
   return parseRunStatusFile({...(state.reclaimed ? { reclaimed: state.reclaimed } : {}),
     ...(state.heldSpace && held === undefined ? { heldSpacePending: true, retainedPaths: { run: journal.root,
       ...reclaimTargets(dirname(dirname(journal.root)), basename(journal.root), state.launch) } } : {}),...(held === undefined ? {} : {heldBytes:held}),version:4,publishedAt,run:basename(journal.root),identity,
     ...(title === undefined ? {} : {title}), briefDigest: brief.digest, sourceProject: setup.project,
     ...(state.preparationReason === undefined ? {} : { preparationReason: state.preparationReason }),
+    ...(advisories.length ? {advisoryFindings:advisories} : {}),
     ...(state.timeline?.checkpoints ? {checkpoints:state.timeline.checkpoints} : {}),
     ...((state.launch?.requester ?? state.preparation?.requester) === undefined ? {} : {requester:state.launch?.requester ?? state.preparation?.requester}),
     status:state.status,journalStatus:state.status,statusSince:state.statusSince,currentStage:state.status === 'running' ? state.currentStage : null,focus,journalCursor:saved.cursor,

@@ -40,7 +40,7 @@ export function fixedPlan(brief: Brief): Plan {
     { id: 'gate', role: 'gate', purpose: 'gate', after: ['work'], commands: brief.commands.filter(command => command.required).map(command => command.id),
       repair: { stage: 'repair', returnsTo: 'gate' } },
     { id: 'repair', role: 'work', purpose: 'work', after: [],
-      instruction: 'Fix every finding of the gate\'s latest rejection, which is in the admitted evidence, then verify the changed outcome.' },
+      instruction: 'Resolve the blocking findings of the review that rejected the work.' },
   ] };
 }
 

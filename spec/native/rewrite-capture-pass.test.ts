@@ -54,7 +54,7 @@ async function sequence<T>(scenario: Scenario, inspect: (ctx: { f: Awaited<Retur
       const answerBytes = get(await state.putEvidence(f.journal, Buffer.from(JSON.stringify(answer))));
       const schema = get(await state.putEvidence(f.journal, Buffer.from(JSON.stringify(backend.schema))));
       const raw = get(await state.putEvidence(f.journal, Buffer.from(JSON.stringify({ attempt: backend.attempt, role: backend.role, input: backend.input, schema, answerBytes }))));
-      return { ok: true, value: { raw, exit: 0, signal: null, ending: 'delivered', answerBytes, closure: 'dead', usage: { state: 'unknown', raw: [] }, nativeCommands: [] } };
+      return { ok: true, value: { raw, exit: 0, signal: null, ending: 'delivered', answerBytes, closure: 'dead', usage: { state: 'unknown', raw: [] } } };
     } };
     let wrote = false;
     const base = workflowFixture(f).ports;

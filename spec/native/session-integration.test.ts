@@ -58,7 +58,7 @@ describe('installer configuration ownership', () => {
       'for await (const line of createInterface({ input: process.stdin })) {',
       ' const request = JSON.parse(line);',
       ' if (!request.id) continue;',
-      " const result = request.method === 'skills/list' ? { data: [{ skills: ['ship', 'fc-status'].map(name => ({ name, path: join(process.env.HOME, '.agents', 'skills', name, 'SKILL.md'), enabled: true })) }] } : {};",
+      " const result = request.method === 'skills/list' ? { data: [{ skills: ['fc-ship', 'fc-status'].map(name => ({ name, path: join(process.env.HOME, '.agents', 'skills', name, 'SKILL.md'), enabled: true })) }] } : {};",
       " console.log(JSON.stringify({ id: request.id, result }));",
       '}',
     ].join('\n'));

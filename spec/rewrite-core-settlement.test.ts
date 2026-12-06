@@ -4,7 +4,6 @@ import {join} from 'node:path';
 import {composeInput} from '../dist-rewrite/exec/input.js';
 import type {AttemptRequest} from '../dist-rewrite/contract/runtime.js';
 import {fixedPlan} from '../dist-rewrite/core/admission.js';
-import { reconstructBackstop } from '../dist-rewrite/core/retry.js';
 import * as content from '../dist-rewrite/records/content.js';
 import {putAuthored,evidenceBytes} from './fixtures/rewrite-bytes.js';
 // Register authored effects before loading the real workflow/settlement modules.
@@ -16,7 +15,7 @@ import { settle } from '../dist-rewrite/core/settlement.js';
 import { answerSchema } from '../dist-rewrite/contract/answers.js';
 import { readEvidence } from '../dist-rewrite/records/evidence.js';
 import { decideNext } from '../dist-rewrite/core/decisions.js';
-import { putEvidence,readEvents,withState } from '../dist-rewrite/records/state.js';
+import { putEvidence,readEvents,readProjection,withState } from '../dist-rewrite/records/state.js';
 import { stateFixture,type StateFixture } from './fixtures/rewrite-core-sql.js';
 import { get } from './fixtures/rewrite-sql.js';
 import { workflowFixture } from './fixtures/rewrite-workflow.js';
@@ -60,14 +59,12 @@ it('settles four native answer failures once before parking', async () => {
   const last = (await f.projection()).attempts.at(-1)!;
   expect(await settle(await f.projection(), last, f.execution, f.scope)).toMatchObject({ ok: false, kind: 'conflict' });
   expect((await f.projection()).backstop.failureSuffix).toBe(4);
-  const committed = (await f.projection()).backstop;
   get(withState(f.database,true,db => {
     db.prepare("UPDATE runs SET current=json_set(current,'$.backstop',json(?)) WHERE root=?")
       .run(JSON.stringify({gateSuffix:0,failureSuffix:0}),f.journal.root);
     return {ok:true,value:null};
   }));
-  get(await reconstructBackstop(f.execution));
-  expect((await f.projection()).backstop).toEqual(committed);
+  expect(await readProjection(f.journal)).toMatchObject({ok:false,kind:'unknown',detail:'Unsupported stored backstop'});
 });
 it('historical pending raw with an unresolved criterion map parks without inventing a zero score', async () => {
   const {ports} = workflowFixture(f);
@@ -176,7 +173,7 @@ it.each([
   expect((await f.projection()).attempts.find(item=>item.address.attempt === 'Historical')?.answer).toEqual(historical);
 });
 
-it.each(['rejected_irreparable','rejected_repairable'] as const)('corrects a refused quote only after its exact reason reaches the actual next input: %s', async outcome => {
+it.each(['rejected_irreparable','rejected_repairable'] as const)('corrects a refused answer only after its exact reason reaches the actual next input: %s', async outcome => {
   await f.close();
   f = await stateFixture({title:'A reviewed delivery',body:'Reject trailing input.'});
   Object.assign(f.launch.setup,{tree:await f.tree()});
@@ -192,10 +189,11 @@ it.each(['rejected_irreparable','rejected_repairable'] as const)('corrects a ref
     if (request.stage.purpose !== 'gate' || await readFile(join(f.project,'delivery'),'utf8') === 'repair') return {ok:true,value:receipt};
     const input = get(await composeInput(request,answerSchema(request.context),f.scope,config,receipt.before));
     const text = Buffer.from(get(await readEvidence(f.journal,input.input))).toString();
-    const briefQuote = text.includes('briefQuote must occur verbatim in the brief (whitespace normalised).')
-      ? 'Reject  trailing\ninput.' : 'Invented requirement.';
+    // The first answer carries a retired quote field; the schema refuses it, and only then does the refusal's reason reach the input.
+    const stray = text.includes('Unrecognized key') ? {} : { briefQuote: 'Invented requirement.' };
     return {ok:true,value:await answerReceipt(receipt,{kind:'gate',answer:{outcome,reason:'Trailing input needs repair',
-      criteria:{correct:{status:'fail',evidence:'Independent observation',briefQuote}},findings:[],remainingWork:['Reject trailing input']}})};
+      criteria:{correct:{status:'fail',evidence:'Independent observation',...stray}},
+      findings:outcome === 'rejected_repairable' ? [{id:'trailing',class:'criterion_unmet',paths:[],reason:'Trailing input kept',criterionIds:['correct']}] : [],remainingWork:['Reject trailing input']}})};
   };
   expect(get(await runWorkflow({writer:f.execution,scope:f.scope,ports,abort:new AbortController().signal})))
     .toMatchObject(outcome === 'rejected_irreparable' ? {status:'failed',reason:'gate_irreparable'} : {status:'complete',reason:'completed'});
@@ -205,7 +203,7 @@ it.each(['rejected_irreparable','rejected_repairable'] as const)('corrects a ref
   expect(invalid.answer).toBeUndefined();
   expect(seen[2].evidence).toEqual(expect.arrayContaining(invalid.evidence));
   expect(p.attempts[2]).toMatchObject({ending:'delivered',answer:{kind:'gate',answer:{
-    outcome,criteria:{correct:{briefQuote:'Reject  trailing\ninput.'}}}}});
+    outcome,criteria:{correct:{status:'fail',evidence:'Independent observation'}}}}});
   if (outcome === 'rejected_repairable') expect(p.transitions.map(item=>item.outcome)).toEqual(['rejected_repairable','accepted']);
 });
 

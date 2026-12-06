@@ -1,9 +1,9 @@
 import type { SettledFacts } from './settlement.js';
 import { isDeepStrictEqual } from 'node:util';
-import { appendEvents, readEvents, intervalOpen, reservationOpen, nextLifecycle, attemptOpen } from '../records/state.js';
+import { appendEvents, intervalOpen, reservationOpen, nextLifecycle, attemptOpen } from '../records/state.js';
 import { readCommand, reserveCommand } from '../records/state.js';
 import type { Id, Result } from '../contract/brief.js';
-import { type InvocationSite, type AttemptReceipt, type CommandKey, type CommandReceipt, type Conclusion, type Invocation, type Reservation, type RunProjection, type Writer, type Backstop, type JournalPayload, type StageState, initialBackstop } from '../contract/runtime.js';
+import { type InvocationSite, type AttemptReceipt, type CommandKey, type CommandReceipt, type Conclusion, type Invocation, type Reservation, type RunProjection, type Writer, type Backstop, type JournalPayload, type StageState } from '../contract/runtime.js';
 
 /** Invocation ownership read from committed state; no numeric prepayment or allowance. */
 export type InvocationAccount = Pick<RunProjection, 'run' | 'cursor' | 'status' | 'reservations' | 'intervals'>;
@@ -141,28 +141,4 @@ function describeOutcome(receipt: AttemptReceipt, obligation: string, firstCompl
   return { settlement: JSON.stringify(receipt.address), obligation, failed, firstCompletion,
     ...(gate && (firstCompletion || gate.outcome==='rejected_repairable' || gate.outcome==='rejected_irreparable') ? {gate:{accepted:gate.outcome==='accepted'||gate.outcome==='accepted_blocked',
       passCount:Object.values(gate.criteria).filter(item=>item.status==='pass').length}} : {}) };
-}
-
-/** Migration/recovery only: reconstruct the high-water from admitted settlement facts, never an old adjacent score. */
-export async function reconstructBackstop(writer: Writer): Promise<Result<number>> {
-  const events=await readEvents(writer.journal,0);if(!events.ok)return events;
-  let backstop=initialBackstop(),found=false,parked=false;
-  const receipts=new Map<string,AttemptReceipt>();
-  const criteria=events.value.flatMap(event=>event.payload.type==='admitted'?[event.payload.launch.brief.declaration.criteria.map(item=>item.id).sort()]:[]).at(-1);
-  for(const {payload:fact} of events.value){
-    if(fact.type==='attempt_settled')receipts.set(JSON.stringify(fact.receipt.address),fact.receipt);
-    if(fact.type==='outcome_settled'){
-      const receipt=receipts.get(JSON.stringify(fact.address));
-      if(!receipt || receipt.closure!=='dead' || typeof fact.obligation!=='string' || typeof fact.completed!=='boolean')return {ok:false,kind:'unknown',detail:'Admitted outcome identity cannot be reconstructed'};
-      const gate=effectiveGate(receipt);
-      if(gate && (!criteria || !isDeepStrictEqual(Object.keys(gate.criteria).sort(),criteria)
-        || Object.values(gate.criteria).some(item=>!item||!['pass','fail'].includes(item.status))))return {ok:false,kind:'unknown',detail:'Admitted criterion map cannot be reconstructed'};
-      backstop=reduceOutcome(backstop,describeOutcome(receipt,fact.obligation,fact.completed,gate));found=true;
-    }
-    if(fact.type==='control_intent' && fact.intent.kind==='resume' && parked){backstop={...initialBackstop(),segment:backstop.segment+1};parked=false;}
-    if(fact.type==='lifecycle')parked=fact.conclusion.status==='parked'&&fact.conclusion.reason==='backstop';
-  }
-  if(!found)return {ok:false,kind:'unknown',detail:'No admitted C2 history to reconstruct; raw stage names cannot allocate progress'};
-  const cursor=events.value.at(-1)?.seq??0;
-  return appendEvents(writer,cursor,[{type:'backstop_reconstructed',basis:cursor,backstop}]);
 }

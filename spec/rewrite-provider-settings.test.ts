@@ -37,14 +37,34 @@ it('uses the same explicit Codex home for settings without provider write matric
 it('freezes selected settings and their provenance in the prepared authority', async () => {
   home = await mkdtemp(join(tmpdir(), 'rewrite-settings-')); await mkdir(join(home, '.codex'));
   const file = join(home, '.codex', 'config.toml'); await writeFile(file, 'model="first"\nmodel_reasoning_effort="high"\n');
-  const role = { id: 'role', backend: 'claude' as const, model: 'default', effort: 'default', prompt: 'fixture', description: '' };
+  const role = { id: 'role', backend: 'codex' as const, model: 'default', effort: 'default', prompt: 'fixture', description: '' };
   const brief = { inputs: [], outputs: [], commands: [] } as any;
   const config = { roles: [role], devices: [], providerHomes: { codex: ['.codex'], claude: ['.claude'] } };
-  const result = await preparePolicy(brief, config, { project: join(home, 'project'), workRoot: join(home, 'work'), protectedRoots: [], home, backend: 'codex', environment: { HOME: home } }, []);
+  const result = await preparePolicy(brief, config, { project: join(home, 'project'), workRoot: join(home, 'work'), protectedRoots: [], home, environment: { HOME: home } }, []);
   expect(result).toMatchObject({ ok: true, value: { preferences: [{ role: 'role', backend: 'codex', settings: { model: 'first', effort: 'high', source: { model: 'settings', effort: 'settings' } } }] } });
   await writeFile(file, 'model="later"\n');
   if (result.ok) {
     expect(result.value.preferences[0].settings.model).toBe('first');
     expect(result.value.interpretation).toContain('Role role: backend=codex, model=first (settings), effort=high (settings)');
   }
+});
+
+it('prepares each role under its own backend, and --backend style override is just the role list', async () => {
+  home = await mkdtemp(join(tmpdir(), 'rewrite-settings-'));
+  await mkdir(join(home, '.codex')); await mkdir(join(home, '.claude'));
+  await writeFile(join(home, '.codex', 'config.toml'), 'model="codex-model"\nmodel_reasoning_effort="high"\n');
+  await writeFile(join(home, '.claude', 'settings.json'), JSON.stringify({ model: 'claude-model', effort: 'low' }));
+  const base = { model: 'default', effort: 'default', prompt: 'fixture', description: '' };
+  const brief = { inputs: [], outputs: [], commands: [] } as any;
+  const runtime = { project: join(home, 'project'), workRoot: join(home, 'work'), protectedRoots: [], environment: { HOME: home } };
+  const config = (roles: any[]) => ({ roles, devices: [], providerHomes: { codex: [], claude: [] } });
+  const mixed = await preparePolicy(brief, config([{ ...base, id: 'work', backend: 'codex' }, { ...base, id: 'gate', backend: 'claude' }]), runtime, []);
+  expect(mixed).toMatchObject({ ok: true, value: { preferences: [
+    { role: 'work', backend: 'codex', settings: { model: 'codex-model', effort: 'high' } },
+    { role: 'gate', backend: 'claude', settings: { model: 'claude-model', effort: 'low' } }] } });
+  if (mixed.ok) expect(mixed.value.interpretation).toEqual(expect.arrayContaining([
+    'Role work: backend=codex, model=codex-model (settings), effort=high (settings)',
+    'Role gate: backend=claude, model=claude-model (settings), effort=low (settings)']));
+  const single = await preparePolicy(brief, config([{ ...base, id: 'work', backend: 'claude' }, { ...base, id: 'gate', backend: 'claude' }]), runtime, []);
+  expect(single).toMatchObject({ ok: true, value: { preferences: [{ backend: 'claude' }, { backend: 'claude' }] } });
 });

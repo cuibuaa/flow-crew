@@ -1,5 +1,6 @@
 import { createRequire, syncBuiltinESMExports } from 'node:module';
 import { writeFileSync, utimesSync, statSync, unlinkSync, mkdirSync } from 'node:fs';
+import { execFileSync } from 'node:child_process';
 import { createInterface } from 'node:readline';
 import { captureTree, hashInputs } from '../../../dist-rewrite/records/content.js';
 import { runDeclaredCommand } from '../../../dist-rewrite/exec/command.js';
@@ -13,14 +14,14 @@ async function captureWrite(run, write, when, ready = () => true) {
   let injected = false, gitFailure;
   const change = () => { write(); injected = true; };
   cp.spawn = (file, args, options) => {
-    const index = args.findIndex(arg => typeof arg === 'string' && arg.includes('def capture(root):'));
+    const index = args.findIndex(arg => typeof arg === 'string' && arg.includes('def capture(root, project=False):'));
     if (index < 0 || !ready()) return spawn(file, args, options);
     if (when === 'before') { change(); return spawn(file, args, options); }
     const modified = [...args];
     if (when === 'git-change' || when === 'git-stable') {
       // The real update-index sees the changed file kind, or an unusable private
       // index with unchanged content. Retain its actual exit and stderr as evidence.
-      const needle = '    r=subprocess.run(', failure = '    if r.returncode: raise';
+      const needle = '    r=subprocess.run(', failure = '    if r.returncode not in exits: raise';
       if (!modified[index].includes(needle) || !modified[index].includes(failure)) throw Error('Git injection seam missing');
       modified[index] = modified[index].replace(needle,
         "    if args[0]==b'update-index':\n        os.write(3,b'RACY_READY\\n');os.read(3,1)\n" +
@@ -65,4 +66,8 @@ export function commandCaptureRace(request, scope, writer, input, when) {
   };
   return captureWrite(() => runDeclaredCommand(request, { scope, writer,
     process: ports, abort: new AbortController().signal }), () => writeFileSync(input, 'changed outside the command'), when, () => ended);
+}
+// A Git command in the source repository that re-writes an object it already holds (it only refreshes the file's mtime).
+export function captureSourceRewrite(scope, source, file) {
+  return captureWrite(() => captureTree(scope), () => execFileSync('git', ['-C', source, 'hash-object', '-w', '--', file]), 'during');
 }

@@ -8,7 +8,7 @@ import { captureTree, preserveOutputs } from '../records/content.js';
 import { readEvidence, decodeRefusal } from '../records/evidence.js';
 import { identifyCommand } from '../exec/command.js';
 import { decideNext, decidePublication, reviewCommandEvidence, selectedCommandIds, commandTarget, stageDepends, commandPause } from './decisions.js';
-import { reserveInvocation, reconstructBackstop, decideRetry, type RetryDecision } from './retry.js';
+import { reserveInvocation, decideRetry, type RetryDecision } from './retry.js';
 import { commitDecision } from './commit.js';
 import { settle } from './settlement.js';
 import type { Result } from '../contract/brief.js';
@@ -43,12 +43,7 @@ export interface WorkflowRequest {
  * Drive recovery, observed active time, identified plan/work/gate calls, selected commands, atomic revision/settlement/transition and publication. Close observation intervals before park/exit; publish status after committed batches and while active. Never runs across unresolved owners/reservations; the delivery gate phase includes every required declared command. Returns honest Conclusion or invalid/conflict/unavailable/unknown; status publication failure never rewrites a gate verdict. */
 export async function runWorkflow(request: WorkflowRequest): Promise<Result<Conclusion>> {
   const { writer, scope, ports, abort } = request;
-  let loaded = await readProjection(writer.journal);
-  if (!loaded.ok && loaded.kind === 'unknown') {
-    const recovered = await reconstructBackstop(writer);
-    if (!recovered.ok) return recovered;
-    loaded = await readProjection(writer.journal);
-  }
+  const loaded = await readProjection(writer.journal);
   if (!loaded.ok) return loaded;
   let projection = loaded.value;
   if (projection.restoring) return { ok: false, kind: 'unknown', detail: 'Checkpoint restoration is incomplete; execution is fenced' };
@@ -178,6 +173,15 @@ export async function runWorkflow(request: WorkflowRequest): Promise<Result<Conc
     // The tree capture this loop step already holds, if any: set by the restore's authentication, a selection read or a command's after-read,
     // dropped whenever something that can write may have run since. Every other boundary reads the project itself.
     let held: Hash | undefined;
+    let target: Awaited<ReturnType<typeof commandTarget>> | undefined;
+    const commandFacts = async () => {
+      if (!held) {
+        const tree = await captureTree(scope);
+        if (!tree.ok) return tree;
+        held = tree.value;
+      }
+      return target ??= await commandTarget(scope, held);
+    };
     const commands = async (declared: readonly DeclaredCommand[], address: Parameters<typeof reserveInvocation>[0]['address']): Promise<Result<readonly CommandReceipt[] | Conclusion>> => {
       const receipts: CommandReceipt[] = [];
       for (const command of declared) {
@@ -198,7 +202,7 @@ export async function runWorkflow(request: WorkflowRequest): Promise<Result<Conc
         if (!reserved.value.reservation) return { ok: false, kind: 'invalid', detail: 'Command has no reservation' };
         if (abort.aborted || projection.intents.some(intent => intent.kind === 'cancel'))
           return { ok: true, value: { status: 'cancelled', reason: 'cancelled', detail: 'cancelled' } };
-        held = undefined;
+        held = target = undefined;
         const measured = await ports.command({ command, key: key.value, reservation: reserved.value.reservation });
         if (!measured.ok) { opened = false; await refresh(); return measured; }
         if (!isDeepStrictEqual(measured.value.key, key.value) || measured.value.command !== command.id)
@@ -214,7 +218,7 @@ export async function runWorkflow(request: WorkflowRequest): Promise<Result<Conc
       return { ok: true, value: receipts };
     };
     for (;;) {
-      held = undefined;
+      held = target = undefined;
       const fresh = await refresh();
       if (!fresh.ok) return fresh;
       if (projection.status === 'parked' && projection.conclusion) return await finish(projection.conclusion);
@@ -258,10 +262,7 @@ export async function runWorkflow(request: WorkflowRequest): Promise<Result<Conc
       }
       let selectedIds = stage.commands ?? [];
       if (context.final || selectedIds.length) {
-        const tree = held ? { ok: true as const, value: held } : await captureTree(scope);
-        if (!tree.ok) return tree;
-        held = tree.value;
-        const target = await commandTarget(scope, tree.value);
+        const target = await commandFacts();
         if (!target.ok) return target;
         selectedIds = await selectedCommandIds(stage, projection, writer.journal, target.value, context.final);
       }
@@ -291,10 +292,7 @@ export async function runWorkflow(request: WorkflowRequest): Promise<Result<Conc
       await observe();
       let commandReview: import('../contract/runtime.js').AttemptRequest['commandReview'];
       if (context.final) {
-        const tree = held ? { ok: true as const, value: held } : await captureTree(scope);
-        if (!tree.ok) return tree;
-        held = tree.value;
-        const target = await commandTarget(scope, tree.value);
+        const target = await commandFacts();
         if (!target.ok) return target;
         commandReview = await reviewCommandEvidence(writer.journal, projection, stage, true, target.value);
       }

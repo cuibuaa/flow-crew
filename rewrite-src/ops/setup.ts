@@ -2,7 +2,7 @@ import { protectedStatePaths } from '../records/state.js';
 import { putEvidence } from '../records/state.js';
 import { claim, release, recordOperation } from '../records/state.js';
 import * as fs from 'node:fs/promises';
-import { contentIdentity, sourceIndex } from '../records/content.js';
+import { sourceIndex } from '../records/content.js';
 import { resolve, join, dirname, isAbsolute, sep } from 'node:path';
 import { isDeepStrictEqual } from 'node:util';
 import { parseBrief } from '../contract/brief.js';
@@ -10,15 +10,14 @@ import type { Writer } from '../contract/runtime.js';
 import { publishNoReplace, nativeTool, nativeExec, nativeSpawn, nativeOutput, sourceGit, type Claim } from '../host/process.js';
 import { openJournal, openWriter, appendEvents } from '../records/state.js';
 import { validateRecordLayout } from '../records/content.js';
-import { hashInputs, captureTree, captureProductBase, type ContentScope } from '../records/content.js';
+import { hashInputs, captureProductBase, type ContentScope } from '../records/content.js';
 import type { Brief, Ref, Result } from '../contract/brief.js';
 import { parseSetupRequest, parseSetupEvidence, parseRunRef, type RunLocation, type SetupEvidence, type SetupRequest,
-  type RunRef, type RuntimeConfig, type OutputFact, type Role, type RunAuthority } from '../contract/runtime.js';
+  type RunRef, type RuntimeConfig, type OutputFact, type RunAuthority } from '../contract/runtime.js';
 
 /**  Explicit original brief bytes, future-run identity and main-supplied config/environment. */
 export interface SetupContext {
   readonly briefBytes: Uint8Array;
-  readonly backend: 'codex' | 'claude';
   readonly location: RunLocation;
   readonly unit: RunRef;
   readonly configRoot: string;
@@ -28,7 +27,6 @@ export interface SetupContext {
 
 /** Prepare isolated resources and durable originals, record content observations. Commands remain deferred. */
 export async function setup(request: SetupRequest, context: SetupContext): Promise<Result<SetupEvidence>> {
-  if (!['codex', 'claude'].includes(context.backend)) return refuse('invalid', 'Select a backend before setup');
   const parsed = parseSetupRequest(request);
   if (!parsed.ok) return parsed;
   request = parsed.value;
@@ -67,7 +65,7 @@ export async function setup(request: SetupRequest, context: SetupContext): Promi
       target, true] }); if (!imported.ok) return imported;
     const admitted = await admitPreparation(request.brief.declaration, context.configuration, {
       source: target, project: target, workRoot: join(resolve(context.location.storeRoot), 'work', context.location.run),
-      backend: context.backend, environment: context.environment,
+      environment: context.environment,
       protectedRoots: [journal.value.root, runtimeRoot, request.project, ...protectedStatePaths(context.location.database)]
     });
     if (!admitted.ok) return admitted;
@@ -95,14 +93,12 @@ export async function setup(request: SetupRequest, context: SetupContext): Promi
       outputBaseline.push(captured.value[0]);
     }
     // The run's base: what every gate's change view compares with. Captured once, here, after the last write setup makes.
-    const baseTree = await captureTree(scope);
+    const baseTree = await captureProductBase(scope, target);
     if (!baseTree.ok) return baseTree;
-    const products = await captureProductBase(scope, request.project, baseTree.value);
-    if (!products.ok) return products;
     const baselines = { inputs: inputBaseline, outputs: outputBaseline, tree: baseTree.value };
     const measured = parseSetupEvidence({
       project: request.project, target: request.target, brief: request.brief.digest,
-      inputs: inputBaseline, outputs: outputBaseline, tree: baseTree.value, commands: [], backend: context.backend,
+      inputs: inputBaseline, outputs: outputBaseline, tree: baseTree.value, commands: [],
         interpretation: authority.interpretation
     });
     if (!measured.ok) return measured;
@@ -128,11 +124,12 @@ function filesystemFailure(error: unknown): Result<never> {
     error instanceof Error ? error.message : String(error));
 }
 /** Native selective import into fresh private staging. */
-export async function importSource(source: string, target: string, workspace: boolean): Promise<void> {
+export async function importTask(source: string, target: string, workspace: boolean): Promise<Result<null>> {
   const parent = dirname(target);
-  await fs.mkdir(parent, { recursive: true });
-  const staging = await fs.mkdtemp(join(parent, '.import-'));
+  let staging: string | undefined;
   try {
+    await fs.mkdir(parent, { recursive: true });
+    staging = await fs.mkdtemp(join(parent, '.import-'));
     const stat = await fs.lstat(source);
     // The copier's working directory is the staging directory, so the source operand must not depend on the caller's.
     const operand = resolve(source) + (stat.isDirectory() ? '/' : '');
@@ -143,14 +140,11 @@ export async function importSource(source: string, target: string, workspace: bo
     // home or TMPDIR are. A relative operand is bounded by its own length, not by where the run lives.
     const copy = stat.isDirectory() ? 'content/' : 'content', destination = staging + '/' + copy;
     if (stat.isDirectory()) await fs.mkdir(destination);
-    const exclude = (name: string) => '/' + [...name].map(char => '*?[]'.includes(char) ? '[' + char + ']' : char).join('');
-    const excluded = workspace ? ['.git'] : [];
     const args = ['--recursive', '--links', '--perms', '--times', '--devices', '--specials', '--super',
-      ...excluded.map(name => '--exclude=' + exclude(name))];
-    const before = await contentIdentity(source, excluded);
-    await nativeExec([await nativeTool('rsync'), ...args, '--', operand, copy], { env: {}, cwd: staging });
-    if (await contentIdentity(source, excluded) !== before) throw new Error('Source changed during import');
-    if (await contentIdentity(destination, excluded) !== before) throw new Error('Imported copy differs from source');
+      ...(workspace ? ['--exclude=/.git'] : [])];
+    const copier = await nativeTool('rsync');
+    try { await nativeExec([copier, ...args, '--', operand, copy], { env: {}, cwd: staging }); }
+    catch (error) { return refuse('invalid', String(error)); }
     if (workspace && stat.isDirectory()) {
       const git = await nativeTool('git');
       const probe = await sourceGit(source, ['rev-parse', '--show-toplevel']);
@@ -158,7 +152,7 @@ export async function importSource(source: string, target: string, workspace: bo
       if (await probe.done === 0 && top === await fs.realpath(source) + '\n') {
         const repository = join(staging, 'repository');
         const run = (args: string[]) => nativeExec([git, ...args], { env: {}, cwd: destination });
-        await nativeOutput(await sourceGit(source, ['clone', '--no-checkout', '--template=', '--dissociate', '--', operand, repository]));
+        await nativeOutput(await sourceGit(source, ['clone', '--no-checkout', '--no-hardlinks', '--template=', '--dissociate', '--', operand, repository]));
         await fs.rename(join(repository, '.git'), join(destination, '.git'));
         await run(['remote', 'remove', 'origin']);
         await run(['config', 'core.filemode', (await nativeOutput(await sourceGit(source,
@@ -187,11 +181,9 @@ export async function importSource(source: string, target: string, workspace: bo
       }
     }
     await publishNoReplace(destination.replace(/\/$/, ''), target);
-  } finally { await fs.rm(staging, { recursive: true, force: true }); }
-}
-
-export async function importTask(source: string, target: string, workspace: boolean): Promise<Result<null>> {
-  try { await importSource(source, target, workspace); return { ok: true, value: null }; } catch (error) { return filesystemFailure(error); }
+    return { ok: true, value: null };
+  } catch (error) { return filesystemFailure(error); }
+  finally { if (staging) await fs.rm(staging, { recursive: true, force: true }); }
 }
 
 import { fileHash } from '../records/content.js';
@@ -229,14 +221,14 @@ export async function admitInputs(brief: Brief, source: string): Promise<Result<
 /** Decide preparation once on the imported project, before baselines or workload execution. */
 export async function admitPreparation(brief: Brief, configuration: RuntimeConfig, runtime: {
   source: string; project: string; protectedRoots: readonly string[]; workRoot: string;
-  backend: Role['backend']; environment: Readonly<Record<string, string>>;
+  environment: Readonly<Record<string, string>>;
 }): Promise<Result<RunAuthority>> {
   try {
     runtime = { ...runtime, project: await prospective(runtime.project), source: await fs.realpath(runtime.source),
       workRoot: await prospective(runtime.workRoot), protectedRoots: await Promise.all(runtime.protectedRoots.map(prospective)) };
     const { project, source } = runtime;
     if (!(await fs.lstat(source)).isDirectory()) throw Error('Source is not a directory');
-    // Capture walks every project entry (including ignored files), but never follows symlinks.
+    // A checkpoint records symlinks without following them.
     for (const command of brief.commands) for (const dependency of command.dependsOn ?? []) {
       let path = source;
       for (const component of dependency.split('/')) {

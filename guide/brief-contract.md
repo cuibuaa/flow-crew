@@ -41,9 +41,10 @@ Input and output paths must each be unique. Paths are literal relative or absolu
 paths, with nonempty components; dot/dot-dot, backslash and control characters are refused.
 Characters `* ? [ ] { } :` are accepted literally, without glob expansion.
 A path in prose is only a reference. Declare intentional reuse of existing outputs.
-Setup copies the entire project, including ignored files such as
-`node_modules` and `.env.local`. `frozen: true` declares a file/tree for content audits and checkpoint handling; use
-`false` for mutable input. This detects observed changes (restoring or quarantining where eligible; see [platform boundaries](operations.md#platform-boundaries)) rather than denying writes. A supplied file `sha256` is a
+Setup copies working files into the run so local dependencies and configuration are available.
+`frozen: true` binds a file or directory to its setup contents for input audits. Use `false` for mutable input.
+The audits detect changes and restore or quarantine eligible inputs under the [platform boundaries](operations.md#platform-boundaries).
+A supplied file `sha256` is a
 lowercase SHA-256 identity; preparation measures and binds actual input identities.
 
 See [preparation](operations.md#preparation-and-command-evidence) for copied bytes and source Git handling.
@@ -83,8 +84,11 @@ and normalized: no absolute paths, dot/dot-dot, backslashes or empty components.
 A trailing directory slash is accepted and removed. The array must be nonempty when
 present. Setup validates declarations and refuses dependency paths through
 symlinks because checkpoint trees record links, not their targets. Future paths are
-allowed: later additions and deletions are changes too. Checkpoints include ignored
-project files as well as ordinary files.
+allowed and count as changes when added or deleted. Checkpoints record files tracked at setup,
+untracked paths admitted by the project's `.gitignore` rules, and declared inputs, outputs and
+command dependencies, including their directory contents. Ordinary directories are recorded as parents
+of selected entries. Declare an empty directory to retain it. Restore leaves other ignored files and
+the root Git repository in place.
 
 With `dependsOn`, an earlier passing result for the same command may be reused when Git
 finds no change under those paths since it ran. A later failed, unfinished or interrupted
@@ -101,7 +105,7 @@ responsibility.
 A command that creates effects outside the process tree (scheduled tasks, services,
 containers) must clean them up on every exit path, including failure and cancellation.
 
-Result IDs are opaque labels. Set `allowBlocked` explicitly; a missing capability is evidence for review. The [answer protocol](agent-protocol.md#answers-and-gate-verdicts) owns result selection, criterion quotes and accepting verdicts.
+Result IDs are opaque labels. Set `allowBlocked` explicitly; a missing capability is evidence for review. The [answer protocol](agent-protocol.md#answers-and-gate-verdicts) owns result selection and accepting verdicts.
 
 ### Required commands that already fail on the base
 

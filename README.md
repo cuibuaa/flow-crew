@@ -43,7 +43,7 @@ FlowCrew starts the agent from a written goal, has a separate reviewer judge the
    ```
 
    [Installation details](guide/getting-started.md).
-2. In Claude Code or Codex, describe where you want to end up and type `/ship` (Claude Code) or `$ship` (Codex). It writes the brief with you, checks it, and asks you to confirm the exact saved brief before anything starts.
+2. In Claude Code or Codex, describe where you want to end up and type `/fc-ship` (Claude Code) or `$fc-ship` (Codex). It writes the brief with you, checks it, and asks you to confirm the exact saved brief before anything starts.
 3. Go back to your own work. Check in any time with `/fc-status` (Codex `$fc-status`), which can also open the dashboard. To steer, stop or keep the results, ask the session that launched the run.
 
 > [!WARNING]
@@ -53,7 +53,7 @@ FlowCrew starts the agent from a written goal, has a separate reviewer judge the
 
 A brief says what "arrived" looks like. It never says how to get there. It settles three things: what done means (criteria in plain sentences), what must not change (tests, evaluators or data marked frozen), and which checks the engine runs itself on the final code (commands such as your test suite). It also names the files the run must produce.
 
-`/ship` turns your conversation into a brief, checks it, and shows you the whole saved brief before anything starts. For example, say "reject header values that contain newlines, and keep every existing test passing". `/ship` drafts a brief with that as its criterion, `src` as the output the run may change, the `tests` folder frozen and `npm test` as a required command. Setup records the run; `/ship` shows its id, saved brief, digest, command ids and execution boundary, then waits for your yes before starting it. When the run ends, `/fc-status` shows how it ended (`complete`, or blocked, failed or paused with the reason), and landing puts the new `src` in `deliveries/<run-id>/project/src`.
+`/fc-ship` turns your conversation into a brief, checks it, and shows you the whole saved brief before anything starts. For example, say "reject header values that contain newlines, and keep every existing test passing". `/fc-ship` drafts a brief with that as its criterion, `src` as the output the run may change, the `tests` folder frozen and `npm test` as a required command. Setup records the run; `/fc-ship` shows its id, saved brief, digest, command ids and execution boundary, then waits for your yes before starting it. When the run ends, `/fc-status` shows how it ended (`complete`, or blocked, failed or paused with the reason), and landing puts the new `src` in `deliveries/<run-id>/project/src`.
 
 A research brief works the same way: freeze the evaluator, and name the possible results, such as "a candidate beat today's best" and "nothing beat it; every attempt is recorded". Two runnable [research example briefs](examples/README.md#research-briefs) show both outcomes. For the exact format, read the [brief contract](guide/brief-contract.md) and the [minimal example](examples/README.md#check-a-brief).
 
@@ -93,10 +93,10 @@ Each call's token counts are recorded in the run's status and shown on the dashb
 
 ## Stopping a run and getting results back
 
-To stop a run, or resume one the crew paused, ask the session that launched it. Stopping closes every process an author or command started: on Linux with a systemd user session a cgroup guarantees this; elsewhere FlowCrew kills processes carrying FlowCrew's environment marker, and processes that clear their environment can escape. Effects outside the machine, such as remote jobs, are yours to clean up.
+To stop a run, or resume one the crew paused, ask the session that launched it. Cancel returns as soon as the stop is recorded, then closes every process an author or command started and reports any closure it could not yet confirm: on Linux with a systemd user session a cgroup guarantees this; elsewhere FlowCrew kills processes carrying FlowCrew's environment marker, and processes that clear their environment can escape. Effects outside the machine, such as remote jobs, are yours to clean up.
 The agent works in the run's own project copy, not in your repository, and FlowCrew does not merge, commit or push to your repository.
-The copy, its saved checkpoints and the evidence stay until you land the run.
-Landing preserves declared outputs and selected project changes, then reclaims the run's working bytes. See [preservation](guide/operations.md#preserve-and-reclaim) for the delivery layout, patch selection and applying results.
+The copy, its saved checkpoints and the evidence stay until you land the run. Checkpoints cover the files Git tracked at setup, new files your `.gitignore` does not exclude and the paths the brief declares, so declare ignored inputs, outputs or empty directories that need to survive; restoring never touches the copy's `.git` or other ignored files.
+Landing preserves declared outputs (an output the run never produced is recorded as absent) and selected project changes, then reclaims the run's working bytes. See [preservation](guide/operations.md#preserve-and-reclaim) for the delivery layout, patch selection and applying results.
 
 See [held space](guide/operations.md#held-space-of-ended-runs) for retained paths and [restart and closure](guide/operations.md#runtime-pin-and-restart) for maintenance waits.
 
@@ -116,6 +116,8 @@ Expand a run to see tries, review results, saved checkpoints and why it stopped.
 It shows each author's live tool activity and flags a tool or command with no observed progress for 10 minutes.
 For bound Claude Code sessions, see [session binding and wake limits](guide/session-push.md). Codex users inspect runs with `$fc-status`.
 
+When the review accepts a run but lists advisory findings, the dashboard, `flowcrew status` and the message to your session show them as a short "To check before accepting" list.
+
 The dashboard is **read-only**; act in the session that launched the run.
 [Operations and controls](guide/operations.md#inspect-guide-and-stop).
 
@@ -131,7 +133,16 @@ The dashboard is **read-only**; act in the session that launched the run.
 
 - Linux and macOS (both run in CI) with Node.js 22.22.2 or later, Git, Python 3 and rsync.
 - systemd is optional. Containers are not certified.
-- Agents: your existing Codex and/or Claude Code CLIs, with their own logins. Codex is the default backend; ask `/ship` to use Claude instead for a run.
+- Agents: your existing Codex and/or Claude Code CLIs, with their own logins. Codex runs every role by default. Each role (`work`, which writes and repairs, and `gate`, which reviews) can run on its own backend. To write on Codex and review on Claude, each with its own default model, save this as `~/.config/flowcrew/runtime.json` (or under `$XDG_CONFIG_HOME/flowcrew/`; see [configuration](guide/configuration.md#effective-configuration) for precedence):
+
+  ```json
+  {
+    "roles": [
+      { "id": "work", "description": "work role", "backend": "codex", "model": "default", "effort": "default" },
+      { "id": "gate", "description": "gate role", "backend": "claude", "model": "default", "effort": "default" }
+    ]
+  }
+  ```
 
 ## When not to use FlowCrew
 

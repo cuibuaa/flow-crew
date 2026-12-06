@@ -1,6 +1,6 @@
 import { DatabaseSync } from 'node:sqlite';
 import { existsSync } from 'node:fs';
-import { spawn, spawnSync } from 'node:child_process';
+import { execFileSync, spawn, spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { access, chmod, cp, mkdir, mkdtemp, readFile, readdir, rm, stat, symlink, lstat, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
@@ -344,7 +344,7 @@ await providerProtocol('claude', async message => {
     if(controller)while(await host.observeController(controller)==='active')await new Promise(done=>setTimeout(done,10));
     await invoke('cancel',run); await invoke('land',run);
   }
-},120_000);
+});
 
 it('start launches the recorded run, not the files setup read: the brief is deleted and the config replaced first; land preserves its delivery', async () => {
   const prepared = await invoke('setup', join(root, 'brief.md'), '--config', join(root, 'config.json'), '--requester', 'frontend:session_1');
@@ -360,7 +360,7 @@ it('start launches the recorded run, not the files setup read: the brief is dele
   const location = { database: join(context.home, 'state.sqlite'), storeRoot: context.storeRoot, run };
   const journal = get(await openJournal(location, 'read'));
   const projection = get(await readProjection(journal));
-  expect(projection.launch).toMatchObject({ requester: 'frontend:session_1', backend: 'claude' });
+  expect(projection.launch).toMatchObject({ requester: 'frontend:session_1', roles: [{ backend: 'claude' }, { backend: 'claude' }, { backend: 'claude' }] });
   expect(projection.brief.digest).toBe(briefDigest);
   expect(projection.intents.filter(intent => intent.kind === 'start')).toHaveLength(1);
   expect((await invoke('status', run)).json()).toMatchObject({ requester: 'frontend:session_1', briefDigest });
@@ -374,6 +374,48 @@ it('start launches the recorded run, not the files setup read: the brief is dele
   expect(await readFile(join(delivery, 'project', route), 'utf8')).toBe('rewritten page\n');
   const patch = await readFile(join(delivery, 'changes.patch'), 'utf8');
   expect(patch).toContain('rewritten page'); expect(patch).toContain('changed sibling');
+}, 26 * 60_000);
+
+// A run prepared by an earlier version recorded one run-wide backend on its authority, setup evidence and launch. Store the record that way
+// (the preferences already sit under that backend), then start, cancel and land it with the current code.
+it('a run stored with a run-wide backend by an earlier version still starts, cancels and lands', async () => {
+  const prepared = await invoke('setup', join(root, 'brief.md'), '--config', join(root, 'config.json'));
+  expect(prepared.exit, prepared.stderr).toBe(0);
+  const { run } = prepared.json();
+  const db = new DatabaseSync(join(context.home, 'state.sqlite'));
+  const stamp = (value: any): any => { // add `backend` beside every authority, setup-evidence and launch record
+    if (Array.isArray(value)) return value.map(stamp);
+    if (!value || typeof value !== 'object') return value;
+    const out: any = Object.fromEntries(Object.entries(value).map(([key, item]) => [key, stamp(item)]));
+    if ('interpretation' in out && 'preferences' in out || 'tree' in out && 'commands' in out || 'setup' in out && 'roles' in out) out.backend = 'claude';
+    return out;
+  };
+  let stamped = 0;
+  try {
+    for (const row of db.prepare('SELECT rowid, payload FROM events WHERE root IN (SELECT root FROM runs)').all() as { rowid: number; payload: string }[]) {
+      const next = JSON.stringify(stamp(JSON.parse(row.payload)));
+      if (next !== row.payload) { db.prepare('UPDATE events SET payload=? WHERE rowid=?').run(next, row.rowid); stamped++; }
+    }
+    for (const row of db.prepare('SELECT root, current FROM runs').all() as { root: string; current: string }[])
+      db.prepare('UPDATE runs SET current=? WHERE root=?').run(JSON.stringify(stamp(JSON.parse(row.current))), row.root);
+  } finally { db.close(); }
+  expect(stamped).toBeGreaterThan(0);
+  const location = { database: join(context.home, 'state.sqlite'), storeRoot: context.storeRoot, run };
+  const projection = get(await readProjection(get(await openJournal(location, 'read'))));
+  expect(projection.launch).toMatchObject({ backend: 'claude', setup: { backend: 'claude' } });
+  expect(projection.authority).toMatchObject({ backend: 'claude' });
+  const started = await invoke('start', run);
+  expect(started.exit, started.stderr).toBe(0);
+  const until = async (probe: () => Promise<boolean>) => { for (let waited = 0; !await probe(); waited += 50) {
+    if (waited > 90_000) throw new Error('timed out'); await new Promise(done => setTimeout(done, 50)); } };
+  await until(() => access(join(root, 'gate-reached')).then(() => true, () => false)); // the stored claude preferences were found for every role
+  const resumed = await invoke('resume', run); // the stored run resumes under its stored preferences and is still not refused
+  expect(resumed.exit, resumed.stderr).toBe(0);
+  expect((await invoke('status', run)).json()).not.toMatchObject({ status: 'refused' });
+  expect([0, 3]).toContain((await invoke('cancel', run)).exit);
+  let landed = await invoke('land', run);
+  await until(async () => (landed = await invoke('land', run)).exit === 0);
+  expect(await readFile(join(landed.json().delivery, 'project', route), 'utf8')).toBe('rewritten page\n');
 }, 26 * 60_000);
 
 // Syntax and config-role failures precede the record; project admission is decided later on the copy.
@@ -534,14 +576,18 @@ it('an output collision names the holder; reclaiming the refused run preserves t
 // Import failures occur before copy admission and still have a record owner.
 it('an importer failure is listed and publicly reclaimed', async () => {
   if (process.getuid?.() === 0) return;
-  await chmod(join(source, 'app', 'd', 'page.tsx'), 0);
+  const unreadable = ['app/d/page.tsx', 'other-unreadable'];
+  await writeFile(join(source, unreadable[1]), 'second unreadable entry');
+  for (const path of unreadable) await chmod(join(source, path), 0);
   try {
     const failed = await invoke('setup', join(root, 'brief.md'), '--config', join(root, 'config.json'));
-    expect(failed.exit, failed.stderr).toBe(3);
+    expect(failed.exit, failed.stderr).toBe(2);
+    expect(failed.json().kind).toBe('invalid');
+    for (const path of unreadable) expect(failed.json().detail).toContain(path);
     const run = failed.json().run;
     expect((await invoke('status', run)).json()).toMatchObject({ status: 'refused', run });
     await reclaimed(run);
-  } finally { await chmod(join(source, 'app', 'd', 'page.tsx'), 0o644); }
+  } finally { for (const path of unreadable) await chmod(join(source, path), 0o644); }
 }, 26 * 60_000);
 
 // A mistyped run id is an invalid operand before any recorded effect.
@@ -600,6 +646,74 @@ it('setup accepts an explicit opaque requester and discloses the execution bound
   expect(existsSync(marker), 'a later operation verifies before importing the pin').toBe(false);
   expect(get(await readEvents(journal, 0))).toEqual(before);
   await reclaimed(admitted.json().run);
+}, 120_000);
+
+// Setup binds the run to the one calling session the environment names (Claude Code or Codex); an explicit flag wins; two sessions bind neither.
+const both = { CLAUDE_CODE_SESSION_ID: 'sess-1', CODEX_SESSION_ID: 'thread-1' };
+it.each([
+  ['the Claude variable and no flag bind claude:<id>', { CLAUDE_CODE_SESSION_ID: 'sess-1' }, [], 'claude:sess-1'],
+  ['the Codex variable and no flag bind codex:<id>', { CODEX_SESSION_ID: 'thread-1' }, [], 'codex:thread-1'],
+  ['an explicit flag wins over the variable', { CLAUDE_CODE_SESSION_ID: 'sess-1' }, ['--requester', 'frontend:other'], 'frontend:other'],
+  ['an explicit flag wins over both variables', both, ['--requester', 'codex:thread-9'], 'codex:thread-9'],
+  ['both variables bind neither', both, [], undefined],
+  ['an invalid Claude value leaves the valid Codex one', { CLAUDE_CODE_SESSION_ID: 'bad id/with slash', CODEX_SESSION_ID: 'thread-1' }, [], 'codex:thread-1'],
+  ['no variable leaves the run unbound', {}, [], undefined],
+  ['an invalid variable leaves the run unbound', { CLAUDE_CODE_SESSION_ID: 'bad id/with slash' }, [], undefined],
+  ['an empty variable leaves the run unbound', { CODEX_SESSION_ID: '' }, [], undefined]
+])('setup requester from the environment: %s', async (_name, extra, flag, expected) => {
+  const stdout: Buffer[] = [], stderr: string[] = [];
+  const exit = await main(['setup', join(root, 'brief.md'), '--config', join(root, 'config.json'), ...flag],
+    { ...context, environment: { ...context.environment, ...extra }, stdout: async bytes => { stdout.push(Buffer.from(bytes)); }, stderr: async bytes => { stderr.push(Buffer.from(bytes)); } });
+  expect(exit).toBe(0);
+  const run = JSON.parse(Buffer.concat(stdout).toString()).run;
+  const status = (await invoke('status', run)).json();
+  expect(status.requester).toBe(expected);
+  expect(status.notification.session).toBe(expected === undefined ? 'unbound' : 'bound');
+  const lines = Buffer.concat(stderr).toString().split('\n').filter(line => line.includes('--requester'));
+  if (flag.length === 0 && Object.keys(extra).length === 2 && expected === undefined)
+    expect(lines).toEqual(['FlowCrew: not bound to a session (both CLAUDE_CODE_SESSION_ID and CODEX_SESSION_ID are set); to be told when the run ends, set it up with --requester claude:sess-1 (Claude Code) or --requester codex:thread-1 (Codex)']);
+  else expect(lines).toEqual([]);
+  await reclaimed(run);
+}, 120_000);
+
+// A fake `codex` on PATH: the sender must reach it from the environment of the start that launched it, and never more than once per run.
+// `ps` lists command lines on Linux and macOS alike; /proc exists only on Linux.
+const senders = (run: string) => execFileSync('ps', ['-A', '-ww', '-o', 'command='], { encoding: 'utf8' }).split('\n')
+  .filter(line => line.includes(`session-push notify ${run}`));
+it('start and every resume inside the bound Codex session share one sender; status and the monitor agree on its record after an interruption', async () => {
+  await controllerRuntime();
+  await cp(new URL('./fixtures/fake-codex.mjs', import.meta.url), join(bin, 'codex'));
+  await writeFile(join(bin, 'codex'), (await readFile(join(bin, 'codex'), 'utf8')).replace('#!/usr/bin/env node', `#!${process.execPath}`)); await chmod(join(bin, 'codex'), 0o755);
+  context = { ...context, environment: { ...context.environment, CODEX_SESSION_ID: 'thread-1', FAKE_CODEX_LOG: join(root, 'codex.log') } };
+  const setup = await invoke('setup', join(root, 'brief.md'), '--config', join(root, 'config.json'));
+  expect(setup.exit, setup.stderr).toBe(0);
+  const run = setup.json().run;
+  const start = await invoke('start', run); expect(start.exit, start.stderr).toBe(0);
+  const controller = start.json().operation.observation.owner;
+  try {
+    while (!existsSync(join(root, 'gate-reached')) || senders(run).length === 0) await new Promise(done => setTimeout(done, 20));
+    for (let again = 0; again < 2; again++) await invoke('resume', run); // Already running: each still launches a sender, which the lock turns away
+    await new Promise(done => setTimeout(done, 1500));
+    expect(senders(run)).toHaveLength(1);
+    // Record an outcome for the running state, then lose the controller: the observed state becomes interrupted and the outcome stays visible.
+    const directory = join(context.storeRoot, 'runs', run);
+    const published = JSON.parse(await readFile(join(directory, 'status.json'), 'utf8'));
+    const { recordDelivery } = await import('../../dist-rewrite/host/session-push.mjs');
+    recordDelivery(directory, published, { result: 'accepted', detail: 'accepted by Codex (not a read receipt)' });
+    process.kill(controller.pid, 'SIGKILL');
+    let cli: any;
+    do { await new Promise(done => setTimeout(done, 50)); cli = (await invoke('status', run)).json(); } while (cli.status !== 'interrupted' && !cli.interruption);
+    expect(cli.notification.delivery).toMatchObject({ result: 'accepted' });
+    const { startMonitor } = await import('../../dist-monitor/rewrite-monitor/server.js');
+    const server = await startMonitor({ storeRoots: [context.storeRoot], port: 0 });
+    try {
+      const html = await (await fetch(`http://127.0.0.1:${(server.address() as { port: number }).port}/`)).text();
+      expect(html).toContain('delivery accepted (running): accepted by Codex (not a read receipt)');
+    } finally { server.close(); }
+    expect(JSON.parse(await readFile(join(directory, 'status.json'), 'utf8')).notification.delivery).toBeUndefined();
+    while (senders(run).length) await new Promise(done => setTimeout(done, 50)); // an interrupted run ends its sender; a controller loss is never pushed
+    expect(existsSync(join(root, 'codex.log'))).toBe(false);
+  } finally { await invoke('cancel', run); await invoke('land', run); }
 }, 120_000);
 
 it('creation boundary reports prerequisites, uncertain INSERT and invocation-relative conflicts',async()=>{
@@ -740,7 +854,7 @@ it('the executable selects the setup installation before decoding or writing', a
 });
 
 
-it('a live historical controller without a lock refuses cancel and land before signalling', async () => {
+it('cancel is recorded and land refuses without signalling a historical controller that has no lock', async () => {
   const setup = await invoke('setup',join(root,'brief.md'),'--config',join(root,'config.json'));
   expect(setup.exit,setup.stderr).toBe(0);
   const run=setup.json().run, release=join(root,'legacy-release'), ready=join(root,'legacy-ready'), signalled=join(root,'legacy-signalled');
@@ -760,8 +874,13 @@ const timer=setInterval(()=>{if(fs.existsSync(process.argv[2]))clearInterval(tim
     get(await state.appendEvents(writer,null,[{type:'run_observed',observation:{unit,state:'active',owner,evidence:[],detail:'Historical activation'}}]));
     get(await state.release(claim));
     const history=get(await readEvents(journal,0));
-    for(const command of ['cancel','land']) {
-      const result=await invoke(command,run); expect(result.exit,result.stderr).toBe(1);
+    for(const [command,exit] of [['cancel',0],['land',1]] as const) {
+      const result=await invoke(command,run); expect(result.exit,result.stderr).toBe(exit);
+      if(command==='cancel'){
+        const operation=result.json();
+        expect(operation).toMatchObject({state:'acknowledged',intent:{kind:'cancel'}});
+        expect(get(await readProjection(journal)).intents).toContainEqual(operation.intent);
+      }
       expect(result.stderr+result.stdout.toString()).toContain('Controller has no closure lock');
       expect(await host.observeController(owner)).toBe('active');
       expect(get(await readEvents(journal,0)).slice(0,history.length)).toEqual(history);

@@ -1,6 +1,7 @@
 import type { DatabaseSync } from 'node:sqlite';
 import {identity, currentBoot, nativeTool, observeController} from './identity.mjs';
 export {identity, ownIdentity, nativeTool, observeStatus, observeController} from './identity.mjs';
+export {notify, pushes, withDelivery} from './session-push.mjs';
 export { ActivityWindow, sampleActivity, INACTIVITY_MESSAGE, authorActivity, quietObservation,
   type ExecutionActivity, type GuideDelivery, type GuideStatus } from './activity.js';
 import { isAbsolute, resolve } from 'node:path';

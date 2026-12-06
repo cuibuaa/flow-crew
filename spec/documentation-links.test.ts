@@ -43,7 +43,7 @@ function destinations(text: string): string[] {
 
 it('resolves relative links and heading anchors in README, guides, examples and skill sources', () => {
   const sources = [join(root, 'README.md'), ...markdownFiles(join(root, 'guide')),
-    ...markdownFiles(join(root, 'examples')), ...['ship', 'fc-status'].map(name => join(root, 'skills', `${name}.md`))];
+    ...markdownFiles(join(root, 'examples')), ...['fc-ship', 'fc-status'].map(name => join(root, 'skills', `${name}.md`))];
   expect(destinations(readFileSync(sources[0], 'utf8')).filter(href => href.includes('#')).length).toBeGreaterThan(0);
   const failures: string[] = [];
   for (const file of sources) for (const href of destinations(readFileSync(file, 'utf8'))) {

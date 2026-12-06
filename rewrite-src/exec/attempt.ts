@@ -68,7 +68,7 @@ export async function runAttempt(request: AttemptRequest, context: ExecutionCont
   if (!invoked.ok) return invoked;
   const reply = invoked.value;
   // Both real adapters publish this request-bound native carrier. A locator alone is insufficient.
-  for (const ref of [...reply.nativeCommands, ...reply.usage.raw]) {
+  for (const ref of reply.usage.raw) {
     const authenticated = await validateRecordRef(scope.journal, ref);
     if (!authenticated.ok) return authenticated;
   }
@@ -126,7 +126,7 @@ export async function runAttempt(request: AttemptRequest, context: ExecutionCont
       ...(input.value.reusedCommands.length ? {reusedCommands:input.value.reusedCommands} : {}),
       address: request.address, ending, answer, answerRef: reply.answerBytes,
       before: before.value, after: after.value, audit: audit.value, closure: reply.closure, usage: reply.usage,
-      evidence: [input.value.input, reply.raw, ...reply.nativeCommands, ...refusals], inputChars: input.value.chars,
+      evidence: [input.value.input, reply.raw, ...refusals], inputChars: input.value.chars,
       ...(reply.resetAt !== undefined ? { resetAt: reply.resetAt } : {}),
       ...(request.guidance ? { guidance: request.guidance.map(guide => guide.intent) } : {})
     }

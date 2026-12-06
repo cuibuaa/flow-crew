@@ -9,11 +9,15 @@ belong to [operations](operations.md).
 
 | Command | Behavior |
 |---|---|
-| `flowcrew setup <brief> [--project <dir>] [--backend codex\|claude] [--config <file>] [--requester <session>]` | Admit a run, pin its runtime and prepare its project copy; print `run` without launching work |
+| `flowcrew setup <brief> [--project <dir>] [--backend codex\|claude] [--config <file>] [--requester <session>]` | Admit a run, pin its runtime and prepare its project copy (bound to the calling Claude Code or Codex session unless `--requester` says otherwise); print `run` without launching work |
 | `flowcrew start <run-id>` | Launch exactly the record returned by setup; print `run` and `operation` |
 
 The project defaults to cwd. See [configuration](configuration.md) for configuration selection and backend/model/effort precedence.
-`--requester` is optional frontend identity, not a launch prerequisite.
+`--requester` is optional frontend identity, not a launch prerequisite. Without it, setup run inside Claude Code binds the
+run to the calling session as `claude:<id>` from `CLAUDE_CODE_SESSION_ID`, and inside Codex as `codex:<id>` from `CODEX_SESSION_ID`,
+when that value forms a valid requester; an explicit `--requester` always wins, with both variables present setup binds neither and
+prints a copyable `--requester` line for each, and with no usable variable the run is unbound
+([session binding](session-push.md#status-and-session-binding)).
 Brief input is a file path, not stdin. All options above belong to setup; start takes only
 the returned run id and never rereads the brief file.
 
@@ -72,6 +76,7 @@ mean the selected store has no recorded runs or its database is unavailable.
 | `status`, `currentStage`, `stopReason`, `attention` | Current availability, active stage and why operator attention is needed |
 | `journalStatus` | The committed workflow lifecycle, separate from current controller availability |
 | `focus` | The stage to look at, decided from journal facts: the running stage, the stage a parked run stopped at, or a stage needing correction; `null` when none. It can be set when `currentStage` is `null` |
+| optional `advisoryFindings` | The advisory findings of the final accepting review, each `{text, criterionIds}`: things to check before accepting. Only the review that decided the outcome counts, so a finding an earlier review made and the final one did not repeat is not listed. Absent when there are none. The monitor and the end-of-run message show the same list |
 | `gates` | Recorded gate verdicts: `stage`, `attempt`, `scope` (`delivery`), `outcome`, the answer reference, its journal `cursor` and the optional `result` label |
 | `backstop` | C2 rule, gate/failure suffixes, best pass count and continuation segment; optional v4 `pausedAt` retains the recorded backstop park time |
 | optional `checkpoints` (v4) | Count of safe saved checkpoint records and latest save time (`latestAt`); a run starts at count 0 with null time; projections older than this field omit it |
@@ -131,6 +136,7 @@ is open, including accounting-only attention; an open closure/claim obligation o
 non-final work is a refusal (1). Final entry returns the retained
 conclusion even with cleanup attention: completed work exits 0, failed or cancelled
 work exits 1. An unexpected exception during an operation is an unknown outcome (3); one that escapes the CLI entry exits 2. Repeated cancel of ended work,
-resume of active work, and successful reclaim reruns are idempotent successes.
+resume of active work, and successful reclaim reruns are idempotent successes. A recorded cancel
+returns exit 0 with closure or reconciliation details in its response. Status lists any open obligations.
 
 [Configuration](configuration.md#storage-and-runtime) owns storage defaults and overrides.

@@ -1,14 +1,14 @@
 import { putEvidence } from '../records/state.js';
 import type { Adapter, BackendReply, BackendRequest, Ending } from '../contract/runtime.js';
 import type { Result } from '../contract/brief.js';
-import { invokeBackend, observeActivity, completeBackend, type TransportContext } from './transport.js';
+import { invokeBackend, observeActivity, completeBackend, describedOnce, type TransportContext } from './transport.js';
 
 const object = (v: unknown): Record<string, unknown> => v !== null && typeof v === 'object' && !Array.isArray(v) ? v as Record<string, unknown> : {};
 // The saved native corpus establishes success envelopes only. No error-code vocabulary is verified.
 // Preserve unknown structured errors and park; protocol diagnostics never supply a retry classification.
 
 export const generationSchema = (schema: Readonly<Record<string, unknown>>) =>
-  Object.fromEntries(Object.entries(schema).filter(([key]) => key !== '$schema'));
+  describedOnce(Object.fromEntries(Object.entries(schema).filter(([key]) => key !== '$schema')));
 
 /** Translate one fresh Claude print stream; only structured_output is an answer. */
 export function createClaudeAdapter(context: TransportContext): Adapter {
@@ -21,7 +21,7 @@ export function createClaudeAdapter(context: TransportContext): Adapter {
       const generation = await putEvidence(context.journal, new TextEncoder().encode(JSON.stringify(wire)));
       if (!generation.ok) return generation;
       const settings = request.preferences;
-      const commandEvents: string[] = [], tools = new Map<string, string>();
+      const tools = new Map<string, string>();
       let answer: unknown, ended = false;
       let activeSession: Parameters<NonNullable<import('../host/process.js').InvocationIO['onReady']>>[0] | undefined;
       let terminal: { ending: Ending } = { ending: 'provider_unknown' };
@@ -45,8 +45,6 @@ export function createClaudeAdapter(context: TransportContext): Adapter {
           const root = !event.parent_tool_use_id;
           const message = object(event.message);
           const blocks = Array.isArray(message.content) ? message.content.map(object) : [];
-          if (root && (event.type === 'assistant' && blocks.some(block => block.type === 'tool_use' && block.name === 'Bash')
-            || event.type === 'user' && blocks.some(block => block.type === 'tool_result'))) commandEvents.push(JSON.stringify(event));
           for (const block of blocks) {
             if (event.type === 'assistant' && block.type === 'tool_use') {
               const tool = typeof block.name === 'string' ? block.name : 'tool';
@@ -74,7 +72,7 @@ export function createClaudeAdapter(context: TransportContext): Adapter {
       if (ending === 'delivered' && (answer === undefined || native.value.malformed)) ending = 'invalid_answer';
       // The host closed the owner after the terminal result without awaiting an exit: no exit status exists to contradict it.
       if (process.exit !== 0 && !process.closedAtTerminal && ending === 'delivered') ending = 'provider_unknown';
-      return completeBackend(request, context, native.value, schema.value, generation.value, commandEvents,
+      return completeBackend(request, context, native.value, schema.value, generation.value,
         answer === undefined ? undefined : JSON.stringify(answer), ending);
     }
   };

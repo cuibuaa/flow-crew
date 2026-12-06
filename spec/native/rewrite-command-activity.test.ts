@@ -199,7 +199,7 @@ it('a command past its declared limit keeps running and is the run\'s attention;
     expect(status().attention).toBeNull();          // the attention goes with the command
     expect((await f.projection()).commands).toHaveLength(1);
   } finally { abort.abort(); await running; await f.close(); }
-}, 30_000);
+});
 // A limit nobody can hear is not a backstop: when the fact cannot be written the command is stopped and the run fails; it is never silent.
 it('a limit that cannot be recorded stops the command and fails the run with the reason', async () => {
   const t = await limited(300, async () => ({ ok: false, kind: 'unavailable', detail: 'journal write refused' }), 'setTimeout(()=>{},2000)');
@@ -209,4 +209,4 @@ it('a limit that cannot be recorded stops the command and fails the run with the
     expect((await t.f.projection()).commands).toHaveLength(0);
     expect(get(await readEvents(t.f.journal, 0)).some(event => event.payload.type === 'command_limit')).toBe(false);
   } finally { t.abort.abort(); await t.running; await t.f.close(); }
-}, 30_000);
+});
