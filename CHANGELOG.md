@@ -10,78 +10,39 @@ retained as reported release history, not current guarantees or benchmark eviden
 
 ## [Unreleased]
 
-### Changed
-
-- Checkpoints use the setup index, project `.gitignore` rules and declared paths. Restore keeps the working copy's Git history and ignored files outside the declared paths. Declare ignored inputs, outputs, command dependencies or empty directories when they need checkpoint coverage. Setup reports unreadable entries as invalid input using the copier's diagnostics.
-- Land can reclaim ended runs with missing outputs. `manifest.json` marks each missing output with `absent: true` before reclaim. Publication still requires the declared outputs. Cancel exits 0 once the journal records it and reports any remaining closure work after the existing wait.
-- Provider tool events are available in the process receipt's raw stdout. Tools that read individual `nativeCommands` evidence refs should read that stream instead.
-- Before upgrading, use the original runtime to finish any run that still needs a legacy backstop reconstructed or has an older delivery published without a journal record. Already recorded deliveries remain readable. See the [record formats and checks](docs/subtraction-report.md#stored-records-before-upgrading).
-
-- Each role now runs on its own configured backend. A runtime configuration can name Codex for the work and Claude for the
-  review (or the other way round), each with that backend's own default model and effort; before, such a configuration was
-  refused when the second role first ran. `setup --backend` still replaces every role's backend, and runs prepared by earlier
-  versions start, resume and land as before.
-
-### Added
-
-- When the independent review accepts a run but lists advisory findings, `flowcrew status <run-id>`, the monitor and the message
-  to the session that launched the run now show them as one list to check before accepting, each with the criteria it names.
-  Only the review that decided the outcome counts: a finding an earlier review made and the final one dropped is not shown, and
-  a run with none shows no list. The list is an added field in the published status; nothing else about status changes.
-- A user default runtime configuration. `flowcrew setup` without `--config` now uses `$XDG_CONFIG_HOME/flowcrew/runtime.json`
-  (`~/.config/flowcrew/runtime.json` when `XDG_CONFIG_HOME` is unset or empty) when that file exists, otherwise the installed
-  default as before. FlowCrew never creates the file, `--config` still wins, an invalid user file is refused by name, and
-  setup's output now names the configuration file it used.
-- The run progress line is back. 0.12.0 dropped the 0.11 progress line from the Claude status line and the task list without
-  saying so. Each active run now shows `<run> · elapsed <t> · <stage>` again, computed by the existing session hook. The 0.11
-  remaining-time estimate and bar are not restored: replayed over a store of completed runs, medians of earlier stage durations
-  missed the real remainder by a median of 81%, because repair rounds and waiting make runs much longer than one pass. The
-  task-list entry is now plain words (state, stage, attempt, elapsed, usage when known, "gate rejections in a row n/3" when nonzero);
-  the journal cursor, `statusSince`, snapshot publication time, raw millisecond counters and provider tool events are gone from it.
-  `status.json`, the CLI and exit codes are unchanged.
-- One session-notification interface for every frontend, with Codex as a second transport. A run bound to `codex:<session id>`
-  now gets the notifications the Claude hook reports (a terminal or attention state, a quiet notice, a command past its limit)
-  through `codex queue`, sent by one per-run sender (`flowcrew session-push notify <run-id>`, internal) that `start` and
-  `resume` launch from the bound session's own environment. The message is information only. Nothing is pushed for a controller
-  crash or interruption, a host restart, a cancel or a setup refusal.
-- Delivery outcomes are recorded in `runs/<run-id>/session-push/` for every frontend, in one format, and shown by
-  `flowcrew status` and the monitor in `notification.delivery` with one set of values: `accepted`, `failed` (with the reason),
-  `timeout`, `unconfirmed`. The Claude hook records `accepted` when it claims a report. `status.json` is unchanged and stays
-  readable by earlier hooks; `land` keeps the records.
-  Migration: none required. Codex runs must be set up, started and resumed outside the Codex sandbox. A message queued in about
-  the first minute after a Codex window closes is run unattended with that session's permissions, which is why it is information
-  only. Monitor tooltips now show the outcome instead of "delivery unobserved" for bound runs that have one.
-
-### Fixed
-
-- A run could pause when its source repository was committed to or merged into while the run was working. The run's copy of the
-  repository shared its object files with the source, so Git refreshing one in the source looked like a change inside the run. Each
-  run now gets its own copy of the objects. This uses about the size of the repository's object store in extra disk per run.
-
-### Changed
-
-- The `ship` skill is now `fc-ship`: `/fc-ship` in Claude Code and `$fc-ship` in Codex, matching `fc-status`. Claude Code 2.1.330 and later has its own `/ship` and reserves the names `ship`, `ship-local` and `steward`, so FlowCrew's skill no longer loaded under its old name. The skill itself works as before, and `flowcrew ship-preflight` and `flowcrew ship-setup` keep their names. Migration: run `skills/install.sh` again and restart Claude Code. The installer does not remove an old `ship` copy in `~/.claude/skills` or `~/.agents/skills`; it prints the path of any `ship` entry it finds, and if FlowCrew installed that one you can delete it yourself.
-- The work role's text is shorter: the persona, the stage outcome and the condensed Ponytail rules, without the lines that restate what the brief, the engine or the model already provides.
-- The gate role's text is shortened to the persona and what the model cannot know, and the gate's answer schema, repair's instruction and the engine's own prose in the review and repair input are shorter to match; each schema field is described once. In the evaluation the shortened text made no measurable change in wrong rejections of correct code and cut review cost by about 29%. A gate's failing criterion or blocking finding no longer carries `briefQuote`, and the optional `commandEvidence` finding field is gone from the answer schema: new answers that carry either are refused at receipt, while stored answers that carry them stay readable and keep routing.
-- `flowcrew setup` run inside Codex now binds `codex:<CODEX_SESSION_ID>` when `--requester` is not given, as it does for Claude
-  Code. When both `CLAUDE_CODE_SESSION_ID` and `CODEX_SESSION_ID` are set, setup binds neither and prints one stderr line with a
-  copyable `--requester` for each. Migration: runs set up inside Codex are now bound by default; keep one unbound with
-  `env -u CODEX_SESSION_ID flowcrew setup …`.
-
-- `flowcrew setup` now binds the run to the calling Claude Code session when `--requester` is not given and the
-  environment carries a valid `CLAUDE_CODE_SESSION_ID`: the run records `claude:<session id>`, so the session hook
-  shows, tracks and wakes for it. An explicit `--requester` always wins; without the variable (or with a value that
-  cannot form a requester) the run stays unbound, as before.
-  Migration: runs set up inside Claude Code are now bound by default. To bind a run to another identity, pass an
-  explicit `--requester`; to keep it unbound, run setup without the variable (for example
-  `env -u CLAUDE_CODE_SESSION_ID flowcrew setup …`). After `--continue` or `--resume`, pass
-  `--requester claude:<session id>` explicitly, because the hook may see a different id than the setup subprocess.
-- Repair now receives only the latest rejection's blocking findings, every criterion's status and evidence, and the path of that review's files; no advisories, no overall reason. It reads the rejection from the invocation that delivered the answer.
-- A gate that reviews again also receives the change since the tree it last reviewed and its earlier blocking findings as claims to recheck.
+## [0.12.3] - 2026-12-06
 
 ### Upgrade notes
 
-- A `rejected_repairable` gate answer must now list at least one `criterion_unmet` or `regression` finding; otherwise it is refused at receipt and the gate answers again. Runs already settled are not re-parsed. Fixtures or tools that produce repairable rejections with empty findings must add a blocking finding. The answer's JSON schema is unchanged.
+Read these before upgrading; each item is a change that can break an existing setup, script or run.
+
+- **The skill is now `fc-ship`.** Use `/fc-ship` in Claude Code and `$fc-ship` in Codex, matching `fc-status`. Claude Code 2.1.330 and later has its own `/ship` and reserves the names `ship`, `ship-local` and `steward`, so FlowCrew's skill no longer loaded under its old name. Run `skills/install.sh` again and restart Claude Code. The installer deletes no old `ship` copy in `~/.claude/skills` or `~/.agents/skills`; it prints the path of any `ship` entry it finds, and if FlowCrew installed that one you can delete it yourself. The skill itself works as before, and `flowcrew ship-preflight` and `flowcrew ship-setup` keep their names.
+- **Each role runs on its own backend.** A runtime configuration can name Codex for `work` and Claude for `gate` (or the other way round), each with that backend's own default model and effort; before, such a configuration was refused when the second role first ran. Without `--backend`, setup keeps each role's configured backend, so a configuration that mixed backends now runs as written. `setup --backend codex|claude` still replaces every role's backend. A model named in a role goes to that role's backend unchanged. Runs prepared by earlier versions start, resume and land as before.
+- **Checkpoints cover fewer files.** A checkpoint holds the files tracked at setup, new files the project's `.gitignore` does not exclude, and the declared inputs, outputs and command dependencies. Ignored files outside the declared paths and the copy's root `.git` are no longer included, and restore leaves them in place. Directories that no declared path names and that hold nothing selected, such as undeclared empty ones, are not restored. If your task relies on an ignored input, an ignored output, a command dependency or an empty directory surviving a restore, declare it in the brief. Setup now reports an unreadable source entry as invalid input, naming the paths.
+- **Land records absent outputs.** Land can now reclaim an ended run whose declared output was never produced. `manifest.json` marks each such output with `absent: true` before reclaim; publication still requires the declared outputs. Tools that read the manifest must accept entries with no archived bytes.
+- **Cancel acknowledges from the journal.** Cancel exits 0 once the journal records the cancellation, and reports any remaining closure work after the existing wait. Scripts that read a non-zero exit as "not cancelled" should read the closure details in the response and the open obligations in `flowcrew status`.
+- **Stored records from older runtimes that are no longer read.** Before upgrading, use the original runtime to finish (or cancel and land) any run that still needs a legacy backstop reconstructed, and any run whose delivery an older runtime published without a journal record. Deliveries already recorded in the journal remain readable. Provider tool events are now kept once, in the process receipt's raw stdout; tools that read individual `nativeCommands` evidence refs should read that stream instead. See [stored records before upgrading](guide/operations.md#stored-records-before-upgrading).
+- **The gate's answer changed.** A `rejected_repairable` answer must list at least one `criterion_unmet` or `regression` finding; otherwise it is refused at receipt and the gate answers again. Runs already settled are not re-parsed. Fixtures or tools that produce repairable rejections with empty findings must add a blocking finding. A failing criterion or blocking finding no longer carries `briefQuote`, and the optional `commandEvidence` finding field is gone from the answer schema: new answers that carry either are refused at receipt, while stored answers that carry them stay readable and keep routing. The gate role text, the answer-schema descriptions, repair's instruction and the engine's prose in the review and repair input are shorter; in the evaluation this made no measurable change in wrong rejections of correct code and cut review cost by about 29%.
+- **Setup binds the calling session by default.** Run inside Claude Code, `flowcrew setup` records `claude:<session id>` from `CLAUDE_CODE_SESSION_ID`; run inside Codex, it records `codex:<session id>` from `CODEX_SESSION_ID`, so the session hook shows, tracks and wakes for the run. An explicit `--requester` always wins. When both variables are set, setup binds neither and prints one stderr line with a copyable `--requester` for each. To keep a run unbound, run `env -u CLAUDE_CODE_SESSION_ID -u CODEX_SESSION_ID flowcrew setup …`. After `--continue` or `--resume`, pass `--requester claude:<session id>` explicitly, because the hook may see a different id than the setup subprocess.
+- **Codex notifications need an unsandboxed shell.** Codex runs must be set up, started and resumed outside the Codex sandbox. A message queued in about the first minute after a Codex window closes is run unattended with that session's permissions, which is why it is information only.
+
+### Added
+
+- A user default runtime configuration. `flowcrew setup` without `--config` now uses `$XDG_CONFIG_HOME/flowcrew/runtime.json` (`~/.config/flowcrew/runtime.json` when `XDG_CONFIG_HOME` is unset or empty) when that file exists, otherwise the installed default as before. FlowCrew never creates the file, `--config` still wins, an invalid user file is refused by name, and setup's output names the configuration file it used.
+- When the independent review accepts a run but lists advisory findings, `flowcrew status <run-id>`, the monitor and the message to the launching session show them as one "To check before accepting" list, each with the criteria it names. Only the review that decided the outcome counts, and a run with none shows no list. The list is an added `advisoryFindings` field in the published status; nothing else about status changes.
+- One session-notification interface for every frontend, with Codex as a second transport. A run bound to `codex:<session id>` gets the notifications the Claude hook reports (a terminal or attention state, a quiet notice, a command past its limit) through `codex queue`, sent by one per-run sender (`flowcrew session-push notify <run-id>`, internal) that `start` and `resume` launch from the bound session's own environment. Nothing is pushed for a controller crash or interruption, a host restart, a cancel or a setup refusal.
+- Delivery outcomes are recorded in `runs/<run-id>/session-push/` for every frontend, in one format, and shown by `flowcrew status` and the monitor in `notification.delivery` with one set of values: `accepted`, `failed` (with the reason), `timeout`, `unconfirmed`. `status.json` is unchanged and stays readable by earlier hooks; `land` keeps the records. Monitor tooltips show the outcome instead of "delivery unobserved" for bound runs that have one.
+- The run progress line is back. 0.12.0 dropped the 0.11 progress line from the Claude status line and the task list without saying so. Each active run now shows `<run> · elapsed <t> · <stage>` again. The 0.11 remaining-time estimate and bar are not restored: replayed over a store of completed runs, medians of earlier stage durations missed the real remainder by a median of 81%, because repair rounds and waiting make runs much longer than one pass. The task-list entry is plain words (state, stage, attempt, elapsed, usage when known, "gate rejections in a row n/3" when nonzero); the journal cursor, `statusSince`, snapshot publication time, raw millisecond counters and provider tool events are gone from it. `status.json`, the CLI and exit codes are unchanged.
+
+### Changed
+
+- Repair now receives only the latest rejection's blocking findings, every criterion's status and evidence, and the path of that review's files; no advisories and no overall reason. A gate that reviews again also receives the change since the tree it last reviewed and its earlier blocking findings as claims to recheck.
+- The work role's text is shorter: the persona, the stage outcome and the condensed Ponytail rules, without the lines that restate what the brief, the engine or the model already provides.
+- The installer's restart reminder for Claude Code is now its last line.
+
+### Fixed
+
+- A run could pause when its source repository was committed to or merged into while the run was working. The run's copy of the repository shared its object files with the source, so Git refreshing one in the source looked like a change inside the run. Each run now gets its own copy of the objects, which uses about the size of the repository's object store in extra disk per run.
 
 ## [0.12.2] - 2026-11-30
 
