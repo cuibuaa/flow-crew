@@ -1,7 +1,7 @@
 # Examples
 
-For brief authors checking the current grammar without a model. Build the
-[local CLI](../guide/getting-started.md#install-in-a-development-checkout) first.
+For brief authors checking the current grammar without a model. Install the
+[CLI](../guide/getting-started.md#install) first.
 
 ## Check a brief
 

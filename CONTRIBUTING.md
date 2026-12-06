@@ -10,13 +10,20 @@ boundaries; [agent protocol](guide/agent-protocol.md) describes submitted result
 ## Build and validate
 
 Node.js 22.22.2 or newer, Git, Python 3 and rsync are required (`engines` in
-[package.json](package.json); the system rsync on macOS is enough). In a development checkout,
-install the lockfile dependencies, then build:
+[package.json](package.json); the system rsync on macOS is enough). A source install starts
+with a fresh checkout.
 
 ```bash
+git clone https://github.com/cuibuaa/flow-crew.git
+cd flow-crew
 npm ci --ignore-scripts
 npm run build
+npm link
+./skills/install.sh
 ```
+
+Check `which flowcrew` to confirm which checkout is on PATH. `npm unlink -g flowcrew` removes
+the command link.
 
 The build compiles `rewrite-src/` to `dist-rewrite/`, `rewrite-monitor/` to `dist-monitor/` and
 bundles the session hook. Tests need that output: the test runner's global setup stops with
@@ -100,8 +107,9 @@ annotated tag and creates the latest GitHub release from that changelog section.
 
 Add meaningful regression coverage for observable behavior changes. For documentation changes,
 check every statement against the code, check the command syntax, and run
-`npm run test:portable`: it resolves relative links and heading anchors in the README, guides,
-examples and skill sources, and checks the README badge and changelog against `package.json`.
+`npm run test:portable`: it resolves repository links and heading anchors in the README, guides,
+examples and skill sources, and checks the README's npm badge and the dated changelog section
+against `package.json`.
 Do not weaken a test to obtain a green result. For a dashboard change, open the page
 (`flowcrew monitor`) in a browser with realistic run data and assess labels, duplication,
 readability and the primary reading flow; the tests check the rendered text, not whether the

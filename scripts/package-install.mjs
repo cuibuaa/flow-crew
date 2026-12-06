@@ -71,6 +71,7 @@ try {
     }
   }
   assert(!paths.some(path => /^(src|ui)\//.test(path)), 'retired engine must not ship');
+  assert(!paths.some(path => /\.d\.(?:ts|mts)$/.test(path)), 'TypeScript declarations must not ship');
   const closure = [];
   for (const file of packed.files) {
     const expected = hash(await fs.readFile(join(producer, file.path)));
@@ -107,7 +108,7 @@ const invoke = (args, expected=0, env={}, executable=entry) => {
 };
 const waitFor=async(probe,label)=>{const started=performance.now();for(;;){if(await probe())return;
  assert(performance.now()-started<26*60_000,label+' exceeds existing test timeout');await new Promise(resolve=>setTimeout(resolve,10));}};
-const help=invoke(['--help']).stdout;
+const help=invoke([]).stdout;
 assert(help.includes('flowcrew'));
 const preparedResult=invoke(['setup',brief]);const prepared=JSON.parse(preparedResult.stdout);
 assert(prepared.executionBoundary);assert(prepared.run.startsWith('run_'));

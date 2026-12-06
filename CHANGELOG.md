@@ -10,6 +10,11 @@ retained as reported release history, not current guarantees or benchmark eviden
 
 ## [Unreleased]
 
+### Changed
+
+- **Install from npm.** The README and getting started install with `npm install -g flowcrew` and the packaged `skills/install.sh`; the from-source steps moved to CONTRIBUTING. The README version badge reads the published npm version, so `release.sh prepare` no longer edits the README, and README images and document links are absolute GitHub URLs so they render on the npm page.
+- **The package no longer ships declaration files.** `.d.ts` and `.d.mts` files are excluded from the published package; the package check fails if one is included.
+
 ## [0.12.3] - 2026-12-06
 
 ### Upgrade notes

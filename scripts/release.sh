@@ -24,7 +24,7 @@ USAGE
 die() { echo "release: $*" >&2; exit 1; }
 
 # Pure metadata operation: notes reads a changelog on stdin; prepare edits
-# only the three version-bearing files after validating CHANGELOG.md.
+# only the two version-bearing files after validating CHANGELOG.md.
 release_metadata() {
   node - "$@" <<'NODE'
 const fs = require('node:fs');
@@ -43,16 +43,8 @@ if (mode !== 'prepare') throw new Error('Unknown metadata operation');
 const manifest = JSON.parse(fs.readFileSync('package.json', 'utf8'));
 const lock = JSON.parse(fs.readFileSync('package-lock.json', 'utf8'));
 manifest.version = lock.version = lock.packages[''].version = version;
-const readme = fs.readFileSync('README.md', 'utf8');
-const badge = /badge\/release-v[^"\s]+-2563eb\.svg/g;
-const alt = /alt="FlowCrew v[^"\s]+"/g;
-if ([...readme.matchAll(badge)].length !== 1 || [...readme.matchAll(alt)].length !== 1) {
-  throw new Error('Require one README release badge and alt text');
-}
 fs.writeFileSync('package.json', JSON.stringify(manifest, null, 2) + '\n');
 fs.writeFileSync('package-lock.json', JSON.stringify(lock, null, 2) + '\n');
-fs.writeFileSync('README.md', readme.replace(badge, `badge/release-v${version}-2563eb.svg`)
-  .replace(alt, `alt="FlowCrew v${version}"`));
 NODE
 } 3<&0
 
@@ -78,7 +70,7 @@ PUBLICATION
 
 prepare() {
   release_metadata prepare "$version"
-  local files=(CHANGELOG.md README.md package.json package-lock.json) file
+  local files=(CHANGELOG.md package.json package-lock.json) file
   for file in "${files[@]}"; do
     git diff HEAD --quiet -- "$file" && die "$file must change for the release commit"
   done

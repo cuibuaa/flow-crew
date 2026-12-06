@@ -2,23 +2,19 @@
 
 For new users installing FlowCrew and preparing a run before live work.
 
-## Install in a development checkout
+## Install
 
 Use Node.js 22.22.2 or newer, Git, Python 3 and rsync. The system rsync on macOS
 is supported; GNU rsync is not required.
 Read [platform boundaries](operations.md#platform-boundaries) for macOS, Ubuntu and containers.
 
 ```bash
-git clone https://github.com/cuibuaa/flow-crew.git
-cd flow-crew
-npm ci --ignore-scripts
-npm run build
-npm link
-flowcrew --help
+npm install -g flowcrew
+bash "$(npm root -g)/flowcrew/skills/install.sh"
 ```
 
-The build produces the CLI, monitor and standalone session hook. Check `which flowcrew`
-to confirm the checkout selected. `npm unlink -g flowcrew` removes the command link.
+Install globally because the installer writes absolute hook paths into the agent's settings,
+and those hooks silently break when a temporary `npx` cache path disappears.
 
 ## Prepare a run
 
@@ -73,11 +69,7 @@ storage locations and overrides.
 
 ## Coding-agent skills
 
-```bash
-./skills/install.sh
-```
-
-Selectors are `--claude`, `--codex`, `--global` and `--project`; default scope is global
+The installer accepts `--claude`, `--codex`, `--global` and `--project`. The default scope is global
 and absent agent executables are skipped. `--uninstall` reverses the install (changed skill
 files are preserved) and `-h`/`--help` prints usage. Claude skills go under `.claude/skills`,
 Codex skills under `.agents/skills`. Each has `SKILL.md` and linked guide files copied

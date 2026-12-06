@@ -3,6 +3,17 @@ import { dirname, extname, join, relative, resolve, sep } from 'node:path';
 import { describe, expect, it } from 'vitest';
 
 const root = resolve(import.meta.dirname, '..');
+const manifest = JSON.parse(readFileSync(join(root, 'package.json'), 'utf8')) as {
+  name: string;
+  version: string;
+  repository: { url: string };
+};
+const repository = manifest.repository.url.replace(/^git\+|\.git$/g, '');
+const mainPrefixes = [
+  `${repository}/blob/main/`,
+  `${repository.replace('github.com/', 'raw.githubusercontent.com/')}/main/`,
+];
+
 function markdownFiles(directory: string): string[] {
   return readdirSync(directory, { withFileTypes: true }).flatMap(entry => {
     const path = join(directory, entry.name);
@@ -41,15 +52,16 @@ function destinations(text: string): string[] {
   ];
 }
 
-it('resolves relative links and heading anchors in README, guides, examples and skill sources', () => {
+it('resolves repository links and heading anchors in README, guides, examples and skill sources', () => {
   const sources = [join(root, 'README.md'), ...markdownFiles(join(root, 'guide')),
     ...markdownFiles(join(root, 'examples')), ...['fc-ship', 'fc-status'].map(name => join(root, 'skills', `${name}.md`))];
   expect(destinations(readFileSync(sources[0], 'utf8')).filter(href => href.includes('#')).length).toBeGreaterThan(0);
   const failures: string[] = [];
   for (const file of sources) for (const href of destinations(readFileSync(file, 'utf8'))) {
-    if (/^(?:[a-z][a-z\d+.-]*:|\/\/)/i.test(href)) continue;
-    const [path, fragment] = href.split('#');
-    const target = path ? resolve(dirname(file), decodeURIComponent(path)) : file;
+    const mainPrefix = mainPrefixes.find(prefix => href.startsWith(prefix));
+    if (!mainPrefix && /^(?:[a-z][a-z\d+.-]*:|\/\/)/i.test(href)) continue;
+    const [path, fragment] = (mainPrefix ? href.slice(mainPrefix.length) : href).split('#');
+    const target = path ? resolve(mainPrefix ? root : dirname(file), decodeURIComponent(path)) : file;
     const label = `${relative(root, file)}: ${href}`;
     if (!target.startsWith(root + sep) || !existsSync(target)) failures.push(label + ' (missing or outside repository)');
     else if (fragment && (!statSync(target).isFile() || !anchors(readFileSync(target, 'utf8')).has(decodeURIComponent(fragment))))
@@ -59,24 +71,14 @@ it('resolves relative links and heading anchors in README, guides, examples and 
 });
 
 describe('release metadata cannot drift', () => {
-  // The README badge and package.json are two statements of the same fact, and
-  // nothing previously reconciled them: v0.5.0 shipped with the badge already
-  // one release stale. A version bump that forgets the badge now fails here
-  // rather than being noticed by a reader months later.
-  it('states the same version in package.json, the README badge, and its alt text', () => {
-    const version = JSON.parse(
-      readFileSync(join(root, 'package.json'), 'utf-8'),
-    ).version as string;
+  it('reads the README version badge from the published npm package', () => {
     const readme = readFileSync(join(root, 'README.md'), 'utf-8');
 
-    expect(readme).toContain(`badge/release-v${version}-`);
-    expect(readme).toContain(`alt="FlowCrew v${version}"`);
+    expect(destinations(readme).map(href => href.split('?')[0])).toContain(`https://img.shields.io/npm/v/${manifest.name}`);
   });
 
   it('has a dated changelog section for the version being shipped', () => {
-    const version = JSON.parse(
-      readFileSync(join(root, 'package.json'), 'utf-8'),
-    ).version as string;
+    const { version } = manifest;
     const changelog = readFileSync(join(root, 'CHANGELOG.md'), 'utf-8');
 
     expect(changelog).toMatch(
