@@ -39,8 +39,8 @@ async function sequence<T>(scenario: Scenario, inspect: (ctx: { f: Awaited<Retur
   try {
     await writeFile(join(f.project, 'source.txt'), 'original\n');
     await f.admit();
-    await mkdir(join(f.configRoot, 'roles'), { recursive: true });
-    for (const role of ['work', 'gate']) await writeFile(join(f.configRoot, 'roles', role + '.md'), 'Role ' + role);
+    await mkdir(join(f.configRoot, 'template'), { recursive: true });
+    for (const role of ['work', 'gate']) await writeFile(join(f.configRoot, 'template', role + '.md'), 'Role ' + role);
     const scope = { ...f.scope, authority: { ...f.scope.authority, preferences: [{ role: 'author', backend: 'codex' as const,
       settings: { model: 'fixture', effort: 'fixture', source: { model: 'role' as const, effort: 'role' as const } } }] } };
     const proc = runServices(f).process(f.execution);

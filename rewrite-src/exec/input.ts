@@ -36,9 +36,6 @@ function fenced(text: string): string {
 const word = (value: string) => /^[\w@%+=:,./-]+$/.test(value) ? value : JSON.stringify(value);
 const list = <T>(values: readonly T[], line: (value: T) => string) => values.map(value => `- ${line(value)}`).join('\n');
 
-/** The instruction an invocation receives: the shipped role text, then the role's own prompt, each trimmed and an empty one left out. */
-export const roleInstruction = (shipped: string, prompt: string): string => [shipped, prompt].map(text => text.trim()).filter(Boolean).join('\n\n');
-
 /** Compose the invocation's input. Machine records (hashes, refs, ids, receipts) stay in the records; the model gets prose, paths and files. */
 export async function composeInput(request: AttemptRequest, schema: AnswerSchema, scope: ContentScope,
   configRoot: string, tree: Hash): Promise<Result<ComposedInput>> {
@@ -77,7 +74,7 @@ export async function composeInput(request: AttemptRequest, schema: AnswerSchema
       if (!bytes.ok) throw new Error(bytes.detail);
       return decode(bytes.value);
     };
-    const instruction = roleInstruction(readPinned(config, resolve(config, 'roles', `${stage.purpose}.md`)), request.role.prompt);
+    const instruction = readPinned(config, resolve(config, 'template', `${stage.purpose}.md`)).trim();
     const guides: string[] = [];
     for (const guide of guidance ?? []) guides.push(await read(guide.intervention.content));
     const projection = await readProjection(scope.journal);
@@ -91,7 +88,8 @@ export async function composeInput(request: AttemptRequest, schema: AnswerSchema
     const body = declared.body;
     sections.push((declared.title ? `# ${declared.title}\n\n` : '') + body + (body.endsWith('\n') ? '' : '\n'));
     add('Criteria', list(declared.criteria, item => `${item.id}: ${item.text}`));
-    if (declared.results.length) add('Results', list(declared.results, item => `${item.id}: ${item.text}`));
+    if (declared.results.length) add('Results', list(declared.results, item => `${item.id}: ${item.text}`
+      + (item.continue ? ' (acceptance starts another work round)' : '')));
     if (declared.inputs.length) add('Declared inputs', list(declared.inputs, item => `${item.path} (${item.kind}${item.frozen ? ', frozen' : ''})`));
     if (declared.outputs.length) add('Declared outputs', list(declared.outputs, item => `${item.path} (${item.kind}, ${item.existing})`));
     if (declared.commands.length) add('Declared commands', list(declared.commands, item => `${item.id}${item.required ? ' (required)' : ''}: `
@@ -106,18 +104,41 @@ export async function composeInput(request: AttemptRequest, schema: AnswerSchema
     // Command results, as files the model can open.
     const { commands, reusedCommands } = request.commandReview ?? {
       commands: currentCommandReceipts(state.commands, stage, request.brief), reusedCommands: [] as CommandReuse[] };
-    if (commands.length) {
+    const commandLogs = async (receipts: readonly CommandReceipt[], directory: string, reuseEvidence: readonly CommandReuse[] = []) => {
+      if (!receipts.length) return '';
       const lines: string[] = [];
-      await mkdir(resolve(workspace, 'commands'));
-      for (const receipt of new Map(commands.map(item => [item.command, item])).values()) {
-        const path = resolve(workspace, 'commands', `${receipt.command}.log`);
+      await mkdir(directory);
+      for (const receipt of new Map(receipts.map(item => [item.command, item])).values()) {
+        const path = resolve(directory, `${receipt.command}.log`);
         await writeFile(path, `exit: ${exitText(receipt)}\n--- stdout ---\n${await read(receipt.stdout)}\n--- stderr ---\n${await read(receipt.stderr)}\n`,
           { flag: 'wx' });
-        const reuse = reusedCommands.find(item => item.receipt.command === receipt.command);
+        const reuse = reuseEvidence.find(item => item.receipt.command === receipt.command);
         const earlier = reuse && commandEvidenceLabel(reuse, address).reused ? ` (result of an earlier stage, ${reuse.source.stage})` : '';
         lines.push(`${receipt.command}: ${exitText(receipt)}, log ${path}${earlier}`);
       }
-      add('Command results', list(lines, line => line));
+      return list(lines, line => line);
+    };
+    if (commands.length) add('Command results', await commandLogs(commands, resolve(workspace, 'commands'), reusedCommands));
+
+    let boundary = 0;
+    if (stage.purpose === 'work' && state.accepted) {
+      const required = new Set(declared.commands.filter(item => item.required).map(item => item.id));
+      let round = 0;
+      for (const output of state.outputs) {
+        if (!output.continuedFrom) continue;
+        const checkpoint = state.checkpoints.find(item => item.id === output.continuedFrom);
+        const index = state.attempts.findIndex(item => isDeepStrictEqual(item.address, checkpoint?.address));
+        const gate = state.attempts[index];
+        if (index < boundary || gate?.answer?.kind !== 'gate') throw Error('Accepted round is missing its gate receipt');
+        const reports = [];
+        for (const author of state.attempts.slice(boundary, index)) {
+          if (delivered(author) && author.answer?.kind === 'work' && author.answerRef) reports.push(fenced(await read(author.answerRef)));
+        }
+        const receipts = (gate.reusedCommands ?? []).map(item => item.receipt).filter(item => required.has(item.command));
+        const logs = await commandLogs(receipts, resolve(workspace, `round-${++round}-commands`));
+        add(`Accepted round ${round}`, [`Result ${gate.answer.answer.result}. ${gate.answer.answer.reason}`, ...reports, logs].filter(Boolean).join('\n\n'));
+        boundary = index + 1;
+      }
     }
 
     // A gate is also shown the change since the base setup recorded, and what it was shown is recorded in the form settlement compares with
@@ -156,7 +177,7 @@ export async function composeInput(request: AttemptRequest, schema: AnswerSchema
 
     // What the previous gate found, for whoever repairs it.
     const rejection = state.transitions.findLast(item => item.outcome === 'rejected_repairable' && item.next === stage.id);
-    const verdict = rejection && state.attempts.findLast(item => item.address.stage === rejection.stage && item.address.attempt === rejection.attempt && delivered(item));
+    const verdict = rejection && state.attempts.slice(boundary).findLast(item => item.address.stage === rejection.stage && item.address.attempt === rejection.attempt && delivered(item));
     if (verdict?.answer?.kind === 'gate') {
       const { answer } = verdict.answer;
       add('Findings to address', list(answer.findings.filter(item => item.class !== 'advisory'), showFinding)

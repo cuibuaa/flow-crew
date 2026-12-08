@@ -232,6 +232,7 @@ export interface Checkpoint {
 export interface OutputReceipt {
   readonly released?: readonly string[];
   readonly disposition?: 'reviewed' | 'unreviewed';
+  readonly continuedFrom?: CheckpointId;
   readonly preserved: boolean;
   readonly artifacts: readonly Ref[];
   readonly detail: string;
@@ -285,11 +286,11 @@ export const processClosed = (receipt: Pick<ProcessReceipt, 'state'>): boolean =
 const roleSchema = z.strictObject({
   id: idSchema,
   description: z.string(),
-  prompt: z.string().default(''),
   backend: z.enum(['codex', 'claude']),
   model: z.string().min(1),
   effort: z.string().min(1),
-});
+}, { error: issue => issue.code === 'unrecognized_keys' && issue.keys.includes('prompt')
+  ? 'Delete roles[].prompt from runtime.json and put the role text in a template' : undefined });
 
 export type Role = Readonly<z.infer<typeof roleSchema>>;
 const runtimeSchema = z.strictObject({
@@ -377,8 +378,14 @@ export const commandReceiptSchema = z.preprocess(value => ignoreRetired(value, '
   spent: z.strictObject({ durationMs: natural }), owner: ownerSchema.optional(),
 }).refine(receipt => (receipt.after === undefined) === (receipt.delta === undefined) && (receipt.after === undefined) === (receipt.unpinned !== undefined),
   'A receipt pins its after-tree or records why not'));
+const templateSchema = z.strictObject({
+  name: z.string().min(1), source: z.enum(['built-in', 'user']), path: declaredPathSchema, digest: hashSchema,
+});
+export type Template = Immutable<z.infer<typeof templateSchema>>;
+
 const setupRequestSchema = z.strictObject({
   project: declaredPathSchema, target: declaredPathSchema, brief: admittedBriefSchema, runtime: refSchema,
+  template: templateSchema.optional(),
 });
 
 export type SetupRequest = Immutable<z.infer<typeof setupRequestSchema>>;
@@ -392,6 +399,7 @@ const setupEvidenceSchema = z.preprocess(value => ignoreRetired(value, 'setupEvi
   commands: z.array(commandReceiptSchema),
   backend: z.enum(['codex', 'claude']).optional(),
   interpretation: z.array(z.string()).optional(),
+  template: templateSchema.optional(),
 }));
 
 export type SetupEvidence = Immutable<z.infer<typeof setupEvidenceSchema>>;
@@ -501,6 +509,7 @@ export interface RunTimeline {
 
 // Shared status fields; status.mjs owns the separate file and public-output decoders.
 export interface RunStatusFile {
+  readonly acceptedRound?: number;
   /** Advisory findings of the final accepting review, to check before accepting; absent when it listed none. */
   readonly advisoryFindings?: readonly { readonly text: string; readonly criterionIds: readonly Id[] }[];
   readonly guidance?: readonly GuideStatus[];
@@ -666,6 +675,8 @@ export interface RunProjection {
   readonly invocations: readonly Invocation[];
   readonly owners: readonly { readonly owner: Owner; readonly state: OwnerState }[];
   readonly restoring: CheckpointId | null;
+  readonly materialized?: { readonly checkpoint: CheckpointId; readonly cursor: number };
+  readonly accepted?: { readonly checkpoint: CheckpointId; readonly round: number };
   readonly checkpoints: readonly Checkpoint[];
   readonly outputs: readonly OutputReceipt[];
 }

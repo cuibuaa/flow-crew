@@ -8,7 +8,7 @@ import { lstat, realpath, rm, open, appendFile } from 'node:fs/promises';
 import { constants, createReadStream, type PathLike } from 'node:fs';
 import { basename, dirname, isAbsolute, join, resolve, relative, sep } from 'node:path';
 import { idSchema } from '../contract/brief.js';
-import { recordOperation, committedCheckpoint, readProjection, readClosure, appendEvents } from './state.js';
+import { recordOperation, committedCheckpoint, readProjection, readClosure, appendEvents, acceptedFallback } from './state.js';
 import { readEvidence, validateRecordRef, evidenceRepository, publishObject, evidenceOid, git, syncPath } from './evidence.js';
 /** Hash the exact bytes of a declared file. */
 export async function fileHash(path: PathLike): Promise<string> {
@@ -518,7 +518,7 @@ export function materializeCheckpoint(scope: ContentScope, writer: Writer, check
     }
     // Refresh CAS before any destructive operation; callers must reconcile an unknown append.
     const events = known(await readProjection(scope.journal));
-    if (events.status === 'cancelled') fail('conflict',
+    if (events.status === 'cancelled' && acceptedFallback(events) !== checkpoint.id) fail('conflict',
       'Cancelled run cannot materialize an execution base');
     // Retain and journal current outputs before replacing any content, so an old base cannot erase later delivery bytes.
     const retained: Ref[] = [];
@@ -536,7 +536,7 @@ export function materializeCheckpoint(scope: ContentScope, writer: Writer, check
       }
     }]));
     const boundary = known(await readProjection(scope.journal));
-    if (boundary.status === 'cancelled') fail('conflict',
+    if (boundary.status === 'cancelled' && acceptedFallback(boundary) !== checkpoint.id) fail('conflict',
       'Cancelled run cannot materialize an execution base');
     known(await appendEvents(writer, boundary.cursor, [{ type: 'checkpoint_restore_started', checkpoint: checkpoint.id }]));
     await quiescent(scope);

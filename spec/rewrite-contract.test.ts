@@ -82,6 +82,14 @@ it('a BOM or CRLF line endings change nothing about the declaration or the body 
 });
 
 describe('rewrite contract: exact brief declaration', () => {
+  it('takes the continuation decision from a Boolean on each declared result', () => {
+    const authored = declaration();
+    const result = authored.results[0];
+    expect(parseBrief(brief({ ...authored, results: [{ ...result, continue: true }] }))).toMatchObject({
+      ok: true, value: { results: [{ ...result, continue: true }] },
+    });
+    expect(parseBrief(brief({ ...authored, results: [{ ...result, continue: 'true' }] })).ok).toBe(false);
+  });
   it('preserves body bytes as text without interpreting prose', () => {
     const body = '\nRejected repairable is a quoted phrase.\r\nDo not derive an outcome from it.\n';
     const parsed = parseBrief(brief(declaration(), body));
@@ -291,7 +299,7 @@ describe('rewrite contract: one typed answer owner', () => {
 });
 describe('rewrite contract: strict runtime configuration', () => {
   const runtime = { roles: [{ id: 'author', description: 'Writes the deliverable.',
-   prompt: 'Follow the brief.', backend: 'codex', model: 'declared-model', effort: 'declared-effort' }], sharedCaches: [], devices: ['/dev/null'], providerHomes: { codex: [], claude: [] } };
+   backend: 'codex', model: 'declared-model', effort: 'declared-effort' }], sharedCaches: [], devices: ['/dev/null'], providerHomes: { codex: [], claude: [] } };
   it.each([
     ['declared runtime', runtime, true],
     ['retired duplicate device declaration', { ...runtime, devices: ['/dev/null', '/dev/null'] }, true],
@@ -309,7 +317,7 @@ describe('rewrite contract: one pinned unit per run and addressed journal comman
   const ref = { path: 'runtime/.pin', sha256: hash };
   const admitted = { bytes: { ...ref, path: 'brief.md' }, declaration: { ...declaration(), body: 'Goal.' },
     digest: hash };
-  const role = { id: 'author', description: 'Author.', prompt: 'Follow the brief.', backend: 'codex', model: 'model', effort: 'effort' };
+  const role = { id: 'author', description: 'Author.', backend: 'codex', model: 'model', effort: 'effort' };
   const unit = { run: 'run_a', authority: 'synthetic-run', runtime: ref };
   const observation = { unit, state: 'unknown', owner: null, evidence: [], detail: 'Not observable.' };
   const setup = { project: 'source', target: 'project', brief: hash, inputs: [], outputs: [], nativeGrant: 'applied', commands: [] };
@@ -443,12 +451,10 @@ it('ships native CLI defaults without operational budgets', () => {
   if (result.ok)
     expect(result.value.roles.map(role => [role.backend, role.model, role.effort])).toEqual(Array(2).fill(['codex', 'default', 'default']));
 });
-it('ships roles with no prompt of their own, and a role without one adds no text', () => {
+it.each(['', 'declared'])('refuses a runtime role prompt and names the field to delete (%j)', prompt => {
   const shipped = JSON.parse(readFileSync(new URL('../config/runtime.json', import.meta.url), 'utf8'));
-  expect(shipped.roles.every((role: Record<string, unknown>) => !('prompt' in role))).toBe(true);
-  const result = parseRuntime(shipped);
-  expect(result.ok && result.value.roles.map(role => role.prompt)).toEqual(['', '']);
-  expect(parseRuntime({ roles: [{ ...shipped.roles[0], prompt: 'declared' }] })).toMatchObject({ ok: true, value: { roles: [{ prompt: 'declared' }] } });
+  expect(parseRuntime({ roles: [{ ...shipped.roles[0], prompt }] })).toMatchObject({ ok: false, kind: 'invalid',
+    detail: expect.stringContaining('Delete roles[].prompt') });
 });
 // Independent synthetic transcriptions replace private acceptance declarations.
 // The private rehearsal is external and never discovered by Vitest.
@@ -492,7 +498,7 @@ it('retires nested command keys identically in public parsing, admission and rec
   expect(parsePlan({ stages: [original.stages[0], { ...original.stages[1], unconfined: true }] }, planContext).ok).toBe(false);
 });
 it('retires runtime sandbox keys together with one visible advisory and still rejects unrelated keys', () => {
-  const roles = [{ id: 'role', backend: 'codex', model: 'fixture', effort: 'low', prompt: 'synthetic', description: '' }];
+  const roles = [{ id: 'role', backend: 'codex', model: 'fixture', effort: 'low', description: '' }];
   const warnings: string[] = [];
   expect(parseRuntime({ roles, sharedCaches: ['missing'], devices: null, providerHomes: false }, line => warnings.push(line))).toEqual({ ok: true, value: { roles } });
   expect(warnings).toHaveLength(1); expect(warnings[0]).toContain('these keys constrain nothing');

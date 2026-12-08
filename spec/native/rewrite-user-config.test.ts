@@ -6,7 +6,7 @@ import { main, type MainContext } from '../../dist-rewrite/ops/main.js';
 
 // Which runtime configuration `flowcrew setup` reads: --config, then the user default file, then the installed package's.
 let root: string, source: string, environment: Record<string, string>;
-const roles = (model: string) => ({ roles: ['plan', 'work', 'gate'].map(id => ({ id, description: id, prompt: 'Return ' + id, backend: 'claude', model, effort: 'low' })) });
+const roles = (model: string) => ({ roles: ['plan', 'work', 'gate'].map(id => ({ id, description: id, backend: 'claude', model, effort: 'low' })) });
 const packageDefault = resolve(import.meta.dirname, '../../config/runtime.json');
 
 async function setup(...extra: string[]) {
@@ -35,6 +35,14 @@ it('uses the installed default when no user file exists', async () => {
   const result = await setup();
   expect(result.exit, result.stderr).toBe(0);
   expect(result.out.config).toBe(packageDefault);
+  expect(result.out.template).toEqual({ name: 'engineering', source: 'built-in',
+    path: resolve(import.meta.dirname, '../../config/templates/engineering'), digest: expect.stringMatching(/^[a-f0-9]{64}$/) });
+});
+
+it('selects the built-in research template by name', async () => {
+  const result = await setup('--template', 'research');
+  expect(result.exit, result.stderr).toBe(0);
+  expect(result.out.template).toMatchObject({ name: 'research', source: 'built-in' });
 });
 
 it('uses the user default file under XDG_CONFIG_HOME, and writes nothing there', async () => {

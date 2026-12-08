@@ -35,7 +35,7 @@ async function harness(backend: 'codex' | 'claude', script: string, environment:
       storeEvidence: source => storeEvidence(journal, source), putEvidence: bytes => putEvidence(journal, bytes),
       readEvidence: ref => readEvidence(journal, ref), recordProcess: async payload => { recorded.push(payload); return { ok: true, value: 1 }; } } };
   const request = async (input: string, live: BackendRequest['live'], abort = new AbortController().signal): Promise<BackendRequest> => ({
-    role: { id: 'author', backend, model: 'default', effort: 'default', prompt: '', description: '' },
+    role: { id: 'author', backend, model: 'default', effort: 'default', description: '' },
     preferences: { source: {} }, attempt: { run: 'LiveRun', stage: 'work', attempt: 'attempt', invocation: 1 },
     input: get(await putEvidence(journal, Buffer.from(input))),
     instruction: 'Role text.',

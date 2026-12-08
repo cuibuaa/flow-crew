@@ -59,7 +59,7 @@ beforeEach(async () => {
   const schema = answerSchema({ purpose: 'work', criterionIds: ['criterion'], resultIds: [], commandIds: [], checkpointIds: [],
    roleIds: ['role'], allowBlocked: false, final: false, revision: 'revision' });
   request = { attempt: { run: 'run', stage: 'stage', attempt: 'attempt', invocation: 1 },
-    role: { id: 'role', backend: 'codex', model: 'operator-model', effort: 'operator-effort', prompt: 'exact role', description: '' },
+    role: { id: 'role', backend: 'codex', model: 'operator-model', effort: 'operator-effort', description: '' },
     preferences: { model: 'operator-model', effort: 'operator-effort', source: { model: 'role', effort: 'role' } },
     input: await put('exact stdin'), instruction: 'exact instruction', schema: schema.json, project: join(root, 'project'), scratch: join(root, 'scratch'),
 durationMs: 10000, abort: new AbortController().signal };

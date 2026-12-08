@@ -12,7 +12,7 @@ import { reserveInvocation, decideRetry, type RetryDecision } from './retry.js';
 import { commitDecision } from './commit.js';
 import { settle } from './settlement.js';
 import type { Result } from '../contract/brief.js';
-import { type AttemptReceipt, type AttemptRequest, type CommandReceipt, type Conclusion, type RunProjection, type RunStatusFile, type Writer } from '../contract/runtime.js';
+import { type AttemptReceipt, type AttemptRequest, type CommandReceipt, type Conclusion, type OutputReceipt, type RunProjection, type RunStatusFile, type Writer } from '../contract/runtime.js';
 import type { ContentScope } from '../records/content.js';
 import type { CommandRequest } from '../exec/command.js';
 
@@ -87,18 +87,23 @@ export async function runWorkflow(request: WorkflowRequest): Promise<Result<Conc
     returned = undefined;
     return saved;
   };
+  type Publication = Conclusion & Pick<OutputReceipt, 'continuedFrom'>;
   function finish(conclusion:Conclusion): Promise<Result<Conclusion>>;
-  function finish(decide:(p:RunProjection)=>Promise<Result<Conclusion | null>>,records:readonly JournalPayload[]): Promise<Result<Conclusion | null>>;
-  async function finish(decide:Conclusion | ((p:RunProjection)=>Promise<Result<Conclusion | null>>),records:readonly JournalPayload[]=[]): Promise<Result<Conclusion | null>> {
+  function finish(decide:(p:RunProjection)=>Promise<Result<Publication | null>>,outputs:OutputReceipt): Promise<Result<Conclusion | null>>;
+  async function finish(decide:Publication | ((p:RunProjection)=>Promise<Result<Publication | null>>),outputs?:OutputReceipt): Promise<Result<Conclusion | null>> {
     const closed=await commitDecision(writer,async p=> {
       const decision=typeof decide === 'function' ? await decide(p) : {ok:true as const,value:decide};
       if (!decision.ok) return decision;
       const fenced=p.status === 'cancelled' || p.intents.some(intent=>intent.kind === 'cancel');
+      const continuedFrom=decision.value?.continuedFrom;
       const final=fenced ? {status:'cancelled' as const,reason:'cancelled' as const,detail:'cancelled'}
-        : p.conclusion && nextLifecycle(p.status,'run') === null ? p.conclusion : decision.value;
-      return {ok:true,value:{value:final,records:final === null ? [] : [...records,
-        ...(opened ? [{type:'active_time_closed' as const,interval,spentMs:elapsed()}] : []),
-        ...(!p.conclusion || nextLifecycle(p.status,'run') !== null ? [{type:'lifecycle' as const,conclusion:final}] : [])]}};
+        : p.conclusion && nextLifecycle(p.status,'run') === null ? p.conclusion : continuedFrom ? null : decision.value;
+      const records: JournalPayload[] = [];
+      if (outputs && (final || continuedFrom)) records.push({type:'outputs_preserved',
+        receipt:{...outputs,...(!final && continuedFrom ? {continuedFrom} : {})}});
+      if (final && opened) records.push({type:'active_time_closed',interval,spentMs:elapsed()});
+      if (final && (!p.conclusion || nextLifecycle(p.status,'run') !== null)) records.push({type:'lifecycle',conclusion:final});
+      return {ok:true,value:{value:final,records}};
     });
     if (!closed.ok) return closed;
     projection=closed.value.projection;
@@ -245,7 +250,7 @@ export async function runWorkflow(request: WorkflowRequest): Promise<Result<Conc
           if (!next.ok) return next;
           return next.value.kind === 'publication' ? decidePublication(writer.journal,p,next.value.checkpoint,outputs.value)
             : {ok:true,value:null};
-        },[{type:'outputs_preserved',receipt:outputs.value}]);
+        },outputs.value);
         if (finished.ok && finished.value === null) continue;
         return finished as Result<Conclusion>;
       }

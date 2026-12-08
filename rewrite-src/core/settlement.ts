@@ -147,7 +147,7 @@ export async function settle(projection: RunProjection, receipt: AttemptReceipt,
     && !isDeepStrictEqual(Object.keys(original.answer.answer.criteria ?? {}).sort(), [...next.value.context.criterionIds].sort());
   if (ending !== original.ending || !validAnswer) receipt = { ...receipt, ending,
     ...(!validAnswer ? { answer: undefined } : {}) };
-  const checkpoint = await captureCheckpoint(scope, receipt.address, current.checkpoints.at(-1)?.id ?? null,
+  const checkpoint = await captureCheckpoint(scope, receipt.address, current.materialized?.checkpoint ?? current.checkpoints.at(-1)?.id ?? null,
     safe ? 'safe' : 'quarantined', [...receipt.evidence, receipt.audit, ...frozen.value.evidence, ...(receipt.answerRef ? [receipt.answerRef] : [])],
     frozen.value.inputs);
   if (!checkpoint.ok) return raw(checkpoint);

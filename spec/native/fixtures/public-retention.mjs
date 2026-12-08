@@ -49,7 +49,7 @@ console.log(JSON.stringify({type:'item.completed',item:{type:'agent_message',tex
     const declaration={criteria:[{id:'correct',text:'Deliver bytes'}],inputs:[],outputs:[{path:'changed',kind:'file',existing:'replace'},{path:'new',kind:'file',existing:'replace'},{path:external,kind:'directory',existing:'replace'}],commands:[],results:[],allowBlocked:false};
     const brief=join(root,'brief.md'),config=join(root,'runtime.json');
     await fs.writeFile(brief,'---\n'+JSON.stringify(declaration)+'\n---\nWrite outputs.\n');
-    await fs.writeFile(config,JSON.stringify({roles:['work','gate'].map(id=>({id,description:id,prompt:'Return '+id+' result',backend:'codex',model:'synthetic',effort:'low'}))}));
+    await fs.writeFile(config,JSON.stringify({roles:['work','gate'].map(id=>({id,description:id,backend:'codex',model:'synthetic',effort:'low'}))}));
     const start=async()=>{const prepared=await invoke(['setup',brief,'--project',source,'--config',config,'--backend','codex']);
       return prepared.exit===0?invoke(['start',JSON.parse(prepared.stdout).run]):prepared;};
     const a=await start();assert.equal(a.exit,0,a.stderr);const runA=JSON.parse(a.stdout).run;runs.push(runA);

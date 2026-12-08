@@ -23,7 +23,7 @@ export async function fixture() {
   await mkdir(source);
   await writeFile(join(source, 'ignored.txt'), 'original');
   const runtime = ref('pins/run_a/.pin');
-  const configuration = { roles: [{ id: 'role_a', description: 'Declared role', prompt: 'Explicit prompt', backend: 'codex' as const, model: 'declared-model',
+  const configuration = { roles: [{ id: 'role_a', description: 'Declared role', backend: 'codex' as const, model: 'declared-model',
      effort: 'declared-effort' }] };
   const declaration: Brief = { criteria: [{ id: 'criterion', text: 'Exact goal' }], inputs: [], outputs: [], commands: [], results: [],
     allowBlocked: false, body: 'Opaque body\n' };

@@ -34,7 +34,7 @@ IDs start with an ASCII letter and then contain letters, digits, `_` or `-`.
 | `inputs` | `{id, path, kind, frozen, sha256?}`; kind is `file` or `directory`; frozen is a required boolean |
 | `outputs` | `{path, kind, existing}`; existing is `create`, `update`, `append` or `replace` |
 | `commands` | `{id, argv, env, inputs, required, durationMs?, dependsOn?}`; inputs are declared input IDs |
-| `results` | `{id, text}` finite allowed result labels with nonempty text |
+| `results` | `{id, text, continue?}` finite allowed result labels with nonempty text and an optional Boolean |
 | `allowBlocked` | Whether a gate may accept a blocked outcome |
 
 Input and output paths must each be unique. Paths are literal relative or absolute
@@ -106,6 +106,11 @@ A command that creates effects outside the process tree (scheduled tasks, servic
 containers) must clean them up on every exit path, including failure and cancellation.
 
 Result IDs are opaque labels. Set `allowBlocked` explicitly; a missing capability is evidence for review. The [answer protocol](agent-protocol.md#answers-and-gate-verdicts) owns result selection and accepting verdicts.
+
+Set `continue: true` on a result that should start another work round after acceptance.
+The next author starts from the accepted tree and receives the earlier accepted reports and required-command receipts.
+Accepting a result without `continue: true` finishes the run. If a later round is cancelled or stopped, the last
+accepted tree is retained and `flowcrew status` shows its `acceptedRound`.
 
 ### Required commands that already fail on the base
 

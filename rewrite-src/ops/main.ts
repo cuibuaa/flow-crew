@@ -10,7 +10,7 @@ import { createHash } from 'node:crypto';
 import { parseBrief, executionBoundary } from '../contract/brief.js';
 import { identifyEvidence, initializeEvidence } from '../records/evidence.js';
 import { pinRuntime } from '../records/pin.js';
-import { preparationPaths } from './setup.js';
+import { preparationPaths, resolveTemplate } from './setup.js';
 import { initialPlan } from '../core/admission.js';
 import type { AdmittedPlan } from '../contract/plan.js';
 import { putEvidence, readIntent } from '../records/state.js';
@@ -48,7 +48,7 @@ export interface MainContext {
 
 export const HELP = `Usage: flowcrew <command>
 
-  setup <brief> [--project <dir>] [--backend codex|claude] [--config <file>] [--requester <session>]
+  setup <brief> [--project <dir>] [--backend codex|claude] [--config <file>] [--template <name>] [--requester <session>]
                                             Record the brief and options as a prepared run; prints its run id
   start <run-id>                             Launch exactly what setup recorded
   monitor [--port N] [--host H] [--store-root DIR ...]
@@ -82,7 +82,7 @@ export async function main(argv: readonly string[], context: MainContext): Promi
     if (command === 'session-push') return sessionPush(argv.slice(1), context);
     // Setup records every option that shapes the run; start takes none.
     const grammar: Record<string, Record<string, { type: 'string' | 'boolean'; multiple?: boolean }>> = {
-      setup: { project: { type: 'string' }, backend: { type: 'string' }, config: { type: 'string' }, requester: { type: 'string' } }, start: {},
+      setup: { project: { type: 'string' }, backend: { type: 'string' }, config: { type: 'string' }, template: { type: 'string' }, requester: { type: 'string' } }, start: {},
       monitor: { port: { type: 'string' }, host: { type: 'string' }, 'store-root': { type: 'string', multiple: true } },
       status: { brief: { type: 'boolean' } }, guide: {}, cancel: {}, resume: {},
       land: { 'accept-unmet': { type: 'string', multiple: true } }
@@ -125,8 +125,8 @@ export async function main(argv: readonly string[], context: MainContext): Promi
       const declaration = get(parseBrief(bytes, advisory));
       const source = resolve(import.meta.dirname, '../..');
       // Order: --config, then the user's own file when it exists, then the installed default. A user file that exists is never skipped.
-      const userDirectory = context.environment.XDG_CONFIG_HOME || join(context.environment.HOME || homedir(), '.config');
-      const userFile = join(userDirectory, 'flowcrew', 'runtime.json');
+      const userConfig = join(context.environment.XDG_CONFIG_HOME || join(context.environment.HOME || homedir(), '.config'), 'flowcrew');
+      const userFile = join(userConfig, 'runtime.json');
       const userText = values.config ? undefined : await fs.readFile(userFile, 'utf8').catch(error => {
         if ((error as NodeJS.ErrnoException).code === 'ENOENT') return undefined;
         throw new InputError(`User default configuration ${userFile} is not readable: ${String(error)}`);
@@ -142,6 +142,7 @@ export async function main(argv: readonly string[], context: MainContext): Promi
       const selected: RuntimeConfig = { ...configuration, roles: backend ? configuration.roles.map(role => ({ ...role, backend })) : configuration.roles };
       // Operand validity precedes the record; content admission still belongs to the completed copy.
       const plan = get(initialPlan(declaration, selected.roles));
+      const { template, prompts } = get(await resolveTemplate(String(values.template ?? 'engineering'), userConfig, join(source, 'config')));
       if (!(await operand(() => fs.stat(project))).isDirectory()) throw new InputError('Project is not a directory');
       for (const item of [...declaration.inputs, ...declaration.outputs.filter(output =>
         outputAdmission(output.existing) === 'present')]) await operand(() => fs.lstat(resolve(project, item.path)));
@@ -160,7 +161,7 @@ export async function main(argv: readonly string[], context: MainContext): Promi
       creation = created.creation;
       preparationJournal = get(created);
       await initializeEvidence(preparationJournal);
-      const runtime = get(await pinRuntime(source, storeRoot, run, selected));
+      const runtime = get(await pinRuntime(source, storeRoot, run, selected, prompts));
       const unit = { run, runtime, authority }, pinnedRoot = dirname(join(storeRoot, runtime.path));
       // The pinned entry receives values, never operator syntax. It owns its recorded outcome.
       preparationJournal = undefined;
@@ -168,11 +169,11 @@ export async function main(argv: readonly string[], context: MainContext): Promi
         run, unit: JSON.stringify(unit),
         ...(requester === undefined ? {} : { requester })
       } }, { ...context, storeRoot, home, runtimeRoot: pinnedRoot,
-        stdin: json({ project, target, brief, runtime, plan, bytes: bytes.toString('base64') }),
+        stdin: json({ project, target, brief, runtime, template, plan, bytes: bytes.toString('base64') }),
         stdout: async () => undefined }));
       const projection = get(await readProjection(get(created))), prepared = projection.launch.setup;
       await context.stdout(json({ run, brief: briefPath, config: configFile, project: prepared.project, briefDigest: projection.brief.digest, executionBoundary, interpretation: prepared.interpretation ?? [],
-        commands: projection.brief.declaration.commands.map(item => item.id),
+        template: prepared.template, commands: projection.brief.declaration.commands.map(item => item.id),
         detail: `Run prepared and admitted; nothing has started. Launch it with: flowcrew start ${run}` }));
       return 0;
     }

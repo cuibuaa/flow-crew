@@ -30,11 +30,9 @@ research guidance when applicable, and evidence policy.
 
 ## Prepare, show and confirm
 
-From the project directory, prepare the saved brief:
-
-```bash
-flowcrew setup <brief>
-```
+From the project directory, run `flowcrew setup <brief> --template research` when the brief compares
+candidates under a declared evaluator and defines result labels. For other briefs, run
+`flowcrew setup <brief> --template engineering`.
 
 `<brief>` is the saved file's path. Optional `--project <dir>`, `--backend codex|claude`,
 `--config <file>` and `--requester <session>` belong to setup (inside Claude Code or Codex, setup binds the run to the calling session by default; `--requester` overrides it, and a shell that names both sessions binds neither)
@@ -43,7 +41,7 @@ creates a runtime pin and project copy but runs no provider or declared command.
 Correct refusals and show any retired-key advisory from stderr. Setup success does not
 establish command feasibility or validation success.
 
-Show the user the exact saved brief, setup's complete result and direct exit code, and
+Show the user the exact saved brief, setup's complete result including its `template` line and direct exit code, and
 `flowcrew start <run-id>` using the returned `run`. Explain the host rights and process
 closure described by the boundary text in setup's result.
 Ask for a **new explicit confirmation of that run, brief digest, source and recorded options**.

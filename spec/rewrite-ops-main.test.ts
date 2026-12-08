@@ -342,9 +342,24 @@ it('setup records the options that shape the run; start takes none and reads no 
       expect(vi.mocked(pinRuntime).mock.calls[0][3]).toMatchObject({ roles: backends.map(backend => ({ backend })) });
       expect(call.mock.calls[0][0].args[0]).toMatchObject({ command: 'setup', options: { requester: 's' } });
     }
-    for (const option of [['--config', config], ['--project', f.source], ['--backend', 'codex'], ['--requester', 's']])
+    for (const option of [['--config', config], ['--project', f.source], ['--backend', 'codex'], ['--template', 'research'], ['--requester', 's']])
       expect(await humanMain(['start', 'run_a', ...option], context)).toBe(2);
   } finally { call.mockRestore(); }
+});
+it.each([
+  ['absent', 'Unknown template "absent"'],
+  ['engineering', 'Template engineering needs gate.md'],
+])('refuses template %s before creating a preparation', async (name, diagnostic) => {
+  const config = join(f.configRoot, 'runtime.json');
+  await writeFile(config, JSON.stringify({ roles: graphRoles() }));
+  const userTemplate = join(f.root, 'xdg', 'flowcrew', 'templates', 'engineering');
+  await mkdir(userTemplate, { recursive: true });
+  await writeFile(join(userTemplate, 'work.md'), '');
+  const context = { ...ctx, environment: { XDG_CONFIG_HOME: join(f.root, 'xdg') } };
+  expect(await humanMain(['setup', 'brief.md', '--project', f.source, '--config', config, '--template', name], context)).toBe(2);
+  expect(JSON.parse(stderrText()).detail).toContain(diagnostic);
+  expect(createPreparation).not.toHaveBeenCalled();
+  expect(pinRuntime).not.toHaveBeenCalled();
 });
 it.each([
   ['missing operand file', (root: string) => ['setup', join(root, 'missing.md')]],

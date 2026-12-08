@@ -40,7 +40,9 @@ it('public CLI resume re-requests an interrupted required command in the next ga
   try {
     // Real source-built public CLI, immutable run pin and detached supervisor.
     // Its adapter executable is a test-owned protocol fixture, with no provider.
-    const runtime=get(await pinRuntime(process.cwd(),f.location.storeRoot,'Continuation',f.configuration));
+    const runtime=get(await pinRuntime(process.cwd(),f.location.storeRoot,'Continuation',f.configuration,{
+      work:Buffer.from('Write the result.'),gate:Buffer.from('Review the result.'),
+    }));
     Object.assign(f.runtime,runtime);
     Object.assign(f.scope.authority,{preferences:[{role:'author',backend:'codex',settings:{model:'fixture',effort:'low',source:{model:'role',effort:'role'}}}]});
     const bin=join(f.root,'bin');await mkdir(bin);

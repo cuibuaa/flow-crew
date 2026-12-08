@@ -13,6 +13,7 @@ import * as host from '../../dist-rewrite/host/process.js';
 import * as evidence from '../../dist-rewrite/records/evidence.js';
 import { readEvidence } from '../../dist-rewrite/records/evidence.js';
 import { openJournal, readEvents, readProjection } from '../../dist-rewrite/records/state.js';
+import { publicTestTimeoutMs } from './fixtures/public-cli.mjs';
 
 
 // The public entry end to end, as an operator uses it. Every lifecycle action goes through `main`; the provider is a test-owned
@@ -46,7 +47,7 @@ beforeEach(async () => {
   await writeFile(join(source, route), 'original page\n'); await writeFile(join(source, 'app', 'd', 'page.tsx'), 'sibling a glob would match\n');
   await writeFile(join(root, 'brief.md'), briefBytes);
   await writeFile(join(root, 'config.json'), JSON.stringify({ roles: ['plan', 'work', 'gate'].map(id => ({ id, description: id,
-    prompt: 'Return ' + id, backend: 'claude', model: 'synthetic', effort: 'low' })) }));
+    backend: 'claude', model: 'synthetic', effort: 'low' })) }));
   await cp(new URL('./fixtures/provider-protocol.mjs', import.meta.url), join(bin, 'provider-protocol.mjs'));
   await writeFile(join(bin, 'package.json'), '{"type":"module"}\n');
   // Author: rewrite the route file and say so; gate: wait to be cancelled. No model is ever called.
@@ -161,6 +162,105 @@ it('setup records the run; status shows its digest and project; the brief prints
   await expect(access(join(context.storeRoot, 'pins', run))).rejects.toMatchObject({ code: 'ENOENT' });
   expect(await readFile(join(source, route), 'utf8')).toBe('original page\n');
 }, 120_000);
+
+it.each(['complete', 'cancel', 'interrupted cancel', 'backstop'])('runs declared rounds and retains the accepted delivery on %s', async mode => {
+  const cancel = mode.includes('cancel');
+  const outside = join(root, 'exact-output'), entered = join(root, 'later-author');
+  const template = join(context.environment.HOME, '.config', 'flowcrew', 'templates', 'research');
+  const prompts = { work: Buffer.from('Write the measured result.\r\n'), gate: Buffer.from('Review the measured result.\n') };
+  await mkdir(template, { recursive: true });
+  for (const [purpose, bytes] of Object.entries(prompts)) await writeFile(join(template, purpose + '.md'), bytes);
+  const metadata = { ...declaration, outputs: [...declaration.outputs, { path: outside, kind: 'file', existing: 'create' }],
+    results: [{ id: 'again', text: 'Another improvement is worthwhile.', continue: true }, { id: 'done', text: 'Finish.' }],
+    commands: [{ id: 'Measure', required: true, inputs: [], env: {},
+      argv: [process.execPath, '-e', `process.stdout.write(require('node:fs').readFileSync(${JSON.stringify(route)}))`] }] };
+  const brief = join(root, 'brief.md');
+  await writeFile(brief, '---\n' + JSON.stringify(metadata) + '\n---\nRepeat the measured work.\n');
+  await writeFile(join(bin, 'claude'), `#!${process.execPath}
+import fs from 'node:fs';
+import assert from 'node:assert/strict';
+import { providerProtocol, nativePrompt } from './provider-protocol.mjs';
+const mode = ${JSON.stringify(mode)}, route = ${JSON.stringify(route)}, outside = ${JSON.stringify(outside)};
+await providerProtocol('claude', async message => {
+  const prompt = nativePrompt('claude', message);
+  assert.equal(prompt.instruction, prompt.kind === 'work' ? 'Write the measured result.' : 'Review the measured result.');
+  let answer;
+  if (prompt.kind === 'work') {
+    assert(message.includes('Repeat the measured work.'));
+    assert(message.includes('acceptance starts another work round'));
+    let round = 1;
+    for (let prior; (prior = prompt.section('Accepted round ' + round)); round++) {
+      assert(prior.includes('Recorded candidate ' + round));
+      const log = /Measure: exit 0, log (.+)/.exec(prior)[1];
+      assert(fs.readFileSync(log, 'utf8').includes('candidate ' + round + '\\n'));
+    }
+    const prior = round === 1 ? 'original page\\n' : 'candidate ' + (round - 1) + '\\n';
+    if (!prompt.correction) assert.equal(fs.readFileSync(route, 'utf8'), prior);
+    fs.writeFileSync(route, 'candidate ' + round + '\\n');
+    fs.writeFileSync(outside, 'external ' + round);
+    if (round === 2 && mode.includes('cancel')) {
+      fs.writeFileSync('unaccepted.txt', 'later write');
+      fs.writeFileSync(${JSON.stringify(entered)}, 'yes');
+      await new Promise(() => {});
+    }
+    answer = round === 2 && mode === 'backstop' ? {} :
+      {status:'delivered',summary:'Recorded candidate ' + round,caveats:[],remainingWork:[],blocks:null};
+  } else {
+    const candidate = fs.readFileSync(route, 'utf8').trim();
+    const command = prompt.commands[0];
+    assert.equal(command.execution, 'exit 0');
+    assert(fs.readFileSync(command.log, 'utf8').includes(candidate));
+    answer = {outcome:'accepted',reason:'Measured ' + candidate,
+      criteria:{delivered:{status:'pass',evidence:candidate}},findings:[],remainingWork:[],result:candidate === 'candidate 3' ? 'done' : 'again'};
+  }
+  console.log(JSON.stringify({type:'result',subtype:'success',is_error:false,structured_output:{kind:prompt.kind,answer},
+    usage:{input_tokens:1,output_tokens:1},total_cost_usd:0}));
+});`, { mode: 0o755 });
+  const prepared = await invoke('setup', brief, '--config', join(root, 'config.json'), '--template', 'research');
+  expect(prepared.exit, prepared.stderr).toBe(0);
+  const { run } = prepared.json();
+  const project = join(context.storeRoot, 'work', run, 'project');
+  const round = mode === 'complete' ? 3 : 1;
+  try {
+    expect(prepared.json().template).toEqual({ name: 'research', source: 'user', path: template,
+      digest: sha(Buffer.concat([Buffer.from(prompts.work.length + ':'), prompts.work, prompts.gate])) });
+    for (const [purpose, bytes] of Object.entries(prompts)) {
+      expect(await readFile(join(context.storeRoot, 'pins', run, 'config', 'template', purpose + '.md'))).toEqual(bytes);
+      await writeFile(join(template, purpose + '.md'), 'Changed after setup.');
+    }
+    const started = await invoke('start', run);
+    expect(started.exit, started.stderr).toBe(0);
+    const journal = get(await openJournal({ database: join(context.home, 'state.sqlite'), storeRoot: context.storeRoot, run }, 'read'));
+    if (cancel) {
+      await vi.waitFor(() => expect(existsSync(entered)).toBe(true), { timeout: publicTestTimeoutMs, interval: 250 });
+      if (mode === 'interrupted cancel') {
+        const owner = get(state.readHostState(journal)).observation!.owner!;
+        expect(await host.observeController(owner)).toBe('active');
+        process.kill(owner.pid, 'SIGKILL');
+        await vi.waitFor(async () => expect(await host.observeController(owner)).toBe('inactive'));
+      }
+      const cancelled = await invoke('cancel', run);
+      expect(cancelled.exit, cancelled.stderr).toBe(0);
+      expect(cancelled.json().observation.state).toBe('inactive');
+      expect(existsSync(join(project, 'unaccepted.txt'))).toBe(false);
+    }
+    const status = mode === 'complete' ? 'complete' : cancel ? 'cancelled' : 'parked';
+    await vi.waitFor(async () => {
+      expect(get(await readProjection(journal)).status).toBe(status);
+      expect(await readFile(join(project, route), 'utf8')).toBe(`candidate ${round}\n`);
+      expect(await readFile(outside, 'utf8')).toBe(`external ${round}`);
+    }, { timeout: publicTestTimeoutMs, interval: 250 });
+    expect((await invoke('status', run)).json()).toMatchObject({ acceptedRound: round, status,
+      ...(mode === 'backstop' ? { stopReason: 'backstop' } : {}) });
+    const projection = get(await readProjection(journal));
+    if (mode === 'complete') {
+      expect(projection.attempts.map(attempt => attempt.address.stage)).toEqual(['work', 'gate', 'work', 'gate', 'work', 'gate']);
+      expect(projection.commands.map(command => command.execution)).toEqual(Array(3).fill({ state: 'complete', exit: 0 }));
+    }
+    expect(projection.outputs.filter(receipt => receipt.continuedFrom)).toHaveLength(mode === 'complete' ? 2 : 1);
+  } finally { await reclaimed(run); }
+  expect(await readFile(join(context.storeRoot, 'deliveries', run, 'project', route), 'utf8')).toBe(`candidate ${round}\n`);
+}, 2 * publicTestTimeoutMs);
 
 // Package acceptance owns the dependency inventory; these cases own controller closure and final writes.
 async function controllerRuntime() {
@@ -388,6 +488,7 @@ it('a run stored with a run-wide backend by an earlier version still starts, can
     if (!value || typeof value !== 'object') return value;
     const out: any = Object.fromEntries(Object.entries(value).map(([key, item]) => [key, stamp(item)]));
     if ('interpretation' in out && 'preferences' in out || 'tree' in out && 'commands' in out || 'setup' in out && 'roles' in out) out.backend = 'claude';
+    if ('setup' in out && 'roles' in out) out.roles = out.roles.map((role: object) => ({ ...role, prompt: 'Archived prompt' }));
     return out;
   };
   let stamped = 0;
@@ -403,6 +504,7 @@ it('a run stored with a run-wide backend by an earlier version still starts, can
   const location = { database: join(context.home, 'state.sqlite'), storeRoot: context.storeRoot, run };
   const projection = get(await readProjection(get(await openJournal(location, 'read'))));
   expect(projection.launch).toMatchObject({ backend: 'claude', setup: { backend: 'claude' } });
+  expect(projection.launch.roles.every(role => !Object.hasOwn(role, 'prompt'))).toBe(true);
   expect(projection.authority).toMatchObject({ backend: 'claude' });
   const started = await invoke('start', run);
   expect(started.exit, started.stderr).toBe(0);

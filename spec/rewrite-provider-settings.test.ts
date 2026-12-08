@@ -7,7 +7,7 @@ let home: string;
 afterEach(async () => { if (home) await rm(home, { recursive: true, force: true }); });
 it.each(['codex', 'claude'] as const)('reads only %s model/effort at each invocation and refuses malformed settings', async backend => {
   home = await mkdtemp(join(tmpdir(), 'rewrite-settings-'));
-  const role = { id: 'role', backend, model: 'default', effort: 'default', prompt: 'fixture', description: '' };
+  const role = { id: 'role', backend, model: 'default', effort: 'default', description: '' };
   await mkdir(join(home, '.' + backend));
   const file = join(home, '.' + backend, backend === 'codex' ? 'config.toml' : 'settings.json');
   const config = (model: string, effort: string) => backend === 'codex'
@@ -25,7 +25,7 @@ it.each(['codex', 'claude'] as const)('reads only %s model/effort at each invoca
 it('uses the same explicit Codex home for settings without provider write matrices', async () => {
   home = await mkdtemp(join(tmpdir(), 'rewrite-settings-'));
   const custom = join(home, 'custom'); await mkdir(custom); await writeFile(join(custom, 'config.toml'), 'model="custom"\nmodel_reasoning_effort="high"\n');
-  const role = { id: 'role', backend: 'codex' as const, model: 'default', effort: 'default', prompt: 'fixture', description: '' };
+  const role = { id: 'role', backend: 'codex' as const, model: 'default', effort: 'default', description: '' };
   const environment = { HOME: home, CODEX_HOME: custom };
   const settings = await providerSettings(role, environment); expect(settings).toMatchObject({ ok: true, value: { model: 'custom', effort: 'high' } });
   const policy = interpretAuthority({ inputs: [], outputs: [], commands: [] } as any,
@@ -37,7 +37,7 @@ it('uses the same explicit Codex home for settings without provider write matric
 it('freezes selected settings and their provenance in the prepared authority', async () => {
   home = await mkdtemp(join(tmpdir(), 'rewrite-settings-')); await mkdir(join(home, '.codex'));
   const file = join(home, '.codex', 'config.toml'); await writeFile(file, 'model="first"\nmodel_reasoning_effort="high"\n');
-  const role = { id: 'role', backend: 'codex' as const, model: 'default', effort: 'default', prompt: 'fixture', description: '' };
+  const role = { id: 'role', backend: 'codex' as const, model: 'default', effort: 'default', description: '' };
   const brief = { inputs: [], outputs: [], commands: [] } as any;
   const config = { roles: [role], devices: [], providerHomes: { codex: ['.codex'], claude: ['.claude'] } };
   const result = await preparePolicy(brief, config, { project: join(home, 'project'), workRoot: join(home, 'work'), protectedRoots: [], home, environment: { HOME: home } }, []);
@@ -54,7 +54,7 @@ it('prepares each role under its own backend, and --backend style override is ju
   await mkdir(join(home, '.codex')); await mkdir(join(home, '.claude'));
   await writeFile(join(home, '.codex', 'config.toml'), 'model="codex-model"\nmodel_reasoning_effort="high"\n');
   await writeFile(join(home, '.claude', 'settings.json'), JSON.stringify({ model: 'claude-model', effort: 'low' }));
-  const base = { model: 'default', effort: 'default', prompt: 'fixture', description: '' };
+  const base = { model: 'default', effort: 'default', description: '' };
   const brief = { inputs: [], outputs: [], commands: [] } as any;
   const runtime = { project: join(home, 'project'), workRoot: join(home, 'work'), protectedRoots: [], environment: { HOME: home } };
   const config = (roles: any[]) => ({ roles, devices: [], providerHomes: { codex: [], claude: [] } });

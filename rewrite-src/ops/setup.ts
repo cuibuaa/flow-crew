@@ -2,6 +2,7 @@ import { protectedStatePaths } from '../records/state.js';
 import { putEvidence } from '../records/state.js';
 import { claim, release, recordOperation } from '../records/state.js';
 import * as fs from 'node:fs/promises';
+import { createHash } from 'node:crypto';
 import { sourceIndex } from '../records/content.js';
 import { resolve, join, dirname, isAbsolute, sep } from 'node:path';
 import { isDeepStrictEqual } from 'node:util';
@@ -11,9 +12,38 @@ import { publishNoReplace, nativeTool, nativeExec, nativeSpawn, nativeOutput, so
 import { openJournal, openWriter, appendEvents } from '../records/state.js';
 import { validateRecordLayout } from '../records/content.js';
 import { hashInputs, captureProductBase, type ContentScope } from '../records/content.js';
-import type { Brief, Ref, Result } from '../contract/brief.js';
+import { pathSchema, type Brief, type Ref, type Result } from '../contract/brief.js';
 import { parseSetupRequest, parseSetupEvidence, parseRunRef, type RunLocation, type SetupEvidence, type SetupRequest,
-  type RunRef, type RuntimeConfig, type OutputFact, type RunAuthority } from '../contract/runtime.js';
+  type RunRef, type RuntimeConfig, type OutputFact, type RunAuthority, type Template } from '../contract/runtime.js';
+
+export async function resolveTemplate(name: string, userConfig: string, builtInConfig: string): Promise<Result<{
+  template: Template; prompts: { work: Buffer; gate: Buffer };
+}>> {
+  if (name.includes('/') || !pathSchema.safeParse(name).success) return refuse('invalid', 'Template name must be one directory name');
+  for (const [source, config] of [['user', userConfig], ['built-in', builtInConfig]] as const) {
+    const path = resolve(config, 'templates', name);
+    try { await fs.lstat(path); }
+    catch (error) { if ((error as NodeJS.ErrnoException).code === 'ENOENT') continue; return filesystemFailure(error); }
+    const read = async (purpose: string) => {
+      const file = join(path, purpose + '.md');
+      try {
+        if (!(await fs.stat(file)).isFile()) throw Error('expected a regular file');
+        const bytes = await fs.readFile(file);
+        new TextDecoder('utf-8', { fatal: true }).decode(bytes);
+        return bytes;
+      } catch (error) {
+        const detail = (error as NodeJS.ErrnoException).code === 'ENOENT' ? 'file is missing' : String(error);
+        throw Error(`Template ${name} needs ${purpose}.md in ${path}: ${detail}`, { cause: error });
+      }
+    };
+    try {
+      const work = await read('work'), gate = await read('gate');
+      const digest = createHash('sha256').update(work.length + ':').update(work).update(gate).digest('hex');
+      return { ok: true, value: { template: { name, source, path, digest }, prompts: { work, gate } } };
+    } catch (error) { return refuse('invalid', (error as Error).message); }
+  }
+  return refuse('invalid', `Unknown template "${name}"`);
+}
 
 /**  Explicit original brief bytes, future-run identity and main-supplied config/environment. */
 export interface SetupContext {
@@ -99,7 +129,7 @@ export async function setup(request: SetupRequest, context: SetupContext): Promi
     const measured = parseSetupEvidence({
       project: request.project, target: request.target, brief: request.brief.digest,
       inputs: inputBaseline, outputs: outputBaseline, tree: baseTree.value, commands: [],
-        interpretation: authority.interpretation
+      interpretation: authority.interpretation, ...(request.template ? { template: request.template } : {})
     });
     if (!measured.ok) return measured;
     const completed = await appendEvents(writer, null, [{ type: 'run_authority', authority },

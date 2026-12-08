@@ -230,7 +230,8 @@ export function decideNext(projection: RunProjection): Result<Next> {
 
 
 /** Decide final lifecycle from last full-brief gate bound to selected safe tree, no pending normal work, all required applicable complete-zero command receipts, and preserved output bytes. Labels are membership only; diagnostics cannot veto the gate. Never runs commands or infers success from text. Returns complete/accepted_blocked or exact incomplete/failed Conclusion, and invalid/conflict/unknown for unsafe facts. */
-export async function decidePublication(journal: import('../contract/runtime.js').Journal, projection: RunProjection, checkpoint: Checkpoint, outputs: OutputReceipt): Promise<Result<Conclusion>> {
+export async function decidePublication(journal: import('../contract/runtime.js').Journal, projection: RunProjection, checkpoint: Checkpoint,
+  outputs: OutputReceipt): Promise<Result<Conclusion & Pick<OutputReceipt, 'continuedFrom'>>> {
   const next = decideNext(projection);
   if (!next.ok) return next;
   if (next.value.kind === 'stop') return ok(next.value.conclusion);
@@ -249,7 +250,8 @@ export async function decidePublication(journal: import('../contract/runtime.js'
   if (failure) return ok({ ...failure,detail:[failure.detail,...sources].join('; '),authoredGate:receipt.answerRef });
   const result = conclusion(gate.outcome === 'accepted' ? 'complete' : 'accepted_blocked',
     gate.outcome === 'accepted' ? 'completed' : 'accepted_blocked', receipt.answerRef);
-  return ok({...result,detail:[result.detail,...sources].join('; ')});
+  const continued = projection.brief.declaration.results.some(item => item.id === gate.result && item.continue);
+  return ok({...result,detail:[result.detail,...sources].join('; '), ...(continued ? {continuedFrom:checkpoint.id} : {})});
 }
 
 /** One owner selects the outcome and diagnostics from every measured/unknown delivery failure. */

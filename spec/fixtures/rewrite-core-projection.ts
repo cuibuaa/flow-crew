@@ -5,7 +5,7 @@ export function coreProjection(completed = false): RunProjection {
   const declaration = { criteria: [{id:'correct',text:'Reviewed result'}],inputs:[],outputs:[],commands:[],results:[],
     allowBlocked:false,body:'Opaque goal' };
   const brief = {bytes:ref,digest:ref.sha256,declaration};
-  const role = {id:'author',description:'',prompt:'Full goal',backend:'codex' as const,model:'fixture',effort:'fixture'};
+  const role = {id:'author',description:'',backend:'codex' as const,model:'fixture',effort:'fixture'};
   const plan = {stages:[{id:'work',role:'author',purpose:'work' as const,after:[],instruction:'Work',},
     {id:'gate',role:'author',purpose:'gate' as const,after:['work'],commands:[],repair:{stage:'repair',returnsTo:'gate'}},
     {id:'repair',role:'author',purpose:'work' as const,after:[],instruction:'Repair',}]};

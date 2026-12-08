@@ -27,7 +27,7 @@ export async function journalFixture(patch: Partial<Brief> = {}, graph?: import(
   const bytes = Buffer.from('---\n' + JSON.stringify((({ body, ...metadata }) => metadata)(declaration)) + '\n---\n' + declaration.body);
   await initializeEvidence(journal);
   const ref = get(await putEvidence(journal, bytes)), brief = { bytes: ref, digest: ref.sha256, declaration };
-  const role = { id: 'author', description: '', prompt: 'Full task', backend: 'codex' as const, model: 'fixture', effort: 'fixture' };
+  const role = { id: 'author', description: '', backend: 'codex' as const, model: 'fixture', effort: 'fixture' };
   const configuration = { roles: [role] };
   const runtime = { path: 'runtime/.pin', sha256: digest('authored immutable runtime') };
   const unit = { run: 'Run', authority: 'synthetic-run', runtime };

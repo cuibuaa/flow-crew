@@ -9,7 +9,7 @@ belong to [operations](operations.md).
 
 | Command | Behavior |
 |---|---|
-| `flowcrew setup <brief> [--project <dir>] [--backend codex\|claude] [--config <file>] [--requester <session>]` | Admit a run, pin its runtime and prepare its project copy (bound to the calling Claude Code or Codex session unless `--requester` says otherwise); print `run` without launching work |
+| `flowcrew setup <brief> [--project <dir>] [--backend codex\|claude] [--config <file>] [--template <name>] [--requester <session>]` | Admit a run, pin its runtime and prepare its project copy (bound to the calling Claude Code or Codex session unless `--requester` says otherwise); print `run` without launching work |
 | `flowcrew start <run-id>` | Launch exactly the record returned by setup; print `run` and `operation` |
 
 The project defaults to cwd. See [configuration](configuration.md) for configuration selection and backend/model/effort precedence.
@@ -22,7 +22,7 @@ Brief input is a file path, not stdin. All options above belong to setup; start 
 the returned run id and never rereads the brief file.
 
 Setup reports `run`, the brief path and SHA-256 `briefDigest`, selected project, declared
-command IDs, effective role settings and the host-rights execution boundary. It executes
+command IDs, the [role template](configuration.md#role-templates), effective role settings and the host-rights execution boundary. It executes
 no provider or declared command and establishes no validation result. Review this result
 before starting. To change the brief, project or options, cancel and land the prepared run,
 then run setup again. A prepared but unstarted run can be cancelled and landed.

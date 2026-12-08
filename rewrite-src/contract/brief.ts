@@ -51,14 +51,14 @@ const commandSchema = z.strictObject({
   dependsOn: z.array(z.string().transform(path => path.endsWith('/') ? path.slice(0, -1) : path).pipe(pathSchema)).min(1).optional(),
   durationMs: z.number().int().positive().max(Number.MAX_SAFE_INTEGER).optional(),
 }).refine((v) => v.argv[0].length > 0, 'Command executable must not be empty');
-const resultSchema = z.strictObject({ id: idSchema, text: z.string().min(1) });
+const resultSchema = z.strictObject({ id: idSchema, text: z.string().min(1), continue: z.boolean().optional() });
 /** Declare input path, kind and optional frozen identity; content measures bytes. */
 export type Input = Immutable<z.infer<typeof inputSchema>>;
 /** Declare final output kind and original create/update/append/replace disposition; preservation is content authority. */
 export type Output = Immutable<z.infer<typeof outputSchema>>;
 /** Carry exact operator argv/env, input IDs and required flag; planners cannot redefine commands or their exit meaning. */
 export type DeclaredCommand = Immutable<z.infer<typeof commandSchema>>;
-/** Declare one opaque finite result label; membership is checked without interpreting its text or ID. */
+/** Declare a finite result label and whether accepting it starts another round. */
 export type DeclaredResult = Immutable<z.infer<typeof resultSchema>>;
 const metadataSchema = z.strictObject({
   title: z.string().optional(),

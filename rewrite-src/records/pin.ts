@@ -4,6 +4,8 @@ import { createHash } from 'node:crypto';
 import { createRequire } from 'node:module';
 import { dirname, join, relative, resolve } from 'node:path';
 import { idSchema, refSchema, type Ref, type Result } from '../contract/brief.js';
+import type { RuntimeConfig } from '../contract/runtime.js';
+import type { Stage } from '../contract/plan.js';
 
 type Entry = { path: string; sha256: string; executable: boolean };
 const hash = (bytes: Uint8Array) => createHash('sha256').update(bytes).digest('hex');
@@ -21,7 +23,8 @@ async function inventory(root: string, directory = root, sealed = false): Promis
   return entries;
 }
 /** One run owns one real copy, including the package's installed production dependency closure. */
-export async function pinRuntime(packageRoot: string, storeRoot: string, run: string, configuration?: unknown): Promise<Result<Ref>> {
+export async function pinRuntime(packageRoot: string, storeRoot: string, run: string, configuration: RuntimeConfig,
+  prompts: Readonly<Record<Stage['purpose'], Uint8Array>>): Promise<Result<Ref>> {
   if (!idSchema.safeParse(run).success) return { ok: false, kind: 'invalid', detail: 'Invalid run id' };
   const root = resolve(storeRoot, 'pins', run);
   try {
@@ -31,8 +34,10 @@ export async function pinRuntime(packageRoot: string, storeRoot: string, run: st
       mode: constants.COPYFILE_FICLONE, filter: path => !path.endsWith('/node_modules') && !path.endsWith('/.bin'),
       dereference: true });
     await copy(join(packageRoot, 'dist-rewrite'), root);
-    for (const name of ['config', 'skills', 'package.json']) await copy(join(packageRoot, name), join(root, name));
-    if (configuration) await fs.writeFile(join(root, 'config', 'runtime.json'), JSON.stringify(configuration));
+    for (const name of ['skills', 'package.json']) await copy(join(packageRoot, name), join(root, name));
+    await fs.mkdir(join(root, 'config', 'template'), { recursive: true });
+    await fs.writeFile(join(root, 'config', 'runtime.json'), JSON.stringify(configuration));
+    for (const [purpose, bytes] of Object.entries(prompts)) await fs.writeFile(join(root, 'config', 'template', purpose + '.md'), bytes);
     const dependencies = async (source: string, target: string, ancestors: readonly string[]) => {
       const metadata = JSON.parse(await fs.readFile(join(source, 'package.json'), 'utf8'));
       const require = createRequire(join(source, 'package.json'));

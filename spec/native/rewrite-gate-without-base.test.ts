@@ -20,8 +20,8 @@ beforeEach(async () => {
   vi.mocked(host.startRun).mockResolvedValue({ ok: true, value: { ...observed, state: 'active' } });
   vi.mocked(host.stopRun).mockResolvedValue({ ok: true, value: observed });
   config = await mkdtemp(join(tmpdir(), 'fcrw-gate-config-'));
-  await mkdir(join(config, 'roles'));
-  await writeFile(join(config, 'roles', 'gate.md'), 'Review the work.\n');
+  await mkdir(join(config, 'template'));
+  await writeFile(join(config, 'template', 'gate.md'), 'Review the work.\n');
 });
 afterEach(async () => { vi.clearAllMocks(); await f.close(); await rm(config, { recursive: true, force: true }); });
 

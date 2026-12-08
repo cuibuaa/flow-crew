@@ -1,7 +1,6 @@
 import { putEvidence } from '../records/state.js';
-import { reconcileRun, attendRun } from './reconcile.js';
-import { protectedStatePaths } from '../records/state.js';
-import { claim, release, workAdmission, nextLifecycle, isFinal, acceptsGuidance, pendingReceipts, attemptOpen, readRunAuthority, readIntent } from '../records/state.js';
+import { reconcileRun, attendRun, restoreAccepted, runContentScope } from './reconcile.js';
+import { claim, release, workAdmission, nextLifecycle, isFinal, acceptsGuidance, pendingReceipts, attemptOpen, readIntent } from '../records/state.js';
 import { resolve, join, dirname } from 'node:path';
 import { isDeepStrictEqual } from 'node:util';
 import type { RunProjection, OwnedProgram } from '../contract/runtime.js';
@@ -10,7 +9,6 @@ import { observeRun, startRun, isUnconfirmedClosure, type Claim } from '../host/
 import { openJournal, openWriter, appendEvents } from '../records/state.js';
 import { readProjection } from '../records/state.js';
 import { validateRecordRef } from '../records/evidence.js';
-import { validateRecordLayout } from '../records/content.js';
 import { settleFrozenInputs, readCheckpoint, materializeCheckpoint, captureTree } from '../records/content.js';
 import { type AdmittedPlan } from '../contract/plan.js';
 import { admitLaunch } from '../core/admission.js';
@@ -243,7 +241,8 @@ export async function runUnitEntry(location: RunLocation, unit: RunRef, services
       let recovery = refreshed.value;
       let verifiedInputs = false;
       const restore = async (): Promise<Result<true>> => {
-        const checkpoint = recovery.restoring ? recovery.checkpoints.find(item => item.id === recovery.restoring) : recovery.checkpoints.at(-1);
+        const selected = recovery.restoring ?? recovery.materialized?.checkpoint;
+        const checkpoint = selected ? recovery.checkpoints.find(item => item.id === selected) : recovery.checkpoints.at(-1);
         if (!checkpoint) return { ok: true, value: true };
         if (checkpoint.state !== 'safe') return refusal('conflict', 'Quarantined checkpoint cannot execute');
         const stored = await readCheckpoint(journal.value, checkpoint.id); if (!stored.ok) return stored;
@@ -295,6 +294,11 @@ export async function runUnitEntry(location: RunLocation, unit: RunRef, services
         if (!recorded.ok) return recorded;
       }
     }
+    if (!isUnconfirmedClosure(result) && !(result.ok && ['complete', 'accepted_blocked'].includes(result.value.status))) {
+      const stopped = await readProjection(journal.value); if (!stopped.ok) return stopped;
+      const restored = await restoreAccepted(location, writer, stopped.value, project.value);
+      if (!restored.ok) return restored;
+    }
     return result;
   };
   return withClaims(execute, claims, () => attentionWriter);
@@ -327,17 +331,7 @@ async function scopeFor(location: RunLocation, launch: Launch, writer: Writer, p
   const runtimeRoot = dirname(join(resolve(location.storeRoot), launch.runtime.path));
   if (resolve(services.configRoot) !== join(runtimeRoot, 'config') || !isDeepStrictEqual(services.configuration.roles, launch.roles))
     return refusal('conflict', 'Configuration does not match pinned launch');
-  const layout = await validateRecordLayout({ location, project: launch.project, protectedRoots: [writer.journal.root, runtimeRoot,
-    ...protectedStatePaths(location.database)] });
-  if (!layout.ok) return layout;
-  const authority = readRunAuthority(writer.journal); if (!authority.ok) return authority;
-  return {
-    ok: true, value: {
-      journal: writer.journal, layout: layout.value, brief: launch.brief,
-      inputBaseline: launch.setup.inputs, outputBaseline: launch.setup.outputs, projectClaim,
-        authority: authority.value
-    }
-  };
+  return runContentScope(location, launch, writer, projectClaim);
 }
 function entryProgram(location: RunLocation, launch: Launch, services: RunServices): OwnedProgram {
   const runtimeRoot = dirname(join(resolve(location.storeRoot), launch.runtime.path));

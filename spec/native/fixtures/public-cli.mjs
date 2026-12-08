@@ -320,12 +320,9 @@ export async function publicAcceptance({ packageRoot, scenario, evidenceDirector
   /** @type {Record<string,any>} */
   let report = { scenario, packageRoot, root, platform: process.platform };
   for (const path of [source, home, bin, fcHome]) await fs.mkdir(path);
-  // The role text the engine must hand each stage: the shipped file composed with the role's own prompt by the engine's one composer.
-  /** @param {string} purpose */
-  const rolePrompt = purpose => 'Return the typed ' + purpose + ' result.';
-  const { roleInstruction } = await load('exec/input.js');
+  // The provider must receive the selected template's text in its own instruction channel.
   const roleText = Object.fromEntries(await Promise.all(['work', 'gate'].map(async purpose =>
-    [purpose, roleInstruction(await fs.readFile(join(packageRoot, 'config/roles', purpose + '.md'), 'utf8'), rolePrompt(purpose))])));
+    [purpose, (await fs.readFile(join(packageRoot, 'config/templates/engineering', purpose + '.md'), 'utf8')).trim()])));
   const fixture = { gitBase: { head: '', index: '' }, root, scenario, recovery, trace, socket, release, roleText, input:join(root,'external-input.txt'), preload: '', ca: join(root, 'explicit-ca'), nativeTmp: join(root, 'explicit-native-tmp') };
   await fs.writeFile(join(root, 'fixture.json'), JSON.stringify(fixture));
   // Copy raw module bytes: a test runner may transform imported functions, so
@@ -508,7 +505,7 @@ assert.equal(git('-C',${JSON.stringify(other)},'rev-parse','HEAD'),${JSON.string
     const backend = scenario === 'host-codex' ? 'codex' : 'claude';
     await fs.writeFile(custom, JSON.stringify({ ...config,
       ...(scenario === 'host-claude' ? {bounds:{actions:908172635},adapterInputLimitChars:{codex:908172636,claude:908172637}} : {}), sharedCaches: [source], devices: ['missing'], providerHomes: { ignored: true },
-      roles: ['work', 'gate'].map(purpose => ({ id: purpose, description: purpose, prompt: rolePrompt(purpose),
+      roles: ['work', 'gate'].map(purpose => ({ id: purpose, description: purpose,
         // fixed-mixed: work runs on Codex, review on Claude, each with its own backend's default model and effort.
         ...scenario === 'fixed-mixed' ? { backend: purpose === 'work' ? 'codex' : 'claude', model: 'default', effort: 'default' }
           : { backend, model: 'synthetic-model', effort: 'low' } })) }));

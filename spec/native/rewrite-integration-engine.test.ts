@@ -122,7 +122,7 @@ it('main-bound ProcessPorts authenticate real journal evidence and refuse same-s
   const storeRoot = join(root, 'store'), runtimeRoot = join(storeRoot, 'pins/EngineIntegration');
   await mkdir(join(runtimeRoot, 'config'), { recursive: true });
   const configuration = Buffer.from(JSON.stringify({
-    roles: [{ id: 'declared_role', description: 'No model called', prompt: 'Explicit prompt', backend: 'claude',
+    roles: [{ id: 'declared_role', description: 'No model called', backend: 'claude',
      model: 'declared-model', effort: 'low' }], devices: ['/dev/null'], providerHomes: { codex: [],
      claude: [] },
   }));

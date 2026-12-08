@@ -180,8 +180,8 @@ it.each(['rejected_irreparable','rejected_repairable'] as const)('corrects a ref
   await f.admit();
   evidenceBytes().set(f.brief.bytes.path,evidenceBytes().get('authored/'+f.brief.digest)!);
   const config = join(f.root,'feedback-config');
-  await mkdir(join(config,'roles'),{recursive:true});
-  await writeFile(join(config,'roles','gate.md'),'Judge the brief.');
+  await mkdir(join(config,'template'),{recursive:true});
+  await writeFile(join(config,'template','gate.md'),'Judge the brief.');
   vi.spyOn(content,'changeSince').mockResolvedValue({ok:true,value:{patch:'change.patch',stat:'',otherRoots:[],unpatched:0,baseCommand:'true'}});
   const {ports,seen} = workflowFixture(f), native = ports.attempt;
   ports.attempt = async (request: AttemptRequest) => {

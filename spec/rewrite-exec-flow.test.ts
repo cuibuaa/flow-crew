@@ -29,7 +29,7 @@ vi.mock('../dist-rewrite/host/process.js', async (original) => ({
 const get = <T>(result: Result<T>): T => { if (!result.ok)
   throw new Error(result.detail); return result.value; };
 const encoder = new TextEncoder(), decoder = new TextDecoder();
-const h = (text: string) => createHash('sha256').update(text).digest('hex');
+const h = (text: string | Uint8Array) => createHash('sha256').update(text).digest('hex');
 let root: string, scope: ContentScope, request: AttemptRequest, context: ExecutionContext, events: JournalEvent[];
 let blobs: Map<string, Uint8Array>, writer: Writer, ports: ProcessPorts, tree: string, inputRefs: Ref[];
 let reservation: Reservation | null, processReceipt: ProcessReceipt;
@@ -100,7 +100,7 @@ beforeEach(async () => {
   const stage = { id: 'stage', purpose: 'work' as const, role: 'role', instruction: 'current stage goal', after: [], };
   const address = { run: 'run', stage: 'stage', attempt: 'attempt', invocation: 1 };
   request = { address, brief: scope.brief, stage, plan: { revision: 'revision', digest: h('plan'), executed: [], plan: { stages: [stage] } },
-    role: { id: 'role', backend: 'codex', model: 'declared-model', effort: 'declared-effort', prompt: 'Exact role prompt {unchanged}',
+    role: { id: 'role', backend: 'codex', model: 'declared-model', effort: 'declared-effort',
      description: '' },
     invocation: { charge: 'work', address: { kind: 'stage', ...address } }, evidence: [],
     context: { purpose: 'work', criterionIds: ['criterion'], resultIds: [], roleIds: ['role'], commandIds: ['check'], checkpointIds: [],
@@ -110,9 +110,9 @@ beforeEach(async () => {
   writer = { journal: scope.journal, owner, epoch: 'epoch', kind: 'execution', cursor: 0 };
   context = { scope, process: ports, adapter: { invoke: vi.fn() }, configRoot: join(root, 'runtime', 'config'), privateEnvironment: {
    PATH: '/explicit/tools', PRIVATE_MARKER: 'synthetic' }, abort: new AbortController().signal };
-  await mkdir(join(context.configRoot, 'roles'), { recursive: true });
+  await mkdir(join(context.configRoot, 'template'), { recursive: true });
   for (const purpose of ['work', 'gate'])
-    await writeFile(join(context.configRoot, 'roles', `${purpose}.md`), `Exact ${purpose} purpose prompt\n`);
+    await writeFile(join(context.configRoot, 'template', `${purpose}.md`), `Exact ${purpose} purpose prompt\n`);
   await mkdir(scope.layout.project);
   event({ type: 'admitted', launch: { plan: undefined, run: 'run', project: scope.layout.project, brief: scope.brief, roles: [request.role],
       runtime: briefRef, setup: { project: 'source', target: scope.layout.project, brief: scope.brief.digest, inputs: [], outputs: [],
@@ -178,7 +178,7 @@ describe('input composition', () => {
     const schema = answerSchema(request.context);
     const result = get(await composeInput(request, schema, scope, context.configRoot, tree));
     const text = await read(result.input);
-    expect(result.instruction).toBe(`Exact ${kind} purpose prompt\n\nExact role prompt {unchanged}`);
+    expect(result.instruction).toBe(`Exact ${kind} purpose prompt`);
     expect(() => JSON.parse(text)).toThrow();
     expect(text).toContain(scope.brief.declaration.body);                       // verbatim: braces, newline and Unicode survive
     expect(text).not.toContain('\\n');
@@ -275,10 +275,22 @@ describe('input composition', () => {
     expect(text).toContain('## Declared outputs\n\n- report.txt (file, replace)');
     expect(text).toContain('## Declared commands\n\n- check (required): B=2 A=1 explicit-program "literal arg"');
   });
-  it('sends the role text alone when the role has no prompt of its own', async () => {
-    request = { ...request, role: { ...request.role, prompt: '' } };
-    project({ launch: { setup: { project: sourceCopy(), tree: h('base-tree') }, roles: [request.role] } });
-    expect((await compose()).instruction).toBe('Exact work purpose prompt');
+  it('sends no role text for the empty research work file', async () => {
+    const bytes = await readFile(new URL('../config/templates/research/work.md', import.meta.url));
+    expect(bytes).toHaveLength(0);
+    await writeFile(join(context.configRoot, 'template', 'work.md'), bytes);
+    expect((await compose()).instruction).toBe('');
+  });
+  it.each([
+    ['work', '3294d9b31dcda923f1e9d994e86ccff81f34c229915ac4f1267f5ab566962e82', '33371b7d19511f001ab1e84b50a79d6eb23dd5ca0577a4856f475fc4e095ae6c'],
+    ['gate', '8065efb4793ef1a3b98100bc06ffbe4f3f8d1026249e5bce7584b565cdcef8d2', '24f1eb68860cb27e3b9b87239a7bbc1f8b5f9b924c1700f41e702cdb0e31d33e'],
+  ] as const)('retains the 0.12.4 %s file and composed instruction byte for byte', async (kind, file, instruction) => {
+    purpose(kind);
+    const bytes = await readFile(new URL(`../config/templates/engineering/${kind}.md`, import.meta.url));
+    expect(h(bytes)).toBe(file);
+    await writeFile(join(context.configRoot, 'template', kind + '.md'), bytes);
+    expect(h((await compose()).instruction)).toBe(instruction);
+    if (kind === 'gate') expect(await readFile(new URL('../config/templates/research/gate.md', import.meta.url))).toEqual(bytes);
   });
   it('lists one line per command with its exit and a log file holding both streams', async () => {
     const check = await receipt('check', { state: 'complete', exit: 1 }, 'the stdout', 'the stderr');

@@ -10,6 +10,10 @@ retained as reported release history, not current guarantees or benchmark eviden
 
 ## [Unreleased]
 
+- Setup selects role prompts with `--template <name>` and pins the selected bytes. The default is `engineering`.
+- Delete `roles[].prompt` from runtime configuration and move the role text to a [user template](guide/configuration.md#role-templates). Setup refuses runtime files that still set the field.
+- Brief results can declare `continue: true` to start another work round after acceptance.
+
 ## [0.12.4] - 2026-12-06
 
 ### Changed

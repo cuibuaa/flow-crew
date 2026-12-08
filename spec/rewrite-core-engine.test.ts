@@ -88,6 +88,9 @@ it('admits an engine-required final command after reconciliation even when the a
 
 it('marks an interrupted required request incomplete instead of substituting an older success at delivery', async () => {
   const p=coreProjection(true),checkpoint=p.checkpoints.at(-1)!,ref=checkpoint.manifest;
+  const [gate]=p.attempts;
+  if (gate.answer?.kind !== 'gate') throw Error('Fixture needs a review');
+  const resultLabel={id:'again',text:'Continue after acceptance',continue:true};
   const command={id:'Check',argv:['synthetic-check'],env:{},inputs:[],required:true};
   const key={tree:checkpoint.tree,declaration:commandDeclarationIdentity(command),inputHashes:[],context:'d'.repeat(64),
     generation:{...ref,sha256:checkpoint.tree}};
@@ -95,10 +98,11 @@ it('marks an interrupted required request incomplete instead of substituting an 
     after:checkpoint.tree,delta:ref,spent:{durationMs:1}};
   const invocation={charge:'command' as const,address:{kind:'stage' as const,...checkpoint.address}};
   const measured={key,identity:'Check',state:'committed' as const,invocation,receipt};
-  const current={...p,brief:{...p.brief,declaration:{...p.brief.declaration,commands:[command]}},
+  const current={...p,brief:{...p.brief,declaration:{...p.brief.declaration,commands:[command],results:[resultLabel]}},
+    attempts:[{...gate,answer:{kind:'gate' as const,answer:{...gate.answer.answer,result:resultLabel.id}}}],
     reservations:[measured],commands:[receipt],lineage:[{kind:'command' as const,receipt},{kind:'checkpoint' as const,checkpoint}]};
   expect(await decidePublication(journal,current,checkpoint,{preserved:true,artifacts:[],detail:''}))
-    .toMatchObject({ok:true,value:{status:'complete'}});
+    .toMatchObject({ok:true,value:{status:'complete',continuedFrom:checkpoint.id}});
   const unknown={key:{...key,context:'f'.repeat(64)},identity:'Check',
     invocation:{...invocation,address:{...invocation.address,attempt:'Interrupted'}},state:'closed-unmeasured' as const};
   for (const address of [unknown.invocation.address, invocation.address]) {
@@ -108,7 +112,10 @@ it('marks an interrupted required request incomplete instead of substituting an 
       {...unknown,invocation:{...invocation,address}}]},checkpoint,{preserved:true,artifacts:[],detail:''});
     expect(result).toMatchObject({ok:true,value:{status:'incomplete',reason:'command_unfinished',
       detail:expect.not.stringContaining('flowcrew resume')}});
-    if (result.ok) expect(result.value.detail).toContain(JSON.stringify(address));
+    if (result.ok) {
+      expect(result.value.detail).toContain(JSON.stringify(address));
+      expect(result.value.continuedFrom).toBeUndefined();
+    }
   }
 });
 
