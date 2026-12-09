@@ -406,11 +406,17 @@ export async function runWorkflow(request: WorkflowRequest): Promise<Result<Conc
       const evidence = [...projection.attempts.flatMap(receipt => [...(receipt.answerRef ? [receipt.answerRef] : []), ...receipt.evidence]),
         ...projection.received.filter(raw => !projection.attempts.some(receipt => isDeepStrictEqual(receipt.address, raw.address)))
           .flatMap(raw => [raw.audit, ...raw.evidence])];
+      // One rule for every group size. A member observes its own opening and calls its port; its `finally` only marks it ended.
+      // Once all members settle: returned replies are settled in dispatch order (finished work is durable), then the first rejected member
+      // in dispatch order is rethrown unchanged (the activation boundary owns its diagnostic; the end observation is skipped, as for a
+      // single author), else a pending timer observation error, else one end-of-activity observation for all members.
+      const members: {activity: ExecutionActivity}[] = [];
       const invoke = async (author: typeof group[number], index: number): Promise<Result<AttemptReceipt>> => {
         const invocation = paid[index];
         const current: {activity: ExecutionActivity} = {activity:{
           invocation,source:stage.purpose === 'gate' ? 'gate' : 'author',stage:stage.id,state:'current',lastEventAt:null,lastTool:null,
           summary:null,toolRunning:false,observation:'unknown'}};
+        members[index] = current;
         active.add(current);
         try {
           await observe();
@@ -423,33 +429,38 @@ export async function runWorkflow(request: WorkflowRequest): Promise<Result<Conc
               ? [{ intent: intent.id, cursor: intent.expectedCursor, intervention: intent.intervention }] : []) } : {}) });
         } finally {
           current.activity={...current.activity,state:'ended',toolRunning:false};
-          try { await observe(); } finally { active.delete(current); }
         }
       };
       const replies = await Promise.allSettled(group.map(invoke));
-      if (snapshot) await snapshot;
       let failure: Extract<Result<never>, {ok:false}> | undefined, usable = false;
       let lastDecision: {decision: RetryDecision; receipt: AttemptReceipt} | undefined;
-      for (const [index, reply] of replies.entries()) {
-        const invoked = reply.status === 'fulfilled' ? reply.value : {ok:false as const, kind:'unknown' as const,detail:String(reply.reason)};
-        if (!invoked.ok) { failure ??= invoked; opened = false; continue; }
-        const receiptAddress = group[index].address;
-        returned = {address:receiptAddress,receipt:invoked.value};
-        const settled = await settle(projection, invoked.value, writer, scope, budgetEnd);
-        const settledSnapshot = await retain();
-        if (!settledSnapshot.ok) return settledSnapshot;
-        const receipt = projection.attempts.find(receipt => isDeepStrictEqual(receipt.address, receiptAddress));
-        if (!receipt && settled.ok) return { ok:false, kind:'unknown', detail:'Settlement receipt unavailable' };
-        const effective = receipt ?? invoked.value;
-        usable ||= settled.ok && workUsable(effective);
-        lastDecision = {decision:decideRetry({projection, receipt:effective, settlement:settled}), receipt:effective};
-        if (branching && !settled.ok && !projection.conclusion) failure ??= settled;
-        if (branching && settled.ok && settled.value.frozen.state === 'quarantined')
-          failure ??= {ok:false,kind:'conflict',detail:'Frozen restoration not proven'};
-      }
-      retry = undefined;
+      try {
+        if (snapshot) await snapshot;
+        for (const [index, reply] of replies.entries()) {
+          if (reply.status === 'rejected') continue;
+          const invoked = reply.value;
+          if (!invoked.ok) { failure ??= invoked; opened = false; continue; }
+          const receiptAddress = group[index].address;
+          returned = {address:receiptAddress,receipt:invoked.value};
+          const settled = await settle(projection, invoked.value, writer, scope, budgetEnd);
+          const settledSnapshot = await retain();
+          if (!settledSnapshot.ok) return settledSnapshot;
+          const receipt = projection.attempts.find(receipt => isDeepStrictEqual(receipt.address, receiptAddress));
+          if (!receipt && settled.ok) return { ok:false, kind:'unknown', detail:'Settlement receipt unavailable' };
+          const effective = receipt ?? invoked.value;
+          usable ||= settled.ok && workUsable(effective);
+          lastDecision = {decision:decideRetry({projection, receipt:effective, settlement:settled}), receipt:effective};
+          if (branching && !settled.ok && !projection.conclusion) failure ??= settled;
+          if (branching && settled.ok && settled.value.frozen.state === 'quarantined')
+            failure ??= {ok:false,kind:'conflict',detail:'Frozen restoration not proven'};
+        }
+        retry = undefined;
+        const rejected = replies.find((reply): reply is PromiseRejectedResult => reply.status === 'rejected');
+        if (rejected) throw rejected.reason;
+        if (observationError) throw observationError;
+        await observe();
+      } finally { for (const member of members) active.delete(member); }
       if (failure) return failure;
-      if (observationError) throw observationError;
       if (projection.conclusion && nextLifecycle(projection.status, 'run') === null) return await finish(projection.conclusion);
       if (branching && usable) {
         const completed = await commit([{type:'stage_settled',stage:stage.id,state:'settled',evidence:[]}]);
