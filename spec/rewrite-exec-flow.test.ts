@@ -196,6 +196,12 @@ describe('input composition', () => {
     for (const copied of ['"properties"', '"additionalProperties"', '"oneOf"', '"anyOf"', 'remainingWork', 'baseRevision', 'sha256', 'evidenceRoot',
       '"checkpoint"', tree, scope.journal.root]) expect(text).not.toContain(copied);
   });
+  it.each(['work', 'gate'] as const)('keeps the main-branch %s message for an ordinary brief', async kind => {
+    purpose(kind);
+    project();
+    const result = await compose();
+    expect((await read(result.input)).replaceAll(root, '<fixture>')).toMatchSnapshot();
+  });
   it('names the working copy and the read-only source, and maps source paths onto the copy', async () => {
     project();
     const text = await read((await compose()).input);
@@ -284,13 +290,12 @@ describe('input composition', () => {
   it.each([
     ['work', '3294d9b31dcda923f1e9d994e86ccff81f34c229915ac4f1267f5ab566962e82', '33371b7d19511f001ab1e84b50a79d6eb23dd5ca0577a4856f475fc4e095ae6c'],
     ['gate', '8065efb4793ef1a3b98100bc06ffbe4f3f8d1026249e5bce7584b565cdcef8d2', '24f1eb68860cb27e3b9b87239a7bbc1f8b5f9b924c1700f41e702cdb0e31d33e'],
-  ] as const)('retains the 0.12.4 %s file and composed instruction byte for byte', async (kind, file, instruction) => {
+  ] as const)('retains the 0.12.4 engineering %s file and composed instruction byte for byte', async (kind, file, instruction) => {
     purpose(kind);
     const bytes = await readFile(new URL(`../config/templates/engineering/${kind}.md`, import.meta.url));
     expect(h(bytes)).toBe(file);
     await writeFile(join(context.configRoot, 'template', kind + '.md'), bytes);
     expect(h((await compose()).instruction)).toBe(instruction);
-    if (kind === 'gate') expect(await readFile(new URL('../config/templates/research/gate.md', import.meta.url))).toEqual(bytes);
   });
   it('lists one line per command with its exit and a log file holding both streams', async () => {
     const check = await receipt('check', { state: 'complete', exit: 1 }, 'the stdout', 'the stderr');

@@ -12,7 +12,8 @@ export type InvocationAccount = Pick<RunProjection, 'run' | 'cursor' | 'status' 
 export type InvocationRequest = {
   readonly activeInterval: Id;
 } & (
-  | { readonly charge: Exclude<Invocation['charge'], 'command'>; readonly address: Extract<InvocationSite, { kind: 'stage' }>; readonly command?: never }
+  | { readonly charge: Exclude<Invocation['charge'], 'command'>; readonly address: Extract<InvocationSite, { kind: 'stage' }>;
+      readonly branch?: Invocation['branch']; readonly command?: never }
   | { readonly charge: 'command'; readonly address: InvocationSite; readonly command: { readonly id: Id; readonly key: CommandKey } }
 );
 
@@ -56,7 +57,7 @@ export async function reserveInvocation(request: InvocationRequest, projection: 
     return { ok: false, kind: 'unknown', detail: 'Unsettled command reservation' };
   const invocation: Invocation = request.charge === 'command'
     ? { charge: 'command', address: request.address }
-    : { charge: request.charge, address: request.address };
+    : { charge: request.charge, address: request.address, ...(request.branch ? {branch: request.branch} : {}) };
   if (request.charge === 'command') {
     const reserved = await reserveCommand(writer, cursor, request.command.id, request.command.key, invocation);
     if (!reserved.ok) return reserved;
@@ -85,7 +86,7 @@ export function decideRetry(request: RetryRequest): RetryDecision {
   // Only native/settlement-produced endings select a live retry policy. Retired
   // provider categories still decode, but have no verified native classification.
   const policy: Partial<Record<AttemptReceipt['ending'], 'settled' | 'correction' | 'isolation'>> = {
-    delivered: 'settled', invalid_answer: 'correction', isolation_failure: 'isolation',
+    delivered: 'settled', time_box: 'settled', invalid_answer: 'correction', isolation_failure: 'isolation',
   };
   const action = policy[receipt.ending];
   if (action === 'settled') return { kind: 'settled' };
@@ -116,14 +117,16 @@ export function reduceOutcome(previous: Backstop, event: { settlement: string; o
 }
 
 /** Contextual settlement, completion and park are committed in the caller's same state transaction. */
-export function outcomeFacts(projection: RunProjection, receipt: AttemptReceipt, stage: StageState, usable: boolean, rejected = false): JournalPayload[] {
+export function outcomeFacts(projection: RunProjection, receipt: AttemptReceipt, stage: StageState, usable: boolean, rejected = false,
+  budgetEnd?: Conclusion): JournalPayload[] {
   const gate = usable || rejected ? effectiveGate(receipt) : undefined;
   const completed = usable && !stage.completed && (!gate || gate.outcome === 'accepted' || gate.outcome === 'accepted_blocked');
   const backstop = reduceOutcome(projection.backstop, describeOutcome(receipt, stage.obligation, completed, gate));
   const park = backstop.gateSuffix >= 3 || backstop.failureSuffix >= 4;
   const fatal = gate?.outcome === 'rejected_irreparable';
   return [{ type: 'outcome_settled', address: receipt.address, obligation: stage.obligation, completed, backstop },
-    ...(fatal ? [{type:'lifecycle' as const,conclusion:{status:'failed' as const,reason:'gate_irreparable' as const,detail:'Independent gate refused delivery',...(receipt.answerRef?{authoredGate:receipt.answerRef}:{})}}] : park ? [{ type: 'lifecycle' as const, conclusion: { status: 'parked' as const, reason: 'backstop' as const,
+    ...(gate && budgetEnd && (fatal || park) ? [{type:'lifecycle' as const,conclusion:budgetEnd}]
+      : fatal ? [{type:'lifecycle' as const,conclusion:{status:'failed' as const,reason:'gate_irreparable' as const,detail:'Independent gate refused delivery',...(receipt.answerRef?{authoredGate:receipt.answerRef}:{})}}] : park ? [{ type: 'lifecycle' as const, conclusion: { status: 'parked' as const, reason: 'backstop' as const,
       detail: backstop.gateSuffix >= 3 ? 'C2 gate suffix reached 3' : 'C2 failure suffix reached 4' } }] : [])];
 }
 

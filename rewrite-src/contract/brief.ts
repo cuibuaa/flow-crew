@@ -44,13 +44,17 @@ const outputSchema = z.strictObject({
   path: declaredPathSchema, kind: z.enum(['file', 'directory']),
   existing: z.enum(['create', 'update', 'append', 'replace']),
 });
+const positiveInteger = z.number({ error: 'Expected a positive integer' }).int({ error: 'Expected a positive integer' })
+  .positive({ error: 'Expected a positive integer' });
 const commandSchema = z.strictObject({
   id: idSchema, argv: z.array(z.string().refine((v) => !v.includes('\0'))).min(1),
   env: z.record(z.string().regex(/^[A-Za-z_][A-Za-z0-9_]*$/), z.string().refine((v) => !v.includes('\0'))),
   inputs: z.array(idSchema), required: z.boolean(),
   dependsOn: z.array(z.string().transform(path => path.endsWith('/') ? path.slice(0, -1) : path).pipe(pathSchema)).min(1).optional(),
   durationMs: z.number().int().positive().max(Number.MAX_SAFE_INTEGER).optional(),
-}).refine((v) => v.argv[0].length > 0, 'Command executable must not be empty');
+  score: z.strictObject({ direction: z.enum(['max', 'min']) }).optional(),
+}).refine((v) => v.argv[0].length > 0, 'Command executable must not be empty')
+  .refine(v => !v.score || v.required, {path: ['score'], message: 'Only a required command can declare score'});
 const resultSchema = z.strictObject({ id: idSchema, text: z.string().min(1), continue: z.boolean().optional() });
 /** Declare input path, kind and optional frozen identity; content measures bytes. */
 export type Input = Immutable<z.infer<typeof inputSchema>>;
@@ -67,6 +71,7 @@ const metadataSchema = z.strictObject({
   commands: z.array(commandSchema), results: z.array(resultSchema),
   allowBlocked: z.boolean(),
   decompose: z.boolean().optional(),
+  roundDurationMs: positiveInteger.optional(), runDurationMs: positiveInteger.optional(), branches: positiveInteger.optional(),
 }).superRefine((brief, ctx) => {
   const unique = (values: string[], label: string) => {
     if (new Set(values).size !== values.length)
@@ -76,6 +81,8 @@ const metadataSchema = z.strictObject({
     unique(brief[key].map((v) => v.id), `${key} id`);
   unique(brief.inputs.map((v) => v.path), 'input path');
   unique(brief.outputs.map((v) => v.path), 'output path');
+  if (brief.commands.filter(command => command.score).length > 1)
+    ctx.addIssue({ code: 'custom', message: 'Only one command can declare score' });
   const inputs = new Set(brief.inputs.map((v) => v.id));
   for (const command of brief.commands) {
     unique(command.inputs, 'command input');

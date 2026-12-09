@@ -13,6 +13,9 @@ retained as reported release history, not current guarantees or benchmark eviden
 - Setup selects role prompts with `--template <name>` and pins the selected bytes. The default is `engineering`.
 - Delete `roles[].prompt` from runtime configuration and move the role text to a [user template](guide/configuration.md#role-templates). Setup refuses runtime files that still set the field.
 - Brief results can declare `continue: true` to start another work round after acceptance.
+- Briefs can time-box authors with `roundDurationMs` and retain the last accepted tree at `runDurationMs`.
+  `branches` tries several candidates in parallel, and a scored required command ranks them after authors stop.
+  The research gate checks the integrity of the chosen measurement.
 
 ## [0.12.4] - 2026-12-06
 

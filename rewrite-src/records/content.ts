@@ -2,8 +2,9 @@ import { putEvidence } from './state.js';
 import type { RunAuthority, RunLocation } from '../contract/runtime.js';
 import type { AdmittedBrief, Hash, Ref, Result } from '../contract/brief.js';
 import { type AttemptAddress, type Checkpoint, type CheckpointId, type Journal, type OutputReceipt, type Writer } from '../contract/runtime.js';
-import { inOperation, probeOwner, nativeTool, nativeSpawn, nativeOutput, sourceGit, publishNoReplace, type Claim } from '../host/process.js';
+import { inOperation, probeOwner, nativeTool, nativeExec, nativeSpawn, nativeOutput, sourceGit, publishNoReplace, type Claim } from '../host/process.js';
 import { createHash, randomUUID } from 'node:crypto';
+import * as fs from 'node:fs/promises';
 import { lstat, realpath, rm, open, appendFile } from 'node:fs/promises';
 import { constants, createReadStream, type PathLike } from 'node:fs';
 import { basename, dirname, isAbsolute, join, resolve, relative, sep } from 'node:path';
@@ -26,6 +27,17 @@ export interface ContentScope {
   readonly outputBaseline: readonly Ref[];
   readonly projectClaim: Claim;
   readonly authority: RunAuthority;
+  readonly branch?: AttemptAddress;
+}
+
+const branchProject = (scope: ContentScope, address: AttemptAddress) =>
+  join(scope.layout.location.storeRoot, 'work', scope.layout.location.run, 'branches', address.attempt);
+
+export function branchScope(scope: ContentScope, address: AttemptAddress): ContentScope {
+  const project = branchProject(scope, address);
+  return {...scope, branch: address, layout: {...scope.layout, project}, authority: {
+    ...scope.authority, outputs: scope.authority.outputs.map(output => ({...output, absolute: resolve(project, output.path)})),
+  }};
 }
 
 /** The baseline manifest authenticates the declaration path as part of its content identity. */
@@ -102,7 +114,10 @@ async function canonical(path: string, missing = false): Promise<void> {
 }
 async function safeScope(scope: ContentScope): Promise<void> {
   known(await validateRecordLayout(scope.layout));
-  if (resolve(scope.projectClaim.resource) !== scope.layout.project) fail('conflict', 'Project claim names another resource');
+  const claimed = resolve(scope.projectClaim.resource);
+  if (scope.branch
+    ? claimed !== scope.authority.project || scope.layout.project !== branchProject(scope, scope.branch)
+    : claimed !== scope.layout.project) fail('conflict', 'Project claim names another resource');
   const owner = await probeOwner(scope.projectClaim.owner);
   if (owner === 'unknown') fail('unknown', 'Project owner is unknown');
   if (owner !== 'live') fail('conflict', 'Project claim owner is not live');
@@ -160,6 +175,74 @@ async function canonicalDirectory(path: string): Promise<string> {
 /** The source's index entries, read once through the single source-read owner; Git's own read-time housekeeping applies. */
 export async function sourceIndex(source: string): Promise<Buffer> {
   return nativeOutput(await sourceGit(source, ['ls-files', '--stage', '-z'])).catch(error => fail('invalid', String(error)));
+}
+
+export function copyProject(journal: Journal, source: string, target: string): Promise<Result<null>> {
+  return recordOperation(journal, 'construct', {module: import.meta.url, method: 'importTask', args: [source, target, true]});
+}
+
+/** Native selective import into fresh private staging. */
+export async function importTask(source: string, target: string, workspace: boolean): Promise<Result<null>> {
+  return result(async () => {
+    const parent = dirname(target);
+    let staging: string | undefined;
+    try {
+      await fs.mkdir(parent, { recursive: true });
+      staging = await fs.mkdtemp(join(parent, '.import-'));
+      const stat = await fs.lstat(source);
+      // The copier's working directory is the staging directory, so the source operand must not depend on the caller's.
+      const operand = resolve(source) + (stat.isDirectory() ? '/' : '');
+      // The copier runs inside the staging directory and names its destination relatively. A Unix socket entry is
+      // created by binding a path built from the destination operand, and bind(2) accepts at most 104 bytes on macOS
+      // (108 on Linux; unix(7) and the macOS sys/un.h). openrsync, the macOS system rsync, fails with EINVAL
+      // ("mkstempsock") when the operand is an absolute path past that limit, and run directories under a long
+      // home or TMPDIR are. A relative operand is bounded by its own length, not by where the run lives.
+      const copy = stat.isDirectory() ? 'content/' : 'content', destination = staging + '/' + copy;
+      if (stat.isDirectory()) await fs.mkdir(destination);
+      const args = ['--recursive', '--links', '--perms', '--times', '--devices', '--specials', '--super',
+        ...(workspace ? ['--exclude=/.git'] : [])];
+      const copier = await nativeTool('rsync');
+      try { await nativeExec([copier, ...args, '--', operand, copy], { env: {}, cwd: staging }); }
+      catch (error) { return fail('invalid', String(error)); }
+      if (workspace && stat.isDirectory()) {
+        const git = await nativeTool('git');
+        const probe = await sourceGit(source, ['rev-parse', '--show-toplevel']);
+        let top = ''; probe.child.stdout.on('data', chunk => top += chunk); probe.child.stderr.resume(); probe.child.stdin.end();
+        if (await probe.done === 0 && top === await fs.realpath(source) + '\n') {
+          const repository = join(staging, 'repository');
+          const run = (args: string[]) => nativeExec([git, ...args], { env: {}, cwd: destination });
+          await nativeOutput(await sourceGit(source, ['clone', '--no-checkout', '--no-hardlinks', '--template=', '--dissociate', '--', operand, repository]));
+          await fs.rename(join(repository, '.git'), join(destination, '.git'));
+          await run(['remote', 'remove', 'origin']);
+          await run(['config', 'core.filemode', (await nativeOutput(await sourceGit(source,
+            ['config', '--bool', '--default=true', 'core.filemode']))).toString().trim()]);
+          // Rebuild the index, including staged/conflicted entries, without source index extensions or worktree links.
+          const index = await sourceIndex(source);
+          await nativeOutput(nativeSpawn([git, 'update-index', '-z', '--index-info'], { env: {}, cwd: destination }), index);
+          // Clone omits staged-only objects in shallow sources; transport only missing index objects.
+          const objects = [...new Set(index.toString('latin1').split('\0').filter(Boolean)
+            .map(entry => entry.slice(0, entry.indexOf('\t')).split(' ')).filter(([mode]) => mode !== '160000').map(([, oid]) => oid))];
+          const checked = await nativeOutput(nativeSpawn([git, 'cat-file', '--batch-check'], { env: {}, cwd: destination }),
+            Buffer.from(objects.map(oid => oid + '\n').join('')));
+          const missing = checked.toString().split('\n').filter(line => line.endsWith(' missing')).map(line => line.split(' ')[0]);
+          if (missing.length) {
+            const packed = await sourceGit(source, ['pack-objects', '--stdout']);
+            const imported = nativeSpawn([git, 'index-pack', '--stdin'], { env: {}, cwd: destination });
+            let errors = '';
+            for (const child of [packed.child, imported.child]) {
+              child.stderr.on('data', chunk => errors += chunk); child.stdin.on('error', () => undefined);
+            }
+            packed.child.stdin.end(missing.join('\n') + '\n'); imported.child.stdout.resume();
+            packed.child.stdout.pipe(imported.child.stdin);
+            const exits = await Promise.all([packed.done, imported.done]);
+            if (exits.some(code => code !== 0)) throw Error('Index object import failed: ' + errors);
+          }
+        }
+      }
+      await publishNoReplace(destination.replace(/\/$/, ''), target);
+      return null;
+    } finally { if (staging) await fs.rm(staging, { recursive: true, force: true }); }
+  });
 }
 
 /** Native exit 75 is a content conflict; 76 means a declared output changed during capture. */
@@ -457,8 +540,37 @@ export function captureCheckpoint(scope: ContentScope, address: AttemptAddress, 
     const manifest = known(await putEvidence(scope.journal, bytes(await tree(scope))));
     return {
       id: 'checkpoint_' + randomUUID().replaceAll('-', ''), address, parent, state, manifest,
+      ...(scope.branch ? {copyIdentity: await directoryIdentity(scope.layout.project)} : {}),
       tree: manifest.sha256, brief: scope.brief.digest, inputHashes: audited, evidence
     };
+  });
+}
+
+async function directoryIdentity(path: string): Promise<string> {
+  const stat = await lstat(path, {bigint: true});
+  if (!stat.isDirectory()) fail('conflict', 'Candidate project must be a directory');
+  return `${stat.dev}:${stat.ino}`;
+}
+
+/** Place the complete measured copy, including Git and ignored files. The committed checkpoint makes replay idempotent. */
+export function placeCandidate(scope: ContentScope, checkpoint: Checkpoint): Promise<Result<true>> {
+  return result<true>(async () => {
+    if (!checkpoint.copyIdentity || await directoryIdentity(scope.layout.project) === checkpoint.copyIdentity) return true;
+    await quiescent(scope);
+    const copy = branchScope(scope, checkpoint.address);
+    if (await directoryIdentity(copy.layout.project) !== checkpoint.copyIdentity || known(await captureTree(copy)) !== checkpoint.tree)
+      fail('conflict', 'Selected candidate copy differs from its checkpoint');
+    known(await recordOperation(scope.journal, 'restore', {module: import.meta.url, method: 'exchangeProjects',
+      args: [copy.layout.project, scope.layout.project]}));
+    return true;
+  });
+}
+
+export async function exchangeProjects(source: string, target: string): Promise<Result<true>> {
+  return result<true>(async () => {
+    await publishNoReplace(source, target, true);
+    await syncPath(dirname(source)); await syncPath(dirname(target));
+    return true;
   });
 }
 

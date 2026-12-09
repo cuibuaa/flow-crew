@@ -57,6 +57,7 @@ export async function runAttempt(request: AttemptRequest, context: ExecutionCont
   const backend: BackendRequest = {
     preferences: preferences.settings, attempt: request.address, role: request.role, input: input.value.input, instruction: input.value.instruction,
     schema: schema.json, project: scope.layout.project, scratch,
+    ...(request.timing ? {durationMs: request.timing.timeBoxMs, runDeadline: request.timing.runDeadline} : {}),
     abort: context.abort, live: request.live
   };
   const dispatch = readExecution(scope.journal, invocation);
@@ -118,12 +119,13 @@ export async function runAttempt(request: AttemptRequest, context: ExecutionCont
   const audit = await putEvidence(scope.journal, new TextEncoder().encode(JSON.stringify({
     address: request.address,
     invocation, before: before.value, after: after.value, input: input.value.input, ...(input.value.review ? { review: input.value.review } : {}), raw: reply.raw,
-    closure: reply.closure
+    closure: reply.closure, ...(request.evaluation ? {evaluation: request.evaluation} : {}),
   })));
   if (!audit.ok) return audit;
   return {
     ok: true, value: {
       ...(input.value.reusedCommands.length ? {reusedCommands:input.value.reusedCommands} : {}),
+      ...(request.evaluation ? {evaluation: request.evaluation} : {}),
       address: request.address, ending, answer, answerRef: reply.answerBytes,
       before: before.value, after: after.value, audit: audit.value, closure: reply.closure, usage: reply.usage,
       evidence: [input.value.input, reply.raw, ...refusals], inputChars: input.value.chars,

@@ -33,7 +33,7 @@ IDs start with an ASCII letter and then contain letters, digits, `_` or `-`.
 | `criteria` | `{id, text}` outcome obligations with nonempty text |
 | `inputs` | `{id, path, kind, frozen, sha256?}`; kind is `file` or `directory`; frozen is a required boolean |
 | `outputs` | `{path, kind, existing}`; existing is `create`, `update`, `append` or `replace` |
-| `commands` | `{id, argv, env, inputs, required, durationMs?, dependsOn?}`; inputs are declared input IDs |
+| `commands` | `{id, argv, env, inputs, required, durationMs?, dependsOn?, score?}`; inputs are declared input IDs |
 | `results` | `{id, text, continue?}` finite allowed result labels with nonempty text and an optional Boolean |
 | `allowBlocked` | Whether a gate may accept a blocked outcome |
 
@@ -112,6 +112,41 @@ The next author starts from the accepted tree and receives the earlier accepted 
 Accepting a result without `continue: true` finishes the run. If a later round is cancelled or stopped, the last
 accepted tree is retained and `flowcrew status` shows its `acceptedRound`.
 
+### Round budgets and branches
+
+`roundDurationMs`, `runDurationMs`, and `branches` are optional positive integers.
+`roundDurationMs` caps each author invocation. At the time box the engine stops the author and
+sends the tree it left through commands and review. `runDurationMs` starts with the first work round,
+caps every author's remaining time, and ends the run with the last accepted round.
+Commands and the last gate can finish after that limit. Leave time for them when setting an overall deadline.
+
+```yaml
+runDurationMs: 3600000
+roundDurationMs: 600000
+```
+
+`branches` defaults to one. With several branches, each author works in a private copy of the accepted
+tree, so declared outputs must be project-relative. The engine runs required commands on each candidate
+in turn after all authors stop. One required command can declare `score: {direction: max}` or
+`score: {direction: min}`. Its last non-empty stdout line must be a finite number.
+
+```yaml
+branches: 2
+commands:
+  - id: evaluate
+    argv: [node, evaluate.mjs]
+    env: {}
+    inputs: []
+    required: true
+    score: {direction: max}
+```
+
+Passing candidates with scores rank first. Candidates with passing commands and no readable score follow,
+then candidates with failed required commands. Ties go to the lowest branch number.
+The gate reviews the first candidate. A repairable rejection sends that same tree to the repair author
+and back through commands and review. An irreparable rejection ends the run. Other candidates stay in the
+history, which appears in status and in the next author's input with their reports.
+
 ### Required commands that already fail on the base
 
 Required commands must pass. A non-zero exit blocks delivery as `command_nonzero`;
@@ -175,12 +210,17 @@ These checklists are examples for tasks whose acceptance calls for them.
 
 ## Research briefs
 
-A research brief uses the ordinary fields; four carry it:
+For time-budgeted optimisation, set `runDurationMs` and `roundDurationMs` so several reviewed rounds
+can fit the budget. To explore several directions per round, set `branches` and declare a scored evaluator.
+See [round budgets and branches](#round-budgets-and-branches).
+
+A research brief uses the ordinary fields:
 
 - **The evaluator is a frozen declared command.** Declare it and its data as `inputs`
   with `frozen: true` (what freezing does: [platform boundaries](operations.md#platform-boundaries)),
   and run it as a `required: true` command that lists them in its `inputs`. The command's
-  receipt is the measurement.
+  receipt is the measurement. Keep the evaluator and its measurement data outside the author's
+  control using permissions or a separate evaluation service.
 - **The candidate is an `outputs` entry** the author edits, usually with `existing: update`.
 - **`criteria` say what counts**: the measured baseline, the candidate measurement and the
   evaluator receipt, reproduced at the same scale against an unchanged incumbent or

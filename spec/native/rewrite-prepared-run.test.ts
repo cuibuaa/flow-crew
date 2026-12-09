@@ -262,6 +262,180 @@ await providerProtocol('claude', async message => {
   expect(await readFile(join(context.storeRoot, 'deliveries', run, 'project', route), 'utf8')).toBe(`candidate ${round}\n`);
 }, 2 * publicTestTimeoutMs);
 
+it.each(['round', 'run'] as const)('research loop measures and reviews the tree left at the %s limit', async mode => {
+  const limited = mode === 'run', first = limited ? 'incumbent' : 'stopped';
+  const roundBox = limited ? 120000 : 3000, runBox = 65000;
+  await writeFile(join(root, 'brief.md'), '---\n' + JSON.stringify({
+    ...declaration, roundDurationMs:roundBox, ...(limited ? {runDurationMs:runBox} : {}),
+    results: [{id:'again',text:'Improve further.',continue:true}, {id:'done',text:'Deliver.'}],
+    commands: [{id:'Measure',required:true,inputs:[],env:{},
+      argv:[process.execPath,'-e',`console.log(require('node:fs').readFileSync(${JSON.stringify(route)}, 'utf8'))`]}],
+  }) + '\n---\nMeasure the candidate.\n');
+  await writeFile(join(bin, 'claude'), `#!${process.execPath}
+import fs from 'node:fs';
+import assert from 'node:assert/strict';
+import { spawn, spawnSync } from 'node:child_process';
+import { providerProtocol, nativePrompt } from './provider-protocol.mjs';
+const route = ${JSON.stringify(route)}, limited = ${limited};
+await providerProtocol('claude', async message => {
+  const prompt = nativePrompt('claude', message);
+  let answer;
+  if (prompt.kind === 'work') {
+    const prior = prompt.section('Accepted round 1');
+    const budget = prompt.section('Work time budget');
+    assert.match(budget, /Elapsed run time \\d+ ms/);
+    assert.match(budget, limited ? /Remaining run time \\d+ ms/ : /Remaining run time unlimited/);
+    if (limited && !prior) {
+      fs.writeFileSync(route,'incumbent');
+      answer = {status:'delivered',summary:'The incumbent passed.',caveats:[],remainingWork:[],blocks:null};
+    } else {
+      if (limited) assert.equal(fs.readFileSync(route,'utf8'), 'incumbent');
+      const box = Number(/has a (\\d+) ms time box/.exec(budget)[1]);
+      assert(box <= ${limited ? runBox : roundBox} && box > 0);
+      fs.writeFileSync(route,'stopped');
+      fs.writeFileSync('partial','retained at the time box');
+      const child = spawn(process.execPath, ['-e','setInterval(() => {}, 50)'], {detached:true,stdio:'ignore'});
+      fs.writeFileSync('descendant', String(child.pid));
+      await new Promise(() => {});
+    }
+  } else {
+    const value = fs.readFileSync(route,'utf8');
+    assert(fs.readFileSync(prompt.commands[0].log,'utf8').includes(value));
+    if (value === 'stopped') {
+      assert(prompt.section('Work time box').includes('time box ended'));
+      assert.equal(fs.readFileSync('partial','utf8'), 'retained at the time box');
+      const child = fs.readFileSync('descendant','utf8');
+      const state = spawnSync('ps',['-o','stat=','-p',child],{encoding:'utf8'}).stdout.trim();
+      assert(!state || state.startsWith('Z'), 'the time-boxed descendant is still running');
+    }
+    answer = limited && value === 'stopped' ? {
+      outcome:'rejected_repairable',reason:'The stopped tree retains partial work.',
+      criteria:{delivered:{status:'fail',evidence:'The partial file remains.'}},
+      findings:[{id:'partial',paths:['partial'],reason:'Finish the partial work.',criterionIds:['delivered'],class:'criterion_unmet'}],
+      remainingWork:['Finish the partial work.'],
+    } : {
+      outcome:'accepted',reason:'The command measured the candidate.',
+      criteria:{delivered:{status:'pass',evidence:value}},findings:[],remainingWork:[],result:limited ? 'again' : 'done',
+    };
+  }
+  console.log(JSON.stringify({type:'result',subtype:'success',is_error:false,structured_output:{kind:prompt.kind,answer}}));
+});`, {mode:0o755});
+  const prepared = await invoke('setup',join(root,'brief.md'),'--config',join(root,'config.json'));
+  expect(prepared.exit, prepared.stderr).toBe(0);
+  const {run} = prepared.json(), project = join(context.storeRoot,'work',run,'project');
+  const journal = get(await openJournal({database:join(context.home,'state.sqlite'),storeRoot:context.storeRoot,run},'read'));
+  try {
+    const started = await invoke('start',run);
+    expect(started.exit,started.stderr).toBe(0);
+    await vi.waitFor(async () => {
+      const status = (await invoke('status',run)).json();
+      expect(status).toMatchObject(limited ? {status:'cancelled',stopReason:'run_limit',acceptedRound:1}
+        : {status:'complete',stopReason:'completed'});
+      expect(await readFile(join(project,route),'utf8')).toBe(first);
+    }, {timeout:publicTestTimeoutMs, interval:200});
+    const p = get(await readProjection(journal));
+    expect(p.attempts.map(item=>item.ending)).toEqual(limited ? ['delivered','delivered','time_box','delivered'] : ['time_box','delivered']);
+    expect(p.invocations.filter(item=>item.charge !== 'command' && item.address.stage === 'work')).toHaveLength(limited ? 2 : 1);
+    expect(p.commands).toHaveLength(limited ? 2 : 1);
+    const stopped = get(await readEvents(journal,0)).filter(event => event.payload.type === 'process'
+      && event.payload.receipt.terminationCause === 'duration');
+    expect(stopped).toEqual([expect.objectContaining({payload:expect.objectContaining({receipt:expect.objectContaining({
+      state:'closed',guarantee:expect.stringMatching(/^(marker|cgroup)$/),
+    })})})]);
+    expect(existsSync(join(project,'partial'))).toBe(!limited);
+  } finally { await reclaimed(run); }
+  expect(await readFile(join(context.storeRoot,'deliveries',run,'project',route),'utf8')).toBe(first);
+}, 2 * publicTestTimeoutMs);
+
+it('research loop measures separate concurrent branches in order and carries both reports through repair and continuation', async () => {
+  await writeFile(join(root,'brief.md'), '---\n' + JSON.stringify({
+    ...declaration, branches:2,
+    results:[{id:'again',text:'Try another round.',continue:true},{id:'done',text:'Deliver.'}],
+    commands:[{id:'Measure',required:true,inputs:[],env:{},score:{direction:'max'},
+      argv:[process.execPath,'-e',`
+const fs = require('node:fs'), assert = require('node:assert/strict');
+const { spawnSync } = require('node:child_process');
+const value = fs.readFileSync(${JSON.stringify(route)}, 'utf8');
+for (const pid of fs.readdirSync(${JSON.stringify(root)}).filter(name => /^author-/.test(name))) {
+  const [identity] = JSON.parse(fs.readFileSync(require('node:path').join(${JSON.stringify(root)},pid),'utf8'));
+  const state = spawnSync('ps',['-o','stat=','-p', String(identity)],{encoding:'utf8'}).stdout.trim();
+  assert(!state || state.startsWith('Z'), 'measurement overlapped a running author');
+}
+console.log(value);
+const failed = value === 'round 2 branch 2';
+console.log(failed ? 33 : value.endsWith('branch 2') ? 3 : 9);
+console.log('');
+if (failed) process.exitCode = 7;
+`]}],
+  }) + '\n---\nTry separate directions.\n');
+  await writeFile(join(bin,'claude'), `#!${process.execPath}
+import fs from 'node:fs';
+import assert from 'node:assert/strict';
+import { join } from 'node:path';
+import { providerProtocol, nativePrompt } from './provider-protocol.mjs';
+const root = ${JSON.stringify(root)}, route = ${JSON.stringify(route)};
+await providerProtocol('claude', async message => {
+  const prompt = nativePrompt('claude', message);
+  let answer;
+  if (prompt.kind === 'work') {
+    const [,branch,round] = /Branch (\\d) of 2 in round (\\d)/.exec(prompt.section('Branch'));
+    if (prompt.section('Findings to address')) {
+      assert.equal(fs.readFileSync(route,'utf8'),'round 1 branch 1');
+      fs.writeFileSync(route,'repaired branch 1');
+      answer = {status:'delivered',summary:'Repaired the selected tree.',caveats:[],remainingWork:[],blocks:null};
+    } else {
+      const own = join(root,'author-'+round+'-'+branch), other = join(root,'author-'+round+'-'+(branch === '1' ? 2 : 1));
+      assert.equal(fs.readFileSync(route,'utf8'), round === '1' ? 'original page\\n' : 'repaired branch 1');
+      if (round === '2') for (const line of ['Report 1-1','Report 1-2','| 1 | 1 | 9 | rejected_repairable |','| 1 | 2 | 3 | not_selected |'])
+        assert(prompt.section('Candidate history').includes(line), line);
+      fs.writeFileSync(own+'.tmp', JSON.stringify([process.pid,prompt.project]));
+      fs.renameSync(own+'.tmp',own);
+      while (!fs.existsSync(other)) await new Promise(resolve => setTimeout(resolve,20));
+      assert.notEqual(JSON.parse(fs.readFileSync(other,'utf8'))[1], prompt.project);
+      if (branch === '2') await new Promise(resolve => setTimeout(resolve,250));
+      fs.writeFileSync(route,'round '+round+' branch '+branch);
+      answer = {status:'delivered',summary:'Report '+round+'-'+branch,caveats:[],remainingWork:[],blocks:null};
+    }
+  } else {
+    const value = fs.readFileSync(route,'utf8');
+    assert(value.endsWith('branch 1'));
+    assert.match(prompt.section('Selected candidate'), /branch 1. Score 9/);
+    assert.equal(prompt.commands[0].execution,'exit 0');
+    assert(fs.readFileSync(prompt.commands[0].log,'utf8').includes(value+'\\n9'));
+    answer = value === 'round 1 branch 1' ? {
+      outcome:'rejected_repairable',reason:'Needs a repair.',
+      criteria:{delivered:{status:'fail',evidence:'Needs a repair.'}},
+      findings:[{id:'repair_needed',paths:[route],reason:'Repair the selected tree.',criterionIds:['delivered'],class:'criterion_unmet'}],
+      remainingWork:['Repair the selected tree.'],
+    } : {
+      outcome:'accepted',reason:'Selected tree is genuine.',criteria:{delivered:{status:'pass',evidence:value}},
+      findings:[],remainingWork:[],result:value.startsWith('repaired') ? 'again' : 'done',
+    };
+  }
+  console.log(JSON.stringify({type:'result',subtype:'success',is_error:false,structured_output:{kind:prompt.kind,answer}}));
+});`, {mode:0o755});
+  const prepared = await invoke('setup',join(root,'brief.md'),'--config',join(root,'config.json'));
+  expect(prepared.exit,prepared.stderr).toBe(0);
+  const {run} = prepared.json();
+  const journal = get(await openJournal({database:join(context.home,'state.sqlite'),storeRoot:context.storeRoot,run},'read'));
+  try {
+    const started = await invoke('start',run);
+    expect(started.exit,started.stderr).toBe(0);
+    await vi.waitFor(async () => {
+      const status = (await invoke('status',run)).json();
+      expect(status).toMatchObject({status:'complete',acceptedRound:2,rounds:[
+        {round:1,branch:1,score:9,outcome:'rejected_repairable'}, {round:1,branch:2,score:3,outcome:'not_selected'},
+        {round:1,branch:1,score:9,outcome:'accepted'}, {round:2,branch:1,score:9,outcome:'accepted'},
+        {round:2,branch:2,score:33,outcome:'not_selected, command_failed'},
+      ]});
+    }, {timeout:publicTestTimeoutMs,interval:200});
+    const p = get(await readProjection(journal));
+    expect(p.commands).toHaveLength(5);
+    expect(p.attempts.filter(item=>item.answer?.kind === 'work')).toHaveLength(5);
+  } finally { await reclaimed(run); }
+  expect(await readFile(join(context.storeRoot,'deliveries',run,'project',route),'utf8')).toBe('round 2 branch 1');
+}, 2 * publicTestTimeoutMs);
+
 // Package acceptance owns the dependency inventory; these cases own controller closure and final writes.
 async function controllerRuntime() {
   const runtime = join(root,'runtime-fixture'), engine = new URL('../../dist-rewrite/',import.meta.url);

@@ -79,8 +79,10 @@ export function observeActivity(live: LiveHooks | undefined, kind: ActivityKind,
 /** Launch the exact provider program once with its invocation context. */
 export async function invokeBackend(request: BackendRequest, program: OwnedProgram, context: TransportContext, stream?: ProviderStream): Promise<Result<NativeReply>> {
   const decoder = protocolDecoder(stream?.event ?? (() => {}));
+  const durationMs = request.runDeadline === undefined ? program.durationMs
+    : Math.min(program.durationMs ?? Infinity, Math.max(0, request.runDeadline - performance.now()));
   const process = await launchInvocation(
-    { ...program, env: { TMPDIR: request.scratch, ...program.env } }, context.process, request.abort, { ...stream, onStdout: bytes => decoder.write(bytes) });
+    { ...program, durationMs, env: { TMPDIR: request.scratch, ...program.env } }, context.process, request.abort, { ...stream, onStdout: bytes => decoder.write(bytes) });
   if (!process.ok) return process;
   const decoded = decoder.finish();
   // Provisional observations are unauthenticated; final acceptance authenticates both retained streams.
@@ -105,6 +107,7 @@ export async function completeBackend(request: BackendRequest, context: Transpor
   }
   if (process.state === 'closure_unknown') ending = 'closure_unknown';
   else if (request.abort.aborted) ending = 'cancelled';
+  else if (process.terminationCause === 'duration') ending = 'time_box';
   const raw = await putEvidence(context.journal, new TextEncoder().encode(JSON.stringify({
     attempt: request.attempt, role: request.role, input: request.input, instruction: request.instruction, schema, generationSchema,
     settings: request.preferences, process, raw: native.raw, answerBytes,

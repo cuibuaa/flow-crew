@@ -16,6 +16,22 @@ import { runServices } from '../fixtures/rewrite-run-services.js';
 import { get } from '../fixtures/rewrite-state.js';
 import { workflowFixture } from '../fixtures/rewrite-workflow.js';
 
+it('publishes the last verified tree when the gate accepts after the run limit', async () => {
+  await resetFixture({runDurationMs:100, roundDurationMs:200});
+  const {ports, seen} = workflowFixture(f), attempt = ports.attempt;
+  let clock = 0;
+  ports.now = () => ({at:new Date().toISOString(),monotonicMs:clock});
+  ports.attempt = async request => {
+    const result = get(await attempt(request));
+    if (request.stage.purpose === 'gate') clock = 100;
+    return {ok:true,value:result};
+  };
+  const outcome = get(await runWorkflow({writer:f.execution,scope:f.scope,ports,abort:new AbortController().signal}));
+  expect(outcome).toMatchObject({status:'cancelled',reason:'run_limit',detail:expect.stringContaining('accepted round 1')});
+  expect(seen.map(request=>request.stage.purpose)).toEqual(['work','gate']);
+  expect((await f.projection()).accepted?.round).toBe(1);
+});
+
 it.each(['file',
  'directory'] as const)(
   'preserves an external %s output through real delivery and reclaim; terminal extents exclude a later overlapping run', async (kind) => {

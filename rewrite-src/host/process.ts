@@ -675,12 +675,12 @@ async function groupMembers(owner: Owner): Promise<NonNullable<Owner['members']>
   return members;
 }
 
-export async function publishNoReplace(source: string, target: string): Promise<void> {
+export async function publishNoReplace(source: string, target: string, exchange = false): Promise<void> {
   await nativeExec([await nativeTool('python3'), '-I', '-S', '-B', '-c',
       ("\nimport ctypes, os, sys\nlibc=ctypes.CDLL(None,use_errno=True)\nsource,target=map(os.fsencod" +
-      "e,sys.argv[1:3])\nif sys.platform=='darwin': result=libc.renamex_np(source,target,4)\nelse: " +
-      "result=libc.renameat2(-100,source,-100,target,1)\nif result:\n error=ctypes.get_errno()\n rai" +
-      "se OSError(error,os.strerror(error))\n"), source, target], { env: {} });
+      "e,sys.argv[1:3])\nexchange=sys.argv[3]=='true'\nif sys.platform=='darwin': result=libc.renamex_np(source,target,2 if exchange else 4)\nelse: " +
+      "result=libc.renameat2(-100,source,-100,target,2 if exchange else 1)\nif result:\n error=ctypes.get_errno()\n rai" +
+      "se OSError(error,os.strerror(error))\n"), source, target, String(exchange)], { env: {} });
 }
 
 

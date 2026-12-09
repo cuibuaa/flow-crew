@@ -11,7 +11,7 @@ import { runDeclaredCommand } from '../exec/command.js';
 import { createCodexAdapter } from '../exec/codex.js';
 import { createClaudeAdapter } from '../exec/claude.js';
 import type { TransportContext } from '../exec/transport.js';
-import type { ContentScope } from '../records/content.js';
+import { branchScope, type ContentScope } from '../records/content.js';
 import type { WorkflowPorts } from '../core/loop.js';
 import { publishRunStatus } from './status.js';
 
@@ -57,11 +57,12 @@ export function workflowPorts(scope: ContentScope, writer: Writer, process: Proc
     const published = publishRunStatus(scope.layout.location, clock.at, elapsed);
     return published.ok ? { ok: true, value: { ...published.value, commandActivity: activity } } : published;
   },
-  command: request => runDeclaredCommand(request, { scope, writer, process, abort }),
+  command: (request, candidate = scope) => runDeclaredCommand(request, { scope: candidate, writer, process, abort }),
   attempt: request => {
     const transport = { journal: writer.journal, process, privateEnvironment };
     const adapter = request.role.backend === 'codex' ? createCodexAdapter(transport) : createClaudeAdapter(transport);
-    return runAttempt(request, { scope, adapter, process, configRoot, privateEnvironment, abort });
+    return runAttempt(request, { scope: request.invocation.branch ? branchScope(scope, request.address) : scope,
+      adapter, process, configRoot, privateEnvironment, abort });
   },
 };
 }

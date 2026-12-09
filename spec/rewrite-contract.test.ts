@@ -82,6 +82,24 @@ it('a BOM or CRLF line endings change nothing about the declaration or the body 
 });
 
 describe('rewrite contract: exact brief declaration', () => {
+  it.each(['branches', 'roundDurationMs', 'runDurationMs'])('refuses invalid %s at brief admission', field => {
+    for (const value of [0, -1, 1.5, '2']) {
+      const parsed = parseBrief(brief({...declaration(), [field]:value}));
+      expect(parsed).toMatchObject({ok:false, detail:expect.stringContaining('Expected a positive integer')});
+      if (!parsed.ok) expect(parsed.detail).toContain(field);
+    }
+  });
+  it('admits one score on a required command and refuses other score declarations', () => {
+    const value = declaration();
+    const scored = {...value.commands[0], score:{direction:'min'}};
+    expect(parseBrief(brief({...value, commands:[scored]}))).toMatchObject({ok:true, value:{commands:[scored]}});
+    expect(parseBrief(brief({...value, commands:[scored, {...scored,id:'second'}]}))).toMatchObject({
+      ok:false, detail:expect.stringContaining('Only one command can declare score'),
+    });
+    expect(parseBrief(brief({...value, commands:[{...scored,required:false}]}))).toMatchObject({
+      ok:false, detail:expect.stringContaining('Only a required command can declare score'),
+    });
+  });
   it('takes the continuation decision from a Boolean on each declared result', () => {
     const authored = declaration();
     const result = authored.results[0];

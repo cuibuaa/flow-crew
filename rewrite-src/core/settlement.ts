@@ -1,4 +1,4 @@
-import { reviewCommandEvidence, decideNext } from './decisions.js';
+import { reviewCommandEvidence, decideNext, runTimeLimit } from './decisions.js';
 import { pendingGuidance, putEvidence, nextLifecycle } from '../records/state.js';
 import { isDeepStrictEqual } from 'node:util';
 import { answerSchema } from '../contract/answers.js';
@@ -8,8 +8,8 @@ import { outcomeFacts } from './retry.js';
 import { commitDecision } from './commit.js';
 import type { Result } from '../contract/brief.js';
 import type { Stage } from '../contract/plan.js';
-import { commandRefs, gateReview, type AttemptReceipt, type Checkpoint, type JournalPayload, type RunProjection, type Writer } from '../contract/runtime.js';
-import { settleFrozenInputs, captureCheckpoint, captureTree, restoreTree, changedTreePaths, type ContentScope, type FrozenSettlement } from '../records/content.js';
+import { commandRefs, gateReview, workUsable, type AttemptReceipt, type Checkpoint, type Conclusion, type JournalPayload, type RunProjection, type Writer } from '../contract/runtime.js';
+import { settleFrozenInputs, captureCheckpoint, captureTree, restoreTree, changedTreePaths, branchScope, type ContentScope, type FrozenSettlement } from '../records/content.js';
 
 /** Authenticated settled attempt/checkpoint and refreshed journal fold; never an alternative gate verdict. Value only; unsafe frozen/closure facts cannot yield executable content. */
 export interface SettledFacts {
@@ -17,16 +17,19 @@ export interface SettledFacts {
   readonly stage: Stage;
   readonly receipt: AttemptReceipt;
   readonly frozen: FrozenSettlement;
-  readonly checkpoint: Checkpoint;
+  readonly checkpoint?: Checkpoint;
 }
 
 /** Authenticate exact current invocation/address/schema/answer, settleFrozenInputs, capture recoverable bytes and atomically commit attempt+checkpoint+stage facts after closure. If closure/capture is unsafe or unavailable, persist the raw receipt/usage without stage release before returning refusal; never fabricate a checkpoint. Never chooses retry/repair/publication or overrides gate findings with commands/author claims. Returns invalid/conflict/unavailable/unknown. */
-export async function settle(projection: RunProjection, receipt: AttemptReceipt, writer: Writer, scope: ContentScope): Promise<Result<SettledFacts>> {
+export async function settle(projection: RunProjection, receipt: AttemptReceipt, writer: Writer, scope: ContentScope,
+  budgetEnd: (p: RunProjection) => Conclusion | undefined = runTimeLimit): Promise<Result<SettledFacts>> {
+  const invocationOf = (p: RunProjection) => p.invocations.findLast(item => item.charge !== 'command'
+    && isDeepStrictEqual(item.address, {kind:'stage', ...receipt.address}));
   const received = await commitDecision(writer,current=> {
     if (projection.plan.revision !== current.plan.revision || receipt.address.run !== current.run
       || scope.journal.root !== writer.journal.root || !isDeepStrictEqual(scope.brief, current.brief)) return conflict('Stale attempt context');
-    const invocation = current.invocations.filter(item => item.charge !== 'command').at(-1);
-    if (!invocation || invocation.address.kind !== 'stage' || !isDeepStrictEqual({ ...receipt.address, kind: 'stage' }, invocation.address)
+    const invocation = invocationOf(current), latest = current.invocations.findLast(item => item.charge !== 'command');
+    if (!invocation || (invocation !== latest && (!invocation.branch || invocation.branch.batch !== latest?.branch?.batch))
       || current.attempts.some(item => isDeepStrictEqual(item.address, receipt.address))) return conflict('Stale or unpaid attempt address');
     if (receipt.guidance?.length) {
       const stage = current.plan.plan.stages.find(item => item.id === receipt.address.stage);
@@ -41,6 +44,8 @@ export async function settle(projection: RunProjection, receipt: AttemptReceipt,
   });
   if (!received.ok) return received;
   const current = received.value.projection;
+  const branch = invocationOf(current)?.branch;
+  if (branch) scope = branchScope(scope, receipt.address);
   const original = receipt;
   const record = async (decide: (p:RunProjection)=>readonly JournalPayload[] = ()=>[]): Promise<Result<RunProjection>> => {
     // Retain the exact exec DTO as immutable evidence whenever settlement changes its typed ending.
@@ -134,8 +139,9 @@ export async function settle(projection: RunProjection, receipt: AttemptReceipt,
   const safe = frozen.value.state !== 'quarantined' && (original.ending !== 'isolation_failure' || restored);
   // Decide once: isolation/frozen violation, exec failure, then delivered-answer validation.
   const ending: AttemptReceipt['ending'] = !safe ? 'isolation_failure'
-    : original.ending !== 'delivered' ? original.ending
+    : !workUsable(original) ? original.ending
       : restored ? 'isolation_failure'
+      : original.ending === 'time_box' ? 'time_box'
       : !validAnswer ? 'invalid_answer' : 'delivered';
   if (!safe || restored) {
     const paths = receipt.before !== receipt.after ? await changedTreePaths(writer.journal, receipt.before, receipt.after) : { ok: true as const, value: [] };
@@ -147,6 +153,11 @@ export async function settle(projection: RunProjection, receipt: AttemptReceipt,
     && !isDeepStrictEqual(Object.keys(original.answer.answer.criteria ?? {}).sort(), [...next.value.context.criterionIds].sort());
   if (ending !== original.ending || !validAnswer) receipt = { ...receipt, ending,
     ...(!validAnswer ? { answer: undefined } : {}) };
+  if (branch) {
+    const recorded = await record(fresh => nextLifecycle(fresh.status, 'run') === null || fresh.intents.some(intent => intent.kind === 'cancel') || !safe
+      ? [] : outcomeFacts(fresh, receipt, fresh.stageStates.find(item => item.stage === stage.id)!, workUsable(receipt)));
+    return recorded.ok ? {ok:true, value:{projection:recorded.value, stage, receipt, frozen:frozen.value}} : recorded;
+  }
   const checkpoint = await captureCheckpoint(scope, receipt.address, current.materialized?.checkpoint ?? current.checkpoints.at(-1)?.id ?? null,
     safe ? 'safe' : 'quarantined', [...receipt.evidence, receipt.audit, ...frozen.value.evidence, ...(receipt.answerRef ? [receipt.answerRef] : [])],
     frozen.value.inputs);
@@ -171,13 +182,14 @@ export async function settle(projection: RunProjection, receipt: AttemptReceipt,
   }
   const settled = await record(fresh=> {
     const fenced = nextLifecycle(fresh.status, 'run') === null || fresh.intents.some(intent => intent.kind === 'cancel');
+    const usable = workUsable(receipt);
     return [
     { type: 'checkpoint' as const, checkpoint: checkpoint.value },
     ...(!fenced && safe ? [{ type: 'stage_settled' as const, stage: stage.id,
-      state: receipt.ending === 'delivered' ? 'settled' as const : 'pending' as const,
+      state: usable ? 'settled' as const : 'pending' as const,
       evidence: [...(receipt.answerRef ? [receipt.answerRef] : []), ...receipt.evidence] },
-      ...(!unknownMap ? outcomeFacts(fresh, receipt, fresh.stageStates.find(item => item.stage === stage.id)!, receipt.ending === 'delivered', validAnswer && safe && receipt.answer?.kind === 'gate'
-        && (receipt.answer.answer.outcome === 'rejected_repairable' || receipt.answer.answer.outcome === 'rejected_irreparable')) : [{type:'lifecycle' as const,conclusion:{status:'parked' as const,reason:'recovery_unknown' as const,detail:'Independent criterion map is unresolved'}}])] : []),
+      ...(!unknownMap ? outcomeFacts(fresh, receipt, fresh.stageStates.find(item => item.stage === stage.id)!, usable, validAnswer && safe && receipt.answer?.kind === 'gate'
+        && (receipt.answer.answer.outcome === 'rejected_repairable' || receipt.answer.answer.outcome === 'rejected_irreparable'), budgetEnd(fresh)) : [{type:'lifecycle' as const,conclusion:{status:'parked' as const,reason:'recovery_unknown' as const,detail:'Independent criterion map is unresolved'}}])] : []),
     ];
   });
   return settled.ok ? { ok: true, value: { projection: settled.value, stage, receipt, frozen: frozen.value, checkpoint: checkpoint.value } } : settled;
@@ -193,7 +205,8 @@ async function suppliedCommandReview(projection: RunProjection, receipt: Attempt
     if (!review.ok) return review;
     const supplied = JSON.parse(new TextDecoder().decode(review.value));
     const {commands,reusedCommands} = commandReview;
-    const matches = isDeepStrictEqual(supplied,gateReview(projection,commands,reusedCommands)) && isDeepStrictEqual(receipt.reusedCommands ?? [],reusedCommands);
+    const matches = isDeepStrictEqual(supplied,gateReview(projection,commands,reusedCommands)) && isDeepStrictEqual(receipt.reusedCommands ?? [],reusedCommands)
+      && carrier.evaluation === receipt.evaluation && receipt.evaluation === projection.evaluations?.at(-1)?.checkpoint;
     return matches ? {ok:true,value:true} : {ok:false,kind:'invalid',detail:`Gate ${stage.id} review must bind its exact invocation address, supplied command receipts and authenticated history`};
   } catch { return {ok:false,kind:'invalid',detail:`Gate ${stage.id} review must bind its exact invocation address, supplied command receipts and authenticated history`}; }
 }

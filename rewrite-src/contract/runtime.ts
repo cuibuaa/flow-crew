@@ -47,7 +47,7 @@ export type OutputFact = 'absent' | 'file' | 'directory' | 'other';
 
 
 export type RunStatus = 'preparing' | 'refused' | 'pending' | 'running' | 'parked' | 'complete' | 'accepted_blocked' | 'incomplete' | 'failed' | 'escalated' | 'cancelled';
-export type StopReason = 'completed' | 'accepted_blocked' | 'gate_irreparable' | 'command_missing' | 'command_nonzero' | 'command_unfinished' | 'outputs_unpreserved' | 'backstop' | 'attempt_failed' | 'contract_refused' | 'isolation_refused' | 'cancelled' | 'recovery_unknown' | 'closure_unconfirmed' | 'accounting_unsettled' | 'claim_unreleased';
+export type StopReason = 'completed' | 'accepted_blocked' | 'gate_irreparable' | 'command_missing' | 'command_nonzero' | 'command_unfinished' | 'outputs_unpreserved' | 'backstop' | 'attempt_failed' | 'contract_refused' | 'isolation_refused' | 'cancelled' | 'run_limit' | 'recovery_unknown' | 'closure_unconfirmed' | 'accounting_unsettled' | 'claim_unreleased';
 
 export interface Conclusion {
   readonly status: RunStatus;
@@ -59,7 +59,7 @@ export interface Conclusion {
 
 export type Ending = 'delivered' | 'invalid_answer' | 'work_failed'
   | 'technical_failure' | 'auth' | 'refused' | 'input_too_large' | 'quota' | 'duration'
-  | 'cancelled' | 'isolation_failure' | 'closure_unknown' | 'provider_unknown';
+  | 'cancelled' | 'time_box' | 'isolation_failure' | 'closure_unknown' | 'provider_unknown';
 
 export interface AttemptAddress {
   readonly run: Id;
@@ -74,9 +74,31 @@ export type InvocationSite =
   | { readonly kind: 'final'; readonly run: Id };
 
 export type Invocation = (
-  | { readonly charge: 'work' | 'technical' | 'correction' | 'continuation'; readonly address: Extract<InvocationSite, { kind: 'stage' }> }
-  | { readonly charge: 'command'; readonly address: InvocationSite }
+  | { readonly charge: 'work' | 'technical' | 'correction' | 'continuation'; readonly address: Extract<InvocationSite, { kind: 'stage' }>;
+      readonly branch?: { readonly batch: Id; readonly number: number } }
+  | { readonly charge: 'command'; readonly address: InvocationSite; readonly branch?: never }
 );
+
+export interface Candidate {
+  readonly address: AttemptAddress;
+  readonly branch: number;
+  readonly score: number | null;
+  readonly outcome: 'measured' | 'command_failed' | 'author_failed';
+}
+
+/** Candidates in rank order, keyed by the checkpoint placed in the main project. */
+export interface RoundEvaluation {
+  readonly checkpoint: CheckpointId;
+  readonly round: number;
+  readonly candidates: readonly Candidate[];
+}
+
+export interface RoundRow {
+  readonly round: number;
+  readonly branch: number;
+  readonly score: number | null;
+  readonly outcome: string;
+}
 
 export interface Usage {
   readonly state: 'known' | 'partial' | 'unknown';
@@ -91,6 +113,9 @@ export interface AttemptRequest {
   /** Tree capture the caller already holds for the moment the invocation starts; absent means the attempt reads the project itself. */
   readonly before?: Hash;
   readonly commandReview?: { readonly commands: readonly CommandReceipt[]; readonly reusedCommands: readonly CommandReuse[] };
+  readonly evaluation?: CheckpointId;
+  readonly timing?: { readonly elapsedMs: number; readonly remainingMs: number | null; readonly timeBoxMs: number;
+    readonly runDeadline?: number };
   readonly address: AttemptAddress;
   readonly brief: AdmittedBrief;
   readonly plan: AdmittedPlan;
@@ -128,6 +153,7 @@ export const gateReview = (projection: { readonly commands: readonly CommandRece
   ({ commands, reusedCommands, history: { commands: projection.commands, lineage: projection.lineage } });
 
 export interface AttemptReceipt {
+  readonly evaluation?: CheckpointId;
   readonly reusedCommands?: readonly CommandReuse[];
   readonly address: AttemptAddress;
   readonly ending: Ending;
@@ -143,6 +169,9 @@ export interface AttemptReceipt {
   readonly inputChars: number | null;
   readonly guidance?: readonly Id[];
 }
+
+export const workUsable = (receipt: AttemptReceipt) => receipt.closure === 'dead'
+  && (receipt.ending === 'delivered' || receipt.ending === 'time_box');
 
 /** Exact inline receipt set shared by prompt composition and settlement attestation. */
 export function currentCommandReceipts(commands: readonly CommandReceipt[], stage: Stage, brief: AdmittedBrief): CommandReceipt[] {
@@ -220,6 +249,7 @@ export type CheckpointId = Id;
 export interface Checkpoint {
   readonly id: CheckpointId;
   readonly address: AttemptAddress;
+  readonly copyIdentity?: string;
   readonly parent: CheckpointId | null;
   readonly state: 'safe' | 'quarantined';
   readonly manifest: Ref;
@@ -319,6 +349,7 @@ export interface BackendRequest {
   readonly scratch: string;
   readonly abort: AbortSignal;
   readonly durationMs?: number;
+  readonly runDeadline?: number;
   /** Provider activity hooks; guidance is consumed through the next author input. */
   readonly live?: LiveHooks;
 }
@@ -526,6 +557,7 @@ export interface RunStatusFile {
   /** Published focus for every lifecycle, independent of controller availability. */
   readonly focus: Id | null; readonly journalCursor: number;
   readonly stopReason: StopReason | null; readonly authority?: RunAuthority;
+  readonly rounds?: readonly RoundRow[];
   readonly commandActivity?: readonly CommandActivity[];
   readonly stages?: readonly RunStageStatus[];
   readonly startedAt?: string; readonly lastActivityAt?: string; readonly endedAt?: string;
@@ -591,6 +623,7 @@ export type JournalPayload = (
   | { readonly type: 'command_reserved'; readonly reservation: Reservation }
   | { readonly type: 'command'; readonly receipt: CommandReceipt }
   | { readonly type: 'checkpoint'; readonly checkpoint: Checkpoint }
+  | { readonly type: 'round_evaluated'; readonly evaluation: RoundEvaluation }
   | { readonly type: 'checkpoint_restore_started'; readonly checkpoint: CheckpointId }
   | { readonly type: 'checkpoint_materialized'; readonly checkpoint: CheckpointId }
   | { readonly type: 'outputs_preserved'; readonly receipt: OutputReceipt }
@@ -677,6 +710,8 @@ export interface RunProjection {
   readonly restoring: CheckpointId | null;
   readonly materialized?: { readonly checkpoint: CheckpointId; readonly cursor: number };
   readonly accepted?: { readonly checkpoint: CheckpointId; readonly round: number };
+  readonly workStartedAt?: string;
+  readonly evaluations?: readonly RoundEvaluation[];
   readonly checkpoints: readonly Checkpoint[];
   readonly outputs: readonly OutputReceipt[];
 }

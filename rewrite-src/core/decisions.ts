@@ -1,13 +1,14 @@
 import { commandDeclarationIdentity } from '../exec/command.js';
 import { commandContext } from '../exec/policy.js';
 import { readCommandEvents } from '../records/state.js';
+import { readEvidence } from '../records/evidence.js';
 import { hashInputs, type ContentScope, changedTreePaths } from '../records/content.js';
 import { nextLifecycle, reservationOpen, attemptOpen, pendingGuidance } from '../records/state.js';
 import { isDeepStrictEqual } from 'node:util';
 import type { AnswerContext } from '../contract/answers.js';
 import type { DeclaredCommand, Hash, Result } from '../contract/brief.js';
 import { planGraph, type Stage } from '../contract/plan.js';
-import { commandEvidenceLabel, currentCommandReceipts, type AttemptReceipt, type Checkpoint, type CommandReceipt, type CommandReuse, type Journal, type Conclusion, type GateTransition, type OutputReceipt, type RunProjection } from '../contract/runtime.js';
+import { commandEvidenceLabel, currentCommandReceipts, workUsable, type AttemptReceipt, type Candidate, type Checkpoint, type CommandReceipt, type CommandReuse, type Journal, type Conclusion, type GateTransition, type OutputReceipt, type RunProjection } from '../contract/runtime.js';
 
 /** One common-loop next result based only on admitted dependencies and typed facts; never encodes a research/engineering branch. Refusals use Result; unknown/parked facts never become completion. */
 export type Next =
@@ -15,6 +16,16 @@ export type Next =
   | { readonly kind: 'transition'; readonly transition: GateTransition }
   | { readonly kind: 'publication'; readonly checkpoint: Checkpoint }
   | { readonly kind: 'stop'; readonly conclusion: Conclusion };
+
+export function runTimeLimit(projection: RunProjection,
+  elapsedMs = projection.workStartedAt ? Date.now() - Date.parse(projection.workStartedAt) : 0,
+  round = projection.accepted?.round): Conclusion | undefined {
+  const limit = projection.brief.declaration.runDurationMs;
+  if (limit === undefined || elapsedMs < limit) return;
+  return { status:'cancelled', reason:'run_limit', detail: round === undefined
+    ? 'Run time limit reached. No round was accepted.'
+    : `Run time limit reached. Delivery is from accepted round ${round}.` };
+}
 
 type CommandFailure = { readonly reason: 'command_missing' | 'command_unfinished' | 'command_nonzero'; readonly detail: string };
 type RequiredCommandResult =
@@ -37,9 +48,17 @@ export async function requiredCommandResult(journal: Journal, projection: RunPro
 }
 
 async function commandResults(journal: Journal, projection: RunProjection, commands: readonly DeclaredCommand[], target: Target) {
-  const events = await readCommandEvents(journal, commands.map(command => command.id), projection.cursor);
+  const candidates = projection.evaluations?.at(-1)?.candidates;
+  const matches = ({invocation:{address}}: RunProjection['reservations'][number], candidate: Candidate) =>
+    address.kind === 'stage' && address.attempt === candidate.address.attempt && address.invocation === candidate.address.invocation;
+  const measured = candidates && projection.reservations.filter(reservation => matches(reservation, candidates[0]));
+  const other = new Set(candidates && projection.reservations.filter(reservation => candidates.slice(1)
+    .some(candidate => matches(reservation, candidate))).map(reservation => reservation.key.context));
+  const selected = measured ? {...projection, reservations: measured, lineage: projection.lineage.filter(item =>
+    item.kind !== 'command' || !other.has(item.receipt.key.context))} : projection;
+  const events = await readCommandEvents(journal, commands.map(command => command.id), projection.cursor, measured?.map(item => item.key.context));
   const results = new Map<string, RequiredCommandResult>();
-  for (const command of commands) results.set(command.id, await assessCommand(journal, projection, command, target, events));
+  for (const command of commands) results.set(command.id, await assessCommand(journal, selected, command, target, events));
   return results;
 }
 
@@ -93,6 +112,7 @@ export async function selectedCommandIds(stage: Stage, projection: RunProjection
   target: Target, final: boolean): Promise<string[]> {
   const declared = projection.brief.declaration.commands;
   const selected = new Set([...(stage.commands ?? []), ...(final ? declared.filter(command => command.required).map(command => command.id) : [])]);
+  if (final && projection.evaluations?.length) for (const command of declared) if (command.required) selected.delete(command.id);
   for (const [id, result] of await commandResults(journal, projection, declared.filter(command => selected.has(command.id)), target))
     if (result.kind === 'satisfied') selected.delete(id);
   return [...selected];
@@ -159,7 +179,7 @@ function decideUnguidedNext(projection: RunProjection): Result<Next> {
     if (newerGate) continue;
     const repair = byId.get(gate.repair.stage);
     if (!repair || repair.purpose === 'gate') return invalid('Missing admitted repair target');
-    const repaired = projection.attempts.slice(rejectedIndex + 1).some(receipt => receipt.address.stage === repair.id && delivered(receipt));
+    const repaired = projection.attempts.slice(rejectedIndex + 1).some(receipt => receipt.address.stage === repair.id && workUsable(receipt));
     if (repaired) {
       const pending = stages.find(stage => stage.id !== gate.id && depends(gate.id, stage.id)
         && !projection.stageStates.some(state => state.stage === stage.id && (state.state === 'settled' || state.state === 'skipped'))
@@ -294,6 +314,24 @@ export function commandPause(run: string, receipt: CommandReceipt): Conclusion |
   const ended = receipt.execution.state === 'complete' ? `exit ${receipt.execution.exit}` : receipt.execution.reason;
   return { status: 'parked', reason: 'command_unfinished',
     detail: `${receipt.command} ended (${ended}) but its outputs could not be pinned (${receipt.unpinned?.detail.trim()}); something outside its containment may still be writing to a declared output. Its receipt and streams are kept; stop the writer, then flowcrew resume ${run} runs it again (commands that passed are not run again), or flowcrew cancel ${run} keeps the evidence.` };
+}
+
+export async function receiptScore(journal: Journal, receipt: CommandReceipt | undefined): Promise<number | null> {
+  if (!receipt) return null;
+  const stdout = await readEvidence(journal, receipt.stdout);
+  if (!stdout.ok) return null;
+  const line = new TextDecoder().decode(stdout.value).trimEnd().split('\n').at(-1)!.trim();
+  if (!/^[+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][+-]?\d+)?$/.test(line)) return null;
+  const score = Number(line);
+  return Number.isFinite(score) ? score === 0 ? 0 : score : null;
+}
+
+export function rankCandidates(candidates: readonly Candidate[], direction?: 'min' | 'max'): Candidate[] {
+  const rank = (item: Candidate) => item.outcome === 'measured' ? Number(item.score === null)
+    : item.outcome === 'command_failed' ? 2 : 3;
+  return [...candidates].sort((a,b) => rank(a) - rank(b)
+    || (a.outcome === 'measured' && a.score !== null && b.score !== null
+      ? (direction === 'min' ? a.score - b.score : b.score - a.score) : 0) || a.branch - b.branch);
 }
 
 function conclusion(status: Conclusion['status'], reason: Conclusion['reason'], authoredGate?: Conclusion['authoredGate']): Conclusion {

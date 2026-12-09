@@ -27,6 +27,9 @@ Write the brief for the [fixed workflow](../guide/brief-contract.md). See [runti
 Save the brief using the [brief location convention](../guide/getting-started.md#prepare-a-run). Use the user's existing brief location when known; otherwise ask where they keep briefs. See [preparation](../guide/operations.md#preparation-and-command-evidence) for copied bytes and source Git handling.
 Use the [brief contract](../guide/brief-contract.md), including its authoring principles,
 research guidance when applicable, and evidence policy.
+For time-budgeted optimisation, declare `runDurationMs` and `roundDurationMs` and leave room for
+the commands and final review. For exploration across several directions, declare `branches` and
+give a required evaluator a `score` direction so the strongest measured candidate goes to review.
 
 ## Prepare, show and confirm
 

@@ -187,7 +187,8 @@ it('workflow closures pass the owner-bound recorder, exact adapter environment, 
   const scope = { journal: f.journal, layout: { location: f.location, project: f.target, protectedRoots: [], sharedCaches: [] },
    brief: f.brief, inputBaseline: [], outputBaseline: [], projectClaim: f.claim };
   const ports = services.workflowPorts(scope, f.writer, process, ctx.abort);
-  const request = { role: f.configuration.roles[0] } as never;
+  const request = { role: f.configuration.roles[0], invocation:{charge:'work',
+    address:{kind:'stage',run:f.location.run,stage:'work',attempt:'Author',invocation:1}} } as never;
   await ports.attempt(request);
   expect(createCodexAdapter).toHaveBeenCalledWith({ journal: f.journal, process, privateEnvironment: ctx.environment });
   expect(runAttempt).toHaveBeenCalledWith(request, expect.objectContaining({ scope, process, configRoot: f.configRoot, abort: ctx.abort }));

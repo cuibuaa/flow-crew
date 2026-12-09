@@ -2,7 +2,7 @@ import { putAuthored } from './fixtures/rewrite-bytes.js';
 import { commandDeclarationIdentity } from '../dist-rewrite/exec/command.js';
 import { expect,it,vi } from 'vitest';
 import type { AttemptReceipt } from '../dist-rewrite/contract/runtime.js';
-import { decideNext,decidePublication as publication } from '../dist-rewrite/core/decisions.js';
+import { decideNext,decidePublication as publication, rankCandidates, receiptScore } from '../dist-rewrite/core/decisions.js';
 import { decideRetry } from '../dist-rewrite/core/retry.js';
 import { commandInterrupted,readCommandEvents } from '../dist-rewrite/records/state.js';
 import { coreProjection } from './fixtures/rewrite-core-projection.js';
@@ -34,6 +34,18 @@ const endings: Array<[
   ['cancelled', 'stop', 'cancelled'], ['isolation_failure', 'stop', 'isolation_refused'], ['closure_unknown', 'park', 'recovery_unknown'],
    ['provider_unknown', 'park', 'recovery_unknown'],
 ];
+it.each([['max', [3, 2, 1, 4]], ['min', [2, 3, 1, 4]]] as const)('ranks %s scores ahead of unscored and failed candidates', (direction, order) => {
+  const address = {run:'Run', stage:'work', attempt:'Attempt', invocation:1};
+  const outcomes = [[null,'measured'],[-2,'measured'],[0.5,'measured'],[1000,'command_failed']] as const;
+  expect(rankCandidates(outcomes.map(([score,outcome], index) => ({address,branch:index+1,score,outcome})), direction)
+    .map(item => item.branch)).toEqual(order);
+});
+it.each([['details\r\n +1.25e-2 \r\n \t\r\n',0.0125], [' -0 \n\n',0], ['4\nscore is 5',null], ['Infinity',null], ['  \n',null]])(
+  'reads a finite number from the receipt’s last non-empty stdout line %j', async (stdout, score) => {
+    const ref = putAuthored(Buffer.from(stdout!));
+    const receipt = {stdout:ref} as Parameters<typeof receiptScore>[1];
+    expect(await receiptScore(journal, receipt)).toBe(score);
+  });
 it.each(endings)('preserves the pure retry decision for %s', async (ending, kind, detail) => {
   const p = await f.projection();
   const receipt: AttemptReceipt = { address: { run: 'Run', stage: 'work', attempt: 'Attempt', invocation: 1 }, ending,

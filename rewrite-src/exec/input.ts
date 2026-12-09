@@ -5,9 +5,9 @@ import { resolve, relative, isAbsolute, dirname } from 'node:path';
 import { isDeepStrictEqual } from 'node:util';
 import type { AnswerSchema } from '../contract/answers.js';
 import { parseBrief, idSchema, type Hash, type Ref, type Result } from '../contract/brief.js';
-import { commandEvidenceLabel, currentCommandReceipts, gateReview, type CommandReceipt, type CommandReuse, type AttemptRequest, type AttemptReceipt } from '../contract/runtime.js';
+import { commandEvidenceLabel, currentCommandReceipts, gateReview, workUsable, type CommandReceipt, type CommandReuse, type AttemptRequest, type AttemptReceipt } from '../contract/runtime.js';
 import { changeSince, type ChangeView, type ContentScope } from '../records/content.js';
-import { readProjection } from '../records/state.js';
+import { readProjection, roundRows } from '../records/state.js';
 import { readEvidence, decodeRefusal } from '../records/evidence.js';
 
 /** What one invocation receives: the role text as the system/developer instruction and everything else as one Markdown user message. */
@@ -93,8 +93,13 @@ export async function composeInput(request: AttemptRequest, schema: AnswerSchema
     if (declared.inputs.length) add('Declared inputs', list(declared.inputs, item => `${item.path} (${item.kind}${item.frozen ? ', frozen' : ''})`));
     if (declared.outputs.length) add('Declared outputs', list(declared.outputs, item => `${item.path} (${item.kind}, ${item.existing})`));
     if (declared.commands.length) add('Declared commands', list(declared.commands, item => `${item.id}${item.required ? ' (required)' : ''}: `
-      + [...Object.entries(item.env).map(([key, value]) => `${key}=${word(value)}`), ...item.argv.map(word)].join(' ')));
+      + [...Object.entries(item.env).map(([key, value]) => `${key}=${word(value)}`), ...item.argv.map(word)].join(' ')
+      + (item.score ? ` (score direction ${item.score.direction})` : '')));
     if ('instruction' in stage) add('This stage', stage.instruction);
+    if (request.timing) {
+      const { elapsedMs, remainingMs, timeBoxMs } = request.timing;
+      add('Work time budget', `Elapsed run time ${elapsedMs} ms. Remaining run time ${remainingMs === null ? 'unlimited' : remainingMs + ' ms'}. This invocation has a ${timeBoxMs} ms time box.`);
+    }
 
     // Where the model works, and how the task's paths map onto it.
     add('Working copy', `\`${scope.layout.project}\`, a copy of the read-only source \`${state.launch.setup.project}\`; a source path in the task`
@@ -120,6 +125,26 @@ export async function composeInput(request: AttemptRequest, schema: AnswerSchema
     };
     if (commands.length) add('Command results', await commandLogs(commands, resolve(workspace, 'commands'), reusedCommands));
 
+    const evaluations = state.evaluations ?? [], latest = evaluations.at(-1);
+    const workReceipt = (candidate: NonNullable<typeof latest>['candidates'][number]) =>
+      state.attempts.find(item => isDeepStrictEqual(item.address, candidate.address));
+    if (stage.purpose === 'work') {
+      if ((declared.branches ?? 1) > 1) {
+        const branch = request.invocation.branch?.number ?? latest?.candidates[0].branch ?? 1;
+        add('Branch', `Branch ${branch} of ${declared.branches} in round ${(state.accepted?.round ?? 0) + 1}.`);
+      }
+      if (evaluations.length) {
+        const rows = roundRows(evaluations, state.attempts);
+        const reports = [];
+        for (const {round, candidates} of evaluations) for (const candidate of candidates) {
+          const report = workReceipt(candidate)?.answerRef;
+          if (report) reports.push(`Round ${round}, branch ${candidate.branch}\n\n${fenced(await read(report))}`);
+        }
+        add('Candidate history', ['| Round | Branch | Score | Outcome |', '| --- | --- | --- | --- |',
+          ...rows.map(row => `| ${row.round} | ${row.branch} | ${row.score ?? '—'} | ${row.outcome} |`)].join('\n')
+          + (reports.length ? '\n\n' + reports.join('\n\n') : ''));
+      }
+    }
     let boundary = 0;
     if (stage.purpose === 'work' && state.accepted) {
       const required = new Set(declared.commands.filter(item => item.required).map(item => item.id));
@@ -131,7 +156,7 @@ export async function composeInput(request: AttemptRequest, schema: AnswerSchema
         const gate = state.attempts[index];
         if (index < boundary || gate?.answer?.kind !== 'gate') throw Error('Accepted round is missing its gate receipt');
         const reports = [];
-        for (const author of state.attempts.slice(boundary, index)) {
+        for (const author of evaluations.length ? [] : state.attempts.slice(boundary, index)) {
           if (delivered(author) && author.answer?.kind === 'work' && author.answerRef) reports.push(fenced(await read(author.answerRef)));
         }
         const receipts = (gate.reusedCommands ?? []).map(item => item.receipt).filter(item => required.has(item.command));
@@ -145,6 +170,14 @@ export async function composeInput(request: AttemptRequest, schema: AnswerSchema
     // the evidence as it stands then.
     let review: Ref | undefined;
     if (stage.purpose === 'gate') {
+      const evaluation = evaluations.find(item => item.checkpoint === request.evaluation);
+      const candidate = evaluation?.candidates[0];
+      const author = candidate ? workReceipt(candidate) : (declared.roundDurationMs || declared.runDurationMs) ? state.attempts.findLast(item =>
+        workUsable(item) && request.plan.plan.stages.some(stage => stage.id === item.address.stage && stage.purpose === 'work')) : undefined;
+      if (author?.ending === 'time_box') add('Work time box', 'The time box ended the author invocation. The tree it left is under review.');
+      if (candidate) add('Selected candidate', `Round ${evaluation!.round}, branch ${candidate.branch}. Score ${candidate.score ?? 'unavailable'}. `
+        + (candidate.outcome === 'command_failed' ? 'A required command failed or did not finish.' : '')
+        + (author?.answerRef ? `\n\n${fenced(await read(author.answerRef))}` : ''));
       const base = state.launch.setup.tree;
       if (!base) return { ok: false, kind: 'conflict',
         detail: 'This run recorded no base tree at setup, so a gate here cannot show its change. Resume the run with the runtime copy it was started with.' };
@@ -188,7 +221,7 @@ export async function composeInput(request: AttemptRequest, schema: AnswerSchema
 
     // A refused or interrupted earlier answer from this same stage.
     const prior = state.attempts.filter(item => item.address.stage === stage.id).at(-1);
-    if (prior && prior.ending !== 'delivered') {
+    if (prior && prior.ending !== 'delivered' && prior.ending !== 'time_box') {
       const refusals: string[] = [];
       for (const ref of prior.evidence.filter(ref => request.evidence.some(item => isDeepStrictEqual(item, ref)))) {
         const bytes = await readEvidence(scope.journal, ref);
