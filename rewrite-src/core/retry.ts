@@ -83,6 +83,9 @@ export function decideRetry(request: RetryRequest): RetryDecision {
     return { kind: 'stop', conclusion: {status:'failed',reason:'isolation_refused',detail:'Frozen restoration not proven'} };
   if (receipt.ending === 'cancelled') return { kind: 'stop', conclusion: conclusion('cancelled', 'cancelled') };
   if (attemptOpen(projection, receipt)) return { kind: 'park', conclusion: conclusion('parked', 'recovery_unknown') };
+  if (projection.baseline && receipt.evaluation && receipt.ending !== 'delivered') return {kind:'stop', conclusion:{
+    status:'failed', reason:'attempt_failed', detail:'Final review ended without a verdict. Delivery is the starting tree.',
+  }};
   // Only native/settlement-produced endings select a live retry policy. Retired
   // provider categories still decode, but have no verified native classification.
   const policy: Partial<Record<AttemptReceipt['ending'], 'settled' | 'correction' | 'isolation'>> = {
@@ -122,9 +125,15 @@ export function outcomeFacts(projection: RunProjection, receipt: AttemptReceipt,
   const gate = usable || rejected ? effectiveGate(receipt) : undefined;
   const completed = usable && !stage.completed && (!gate || gate.outcome === 'accepted' || gate.outcome === 'accepted_blocked');
   const backstop = reduceOutcome(projection.backstop, describeOutcome(receipt, stage.obligation, completed, gate));
+  const outcome: JournalPayload = { type: 'outcome_settled', address: receipt.address, obligation: stage.obligation, completed, backstop };
+  if (projection.baseline && gate && gate.outcome.startsWith('rejected_')) return [outcome, {type:'lifecycle', conclusion:{
+    status:'failed', reason:'gate_irreparable', authoredGate:receipt.answerRef,
+    detail:[`Final review rejected the best candidate from round ${projection.accepted?.round}. Delivery is the starting tree.`,
+      gate.reason, ...gate.findings.map(item => item.reason)].join('\n'),
+  }}];
   const park = backstop.gateSuffix >= 3 || backstop.failureSuffix >= 4;
   const fatal = gate?.outcome === 'rejected_irreparable';
-  return [{ type: 'outcome_settled', address: receipt.address, obligation: stage.obligation, completed, backstop },
+  return [outcome,
     ...(gate && budgetEnd && (fatal || park) ? [{type:'lifecycle' as const,conclusion:budgetEnd}]
       : fatal ? [{type:'lifecycle' as const,conclusion:{status:'failed' as const,reason:'gate_irreparable' as const,detail:'Independent gate refused delivery',...(receipt.answerRef?{authoredGate:receipt.answerRef}:{})}}] : park ? [{ type: 'lifecycle' as const, conclusion: { status: 'parked' as const, reason: 'backstop' as const,
       detail: backstop.gateSuffix >= 3 ? 'C2 gate suffix reached 3' : 'C2 failure suffix reached 4' } }] : [])];

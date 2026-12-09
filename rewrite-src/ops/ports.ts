@@ -1,4 +1,5 @@
 import { join, dirname } from 'node:path';
+import { setTimeout as delay } from 'node:timers/promises';
 import type { Journal, Writer, CommandActivity } from '../contract/runtime.js';
 import type { Result } from '../contract/brief.js';
 import { putEvidence, storeEvidence, recordOperation, appendEvents, readProjection,
@@ -52,6 +53,9 @@ export function workflowPorts(scope: ContentScope, writer: Writer, process: Proc
   return {
   recordActivity: activityRecorder(writer.journal),
   now: () => ({ at: new Date().toISOString(), monotonicMs: performance.now() }),
+  wait: async (ms, signal) => {
+    await delay(Math.min(ms, 2_147_483_647), undefined, {signal}).catch(error => { if (!signal.aborted) throw error; });
+  },
   publishStatus: async (clock, elapsed) => {
     const activity = await observeActivity(Date.parse(clock.at));
     const published = publishRunStatus(scope.layout.location, clock.at, elapsed);

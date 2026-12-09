@@ -8,7 +8,7 @@ import { outcomeFacts } from './retry.js';
 import { commitDecision } from './commit.js';
 import type { Result } from '../contract/brief.js';
 import type { Stage } from '../contract/plan.js';
-import { commandRefs, gateReview, workUsable, type AttemptReceipt, type Checkpoint, type Conclusion, type JournalPayload, type RunProjection, type Writer } from '../contract/runtime.js';
+import { commandRefs, gateReview, reviewEvaluation, workUsable, type AttemptReceipt, type Checkpoint, type Conclusion, type JournalPayload, type RunProjection, type Writer } from '../contract/runtime.js';
 import { settleFrozenInputs, captureCheckpoint, captureTree, restoreTree, changedTreePaths, branchScope, type ContentScope, type FrozenSettlement } from '../records/content.js';
 
 /** Authenticated settled attempt/checkpoint and refreshed journal fold; never an alternative gate verdict. Value only; unsafe frozen/closure facts cannot yield executable content. */
@@ -206,7 +206,7 @@ async function suppliedCommandReview(projection: RunProjection, receipt: Attempt
     const supplied = JSON.parse(new TextDecoder().decode(review.value));
     const {commands,reusedCommands} = commandReview;
     const matches = isDeepStrictEqual(supplied,gateReview(projection,commands,reusedCommands)) && isDeepStrictEqual(receipt.reusedCommands ?? [],reusedCommands)
-      && carrier.evaluation === receipt.evaluation && receipt.evaluation === projection.evaluations?.at(-1)?.checkpoint;
+      && carrier.evaluation === receipt.evaluation && receipt.evaluation === reviewEvaluation(projection)?.checkpoint;
     return matches ? {ok:true,value:true} : {ok:false,kind:'invalid',detail:`Gate ${stage.id} review must bind its exact invocation address, supplied command receipts and authenticated history`};
   } catch { return {ok:false,kind:'invalid',detail:`Gate ${stage.id} review must bind its exact invocation address, supplied command receipts and authenticated history`}; }
 }

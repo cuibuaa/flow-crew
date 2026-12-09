@@ -15,6 +15,7 @@ export function workflowFixture(f: StateFixture) {
    { status: 'pass' as const, evidence: 'Fixture bytes and direct facts' }])), findings: [], remainingWork: [] } } : { kind: 'work', answer: {
    status: 'delivered', summary: 'Work ready', caveats: [], remainingWork: [], blocks: null } };
   const ports: WorkflowPorts = { recordActivity: () => undefined, now: () => ({ at: new Date().toISOString(), monotonicMs: ++clock }),
+    wait: async ms => { clock += ms; },
     publishStatus: async (c, elapsed) => withState(f.database,false,db=>statusView(db,f.journal,c.at,elapsed)),
     attempt: async (request) => {
       seen.push(request);
@@ -41,11 +42,12 @@ export function workflowFixture(f: StateFixture) {
 
 /** Synthetic native audit through the engine's own review record (`gateReview`): the loop's `commandReview` when present (final gate),
  * otherwise the current receipts. Spread into the attempt receipt: it carries the audit and the reused-command record. */
-export async function attemptAudit(f: Pick<StateFixture,'projection'|'journal'|'ref'>, request: Pick<AttemptRequest,'address'|'stage'|'commandReview'>) {
+export async function attemptAudit(f: Pick<StateFixture,'projection'|'journal'|'ref'>, request: Pick<AttemptRequest,'address'|'stage'|'commandReview'|'evaluation'>) {
   if (request.stage.purpose !== 'gate') return { audit: f.ref };
   const { address } = request, p = await f.projection(), stage = p.plan.plan.stages.find(s => s.id === address.stage)!;
   const { commands, reusedCommands } = request.commandReview ?? { commands: currentCommandReceipts(p.commands, stage, p.brief), reusedCommands: [] };
   const review = get(await putEvidence(f.journal,Buffer.from(JSON.stringify(gateReview(p,commands,reusedCommands)))));
-  const audit = get(await putEvidence(f.journal,Buffer.from(JSON.stringify({address,review}))));
-  return { audit, ...(reusedCommands.length ? { reusedCommands } : {}) };
+  const {evaluation} = request;
+  const audit = get(await putEvidence(f.journal,Buffer.from(JSON.stringify({address,review,evaluation}))));
+  return { audit, ...(evaluation ? {evaluation} : {}), ...(reusedCommands.length ? { reusedCommands } : {}) };
 }

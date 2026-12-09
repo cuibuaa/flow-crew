@@ -2,13 +2,13 @@ import { randomUUID } from 'node:crypto';
 import { isDeepStrictEqual } from 'node:util';
 import type { DeclaredCommand, Hash, Id } from '../contract/brief.js';
 import { planGraph } from '../contract/plan.js';
-import { workUsable, type AttemptAddress, type Candidate, type Invocation } from '../contract/runtime.js';
+import { nextRound, reviewEvaluation, workUsable, type AttemptAddress, type Candidate, type Invocation } from '../contract/runtime.js';
 import { readEvents, intervalOpen, reservationOpen, commandInterrupted, workAdmission, nextLifecycle, pendingGuidance, readProjection, type JournalPayload } from '../records/state.js';
 import { authorActivity, quietObservation, type ExecutionActivity } from '../host/process.js';
-import { branchScope, captureCheckpoint, captureTree, copyProject, placeCandidate, preserveOutputs, settleFrozenInputs } from '../records/content.js';
+import { branchScope, captureCheckpoint, captureTree, copyProject, placeCandidate, preserveOutputs, restoreTree, settleFrozenInputs } from '../records/content.js';
 import { readEvidence, decodeRefusal } from '../records/evidence.js';
 import { identifyCommand } from '../exec/command.js';
-import { decideNext, decidePublication, reviewCommandEvidence, selectedCommandIds, commandTarget, stageDepends, commandPause, receiptScore, rankCandidates, runTimeLimit } from './decisions.js';
+import { decideNext, decidePublication, reviewCommandEvidence, selectedCommandIds, commandTarget, stageDepends, commandPause, receiptScore, rankCandidates, compareScores, runTimeLimit } from './decisions.js';
 import { reserveInvocation, decideRetry, type RetryDecision } from './retry.js';
 import { commitDecision } from './commit.js';
 import { settle } from './settlement.js';
@@ -30,6 +30,7 @@ export interface WorkflowPorts {
   publishStatus(observation: ClockReading, activeElapsedMs: number | null): Promise<Result<RunStatusFile>>;
   recordActivity(activity: ExecutionActivity): void;
   now(): ClockReading;
+  wait(ms: number, abort: AbortSignal): Promise<void>;
 }
 
 /** One writer/project claim and concrete runtime callbacks for the workflow. */
@@ -56,7 +57,9 @@ export async function runWorkflow(request: WorkflowRequest): Promise<Result<Conc
   let snapshot: Promise<void> | undefined;
   let observationError: unknown;
   const { roundDurationMs, runDurationMs, branches = 1, commands: declared } = projection.brief.declaration;
+  const required = declared.filter(command => command.required);
   const scorer = declared.find(command => command.score);
+  const scoredDirection = runDurationMs === undefined ? undefined : scorer?.score?.direction;
   let workStarted: number | undefined;
   const workElapsed = () => {
     if (!projection.workStartedAt) return 0;
@@ -68,8 +71,12 @@ export async function runWorkflow(request: WorkflowRequest): Promise<Result<Conc
   const timing = () => {
     if (!roundDurationMs && !runDurationMs) return undefined;
     const elapsedMs = workElapsed(), remainingMs = runDurationMs === undefined ? null : Math.max(0, runDurationMs - elapsedMs);
-    return {elapsedMs, remainingMs, timeBoxMs: Math.min(roundDurationMs ?? Infinity, remainingMs ?? Infinity),
-      ...(runDurationMs !== undefined && workStarted !== undefined ? {runDeadline: workStarted + runDurationMs} : {})};
+    const baseline = projection.baseline?.measurement;
+    const reserveMs = baseline && branches * (projection.evaluations ?? []).reduce((longest, evaluation) =>
+      Math.max(longest, evaluation.measurement?.wallMs ?? 0), baseline.wallMs);
+    return {elapsedMs, remainingMs, timeBoxMs: Math.min(roundDurationMs ?? Infinity, (remainingMs ?? Infinity) - (reserveMs ?? 0)),
+      ...(reserveMs === undefined ? {} : {reserveMs}),
+      ...(runDurationMs !== undefined && workStarted !== undefined ? {runDeadline: workStarted + runDurationMs - (reserveMs ?? 0)} : {})};
   };
   const active = new Set<{ activity: ExecutionActivity }>();
   const observe = async () => {
@@ -154,7 +161,8 @@ export async function runWorkflow(request: WorkflowRequest): Promise<Result<Conc
     const previous = projection.attempts.at(-1);
     const completedBatch = previous && projection.invocations.some(invocation => invocation.branch
       && isDeepStrictEqual(invocation.address, {kind:'stage', ...previous.address}))
-      && projection.stageStates.some(stage => stage.stage === previous.address.stage && stage.state === 'settled');
+      && (projection.stageStates.some(stage => stage.stage === previous.address.stage && stage.state === 'settled')
+        || scoredDirection && projection.evaluations?.at(-1)?.candidates.some(item => isDeepStrictEqual(item.address, previous.address)));
     if (previous && previous.ending !== 'delivered' && previous.ending !== 'time_box' && !completedBatch) {
       const history = await readEvents(writer.journal, 0);
       if (!history.ok) return history;
@@ -251,8 +259,58 @@ export async function runWorkflow(request: WorkflowRequest): Promise<Result<Conc
       return { ok: true, value: receipts };
     };
 
+    let evaluationStarted: number | undefined;
+    const measure = async (address: Parameters<typeof commands>[1], candidate: ContentScope, previous: readonly CommandReceipt[] = []) => {
+      held = target = undefined;
+      const started = scoredDirection ? evaluationStarted ?? ports.now().monotonicMs : 0;
+      evaluationStarted = undefined;
+      const measured = await commands(required.filter(command => !previous.some(item => item.command === command.id)), address, candidate);
+      if (!measured.ok) return measured;
+      if ('status' in measured.value) return {ok:true as const, value:measured.value};
+      const receipts = [...previous, ...measured.value];
+      const score = await receiptScore(writer.journal, receipts.find(item => item.command === scorer?.id));
+      const passed = receipts.length === required.length && receipts.every(item => item.execution.state === 'complete' && item.execution.exit === 0);
+      const wallMs = scoredDirection ? Math.ceil(Math.max(0, ports.now().monotonicMs - started))
+        + previous.reduce((sum, item) => sum + item.spent.durationMs, 0) : 0;
+      return {ok:true as const, value:{score, passed, wallMs}};
+    };
+
+    const measureBaseline = async (address: AttemptAddress): Promise<Result<Conclusion | null>> => {
+      if (!projection.baseline) {
+        const frozen = await settleFrozenInputs(scope, false);
+        if (!frozen.ok) return frozen;
+        const checkpoint = await captureCheckpoint(scope, address, null, 'safe', [], scope.inputBaseline);
+        if (!checkpoint.ok) return checkpoint;
+        const clock = ports.now();
+        const started = await commit([{type:'checkpoint', checkpoint:checkpoint.value},
+          {type:'baseline_started', checkpoint:checkpoint.value.id, startedAt:clock.at}]);
+        if (!started.ok) return started;
+        workStarted = clock.monotonicMs;
+      }
+      const base = projection.checkpoints.find(item => item.id === projection.baseline?.checkpoint)!;
+      const previous = projection.reservations.flatMap(item => item.invocation.address.kind === 'setup' && item.state === 'committed'
+        && item.receipt.after !== undefined ? [item.receipt] : []);
+      const partial = previous.at(-1)?.after;
+      if (partial && partial !== base.tree) {
+        const restored = await restoreTree(scope, partial);
+        if (!restored.ok) return restored;
+      }
+      const measured = await measure({kind:'setup', run:projection.run}, scope, previous);
+      if (!measured.ok) return measured;
+      if ('status' in measured.value) return {ok:true, value:measured.value};
+      const {score, passed, wallMs} = measured.value;
+      const frozen = await settleFrozenInputs(scope, false);
+      if (!frozen.ok) return frozen;
+      if (held !== base.tree) {
+        const restored = await restoreTree(scope, base.tree);
+        if (!restored.ok) return restored;
+      }
+      const recorded = await commit([{type:'baseline_measured', measurement:{score:passed ? score : null, wallMs}}]);
+      return recorded.ok ? {ok:true, value:null} : recorded;
+    };
+
     const evaluate = async (author: AttemptReceipt): Promise<Result<Conclusion | null>> => {
-      const last = projection.evaluations?.at(-1), round = (projection.accepted?.round ?? 0) + 1;
+      const last = projection.evaluations?.at(-1), round = nextRound(projection);
       const batch = projection.invocations.find(item => item.charge !== 'command'
         && isDeepStrictEqual(item.address, {kind:'stage', ...author.address}))?.branch?.batch;
       const cohort = batch ? projection.invocations.flatMap(item => {
@@ -261,21 +319,23 @@ export async function runWorkflow(request: WorkflowRequest): Promise<Result<Conc
         return [{branch:item.branch.number, address, scope:branchScope(scope, address)}];
       })
         : [{branch:last?.round === round ? last.candidates[0].branch : 1, address:author.address, scope}];
-      const required = declared.filter(command => command.required), rows: Candidate[] = [];
+      const rows: Candidate[] = [];
+      let wallMs = 0;
       const gate = planGraph(projection.plan.plan).last[0];
       for (const {branch, address, scope: candidate} of cohort) {
         const receipt = projection.attempts.find(item => isDeepStrictEqual(item.address, address));
         if (!receipt || !workUsable(receipt)) { rows.push({branch,address,score:null,outcome:'author_failed'}); continue; }
-        held = target = undefined;
-        const measured = await commands(required, {kind:'stage', ...address, stage:gate.id}, candidate);
+        const measured = await measure({kind:'stage', ...address, stage:gate.id}, candidate);
         if (!measured.ok) return measured;
-        if (!Array.isArray(measured.value)) return {ok:true, value:measured.value as Conclusion};
-        const receipts = measured.value as readonly CommandReceipt[];
-        const score = await receiptScore(writer.journal, receipts.find(item => item.command === scorer?.id));
-        rows.push({branch,address,score,outcome:receipts.length === required.length
-          && receipts.every(item => item.execution.state === 'complete' && item.execution.exit === 0) ? 'measured' : 'command_failed'});
+        if ('status' in measured.value) return {ok:true, value:measured.value};
+        const {score, passed} = measured.value;
+        wallMs = Math.max(wallMs, measured.value.wallMs);
+        rows.push({branch, address, score, outcome:passed ? 'measured' : 'command_failed'});
       }
       const candidates = rankCandidates(rows, scorer?.score?.direction), winner = candidates[0];
+      const best = scoredDirection ? reviewEvaluation(projection)?.candidates[0].score ?? projection.baseline?.measurement?.score ?? null : null;
+      const accepted = winner.outcome === 'measured' && winner.score !== null
+        && (best === null || compareScores(winner.score, best, scoredDirection) < 0);
       const chosen = cohort.find(item => item.branch === winner.branch)!;
       const frozen = await settleFrozenInputs(chosen.scope);
       if (!frozen.ok) return frozen;
@@ -285,8 +345,16 @@ export async function runWorkflow(request: WorkflowRequest): Promise<Result<Conc
         'safe', [], frozen.value.inputs);
       if (!checkpoint.ok) return checkpoint;
       const selected = await commit([{type:'checkpoint', checkpoint:checkpoint.value},
-        {type:'round_evaluated', evaluation:{round,candidates,checkpoint:checkpoint.value.id}}]);
+        {type:'round_evaluated', evaluation:{round,candidates,checkpoint:checkpoint.value.id,
+          ...(scoredDirection ? {measurement:{wallMs, accepted}} : {})}}]);
       if (!selected.ok) return selected;
+      if (scoredDirection && !accepted) {
+        if (batch) return {ok:true, value:null};
+        const incumbent = projection.checkpoints.find(item => item.id === (projection.accepted?.checkpoint ?? projection.baseline?.checkpoint))!;
+        if (checkpoint.value.tree === incumbent.tree) return {ok:true, value:null};
+        const restored = await restoreTree(scope, incumbent.tree);
+        return restored.ok ? {ok:true, value:null} : restored;
+      }
       const placed = await placeCandidate(scope, checkpoint.value);
       return placed.ok ? {ok:true, value:null} : placed;
     };
@@ -329,14 +397,32 @@ export async function runWorkflow(request: WorkflowRequest): Promise<Result<Conc
           const published = await decidePublication(writer.journal,p,next.value.checkpoint,outputs.value);
           if (!published.ok) return published;
           const accepted = published.value.status === 'complete' || published.value.status === 'accepted_blocked';
-          const exhausted = budgetEnd(p, accepted ? (p.accepted?.round ?? 0) + 1 : p.accepted?.round);
+          const exhausted = !scoredDirection && budgetEnd(p, accepted ? (p.accepted?.round ?? 0) + 1 : p.accepted?.round);
           return exhausted ? {ok:true, value:{...exhausted, ...(accepted ? {continuedFrom:checkpoint.id} : {})}} : published;
         },outputs.value);
         if (finished.ok && finished.value === null) continue;
         return finished as Result<Conclusion>;
       }
       const { stage, context } = next.value;
-      const exhausted = stage.purpose === 'work' && budgetEnd(projection);
+      const scoredWork = scoredDirection && stage.purpose === 'work';
+      if (scoredWork) {
+        if (!projection.baseline?.measurement) {
+          const baseline = await measureBaseline({run:projection.run, stage:stage.id, attempt:newId(), invocation:1});
+          if (!baseline.ok) return baseline;
+          if (baseline.value) return await finish(baseline.value);
+          continue;
+        }
+        const clock = timing()!;
+        if (clock.timeBoxMs <= 0) {
+          if (clock.remainingMs! > 0) { await ports.wait(clock.remainingMs!, abort); continue; }
+          if (!projection.accepted) return await finish({...budgetEnd(projection)!,
+            detail:'Run time limit reached. No round qualified. Delivery is the starting tree.'});
+          const completed = await commit([{type:'stage_settled', stage:stage.id, state:'settled', evidence:[]}]);
+          if (!completed.ok) return completed;
+          continue;
+        }
+      }
+      const exhausted = !scoredWork && stage.purpose === 'work' && budgetEnd(projection);
       if (exhausted) return await finish(exhausted);
       const guidance = stage.purpose === 'gate' ? [] : pendingGuidance(projection);
       const continuation = guidance.length && projection.stageStates.some(state=>state.stage === stage.id && state.state === 'settled')
@@ -378,7 +464,9 @@ export async function runWorkflow(request: WorkflowRequest): Promise<Result<Conc
           group.push({address:branchAddress,branch:{batch,number}});
         }
       } else group.push({address});
-      const expired = stage.purpose === 'work' && budgetEnd(projection);
+      const scoredTiming = scoredWork ? timing()! : undefined;
+      if (scoredTiming && scoredTiming.timeBoxMs <= 0) continue;
+      const expired = !scoredWork && stage.purpose === 'work' && budgetEnd(projection);
       if (expired) return await finish(expired);
       const paid: Invocation[] = [];
       for (const author of group) {
@@ -395,13 +483,15 @@ export async function runWorkflow(request: WorkflowRequest): Promise<Result<Conc
       if (!running.ok) return running;
       if (abort.aborted || projection.intents.some(intent => intent.kind === 'cancel'))
         return await finish({ status: 'cancelled', reason: 'cancelled', detail: 'cancelled' });
+      const evaluation = stage.purpose === 'gate' ? reviewEvaluation(projection)?.checkpoint : undefined;
       let commandReview: AttemptRequest['commandReview'];
       if (context.final) {
         const target = await commandFacts();
         if (!target.ok) return target;
+        if (projection.baseline && target.value.tree !== projection.checkpoints.find(item => item.id === evaluation)?.tree)
+          return {ok:false, kind:'conflict', detail:'Final review tree differs from the accepted measurement'};
         commandReview = await reviewCommandEvidence(writer.journal, projection, stage, true, target.value);
       }
-      const evaluation = stage.purpose === 'gate' ? projection.evaluations?.at(-1)?.checkpoint : undefined;
       const before = held;
       const evidence = [...projection.attempts.flatMap(receipt => [...(receipt.answerRef ? [receipt.answerRef] : []), ...receipt.evidence]),
         ...projection.received.filter(raw => !projection.attempts.some(receipt => isDeepStrictEqual(receipt.address, raw.address)))
@@ -420,7 +510,7 @@ export async function runWorkflow(request: WorkflowRequest): Promise<Result<Conc
         active.add(current);
         try {
           await observe();
-          const clock = stage.purpose === 'work' ? timing() : undefined;
+          const clock = stage.purpose === 'work' ? scoredTiming ?? timing() : undefined;
           return await ports.attempt({ ...(before ? {before} : {}), ...(commandReview ? {commandReview} : {}),
             ...(clock ? {timing:clock} : {}), ...(evaluation ? {evaluation} : {}),
             address:author.address, brief:projection.brief, plan:projection.plan, stage, role, invocation, evidence, context,
@@ -432,6 +522,7 @@ export async function runWorkflow(request: WorkflowRequest): Promise<Result<Conc
         }
       };
       const replies = await Promise.allSettled(group.map(invoke));
+      if (scoredTiming) evaluationStarted = Math.min(ports.now().monotonicMs, scoredTiming.runDeadline!);
       let failure: Extract<Result<never>, {ok:false}> | undefined, usable = false;
       let lastDecision: {decision: RetryDecision; receipt: AttemptReceipt} | undefined;
       try {

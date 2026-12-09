@@ -5,7 +5,7 @@ import { resolve, relative, isAbsolute, dirname } from 'node:path';
 import { isDeepStrictEqual } from 'node:util';
 import type { AnswerSchema } from '../contract/answers.js';
 import { parseBrief, idSchema, type Hash, type Ref, type Result } from '../contract/brief.js';
-import { commandEvidenceLabel, currentCommandReceipts, gateReview, workUsable, type CommandReceipt, type CommandReuse, type AttemptRequest, type AttemptReceipt } from '../contract/runtime.js';
+import { commandEvidenceLabel, currentCommandReceipts, gateReview, nextRound, workUsable, type CommandReceipt, type CommandReuse, type AttemptRequest, type AttemptReceipt } from '../contract/runtime.js';
 import { changeSince, type ChangeView, type ContentScope } from '../records/content.js';
 import { readProjection, roundRows } from '../records/state.js';
 import { readEvidence, decodeRefusal } from '../records/evidence.js';
@@ -89,7 +89,7 @@ export async function composeInput(request: AttemptRequest, schema: AnswerSchema
     sections.push((declared.title ? `# ${declared.title}\n\n` : '') + body + (body.endsWith('\n') ? '' : '\n'));
     add('Criteria', list(declared.criteria, item => `${item.id}: ${item.text}`));
     if (declared.results.length) add('Results', list(declared.results, item => `${item.id}: ${item.text}`
-      + (item.continue ? ' (acceptance starts another work round)' : '')));
+      + (item.continue && !state.baseline ? ' (acceptance starts another work round)' : '')));
     if (declared.inputs.length) add('Declared inputs', list(declared.inputs, item => `${item.path} (${item.kind}${item.frozen ? ', frozen' : ''})`));
     if (declared.outputs.length) add('Declared outputs', list(declared.outputs, item => `${item.path} (${item.kind}, ${item.existing})`));
     if (declared.commands.length) add('Declared commands', list(declared.commands, item => `${item.id}${item.required ? ' (required)' : ''}: `
@@ -97,8 +97,9 @@ export async function composeInput(request: AttemptRequest, schema: AnswerSchema
       + (item.score ? ` (score direction ${item.score.direction})` : '')));
     if ('instruction' in stage) add('This stage', stage.instruction);
     if (request.timing) {
-      const { elapsedMs, remainingMs, timeBoxMs } = request.timing;
-      add('Work time budget', `Elapsed run time ${elapsedMs} ms. Remaining run time ${remainingMs === null ? 'unlimited' : remainingMs + ' ms'}. This invocation has a ${timeBoxMs} ms time box.`);
+      const { elapsedMs, remainingMs, timeBoxMs, reserveMs } = request.timing;
+      add('Work time budget', `Elapsed run time ${elapsedMs} ms. Remaining run time ${remainingMs === null ? 'unlimited' : remainingMs + ' ms'}. This invocation has a ${timeBoxMs} ms time box.`
+        + (reserveMs === undefined ? '' : ` The run reserves ${reserveMs} ms for evaluation this round.`));
     }
 
     // Where the model works, and how the task's paths map onto it.
@@ -128,20 +129,20 @@ export async function composeInput(request: AttemptRequest, schema: AnswerSchema
     const evaluations = state.evaluations ?? [], latest = evaluations.at(-1);
     const workReceipt = (candidate: NonNullable<typeof latest>['candidates'][number]) =>
       state.attempts.find(item => isDeepStrictEqual(item.address, candidate.address));
-    if (stage.purpose === 'work') {
-      if ((declared.branches ?? 1) > 1) {
-        const branch = request.invocation.branch?.number ?? latest?.candidates[0].branch ?? 1;
-        add('Branch', `Branch ${branch} of ${declared.branches} in round ${(state.accepted?.round ?? 0) + 1}.`);
-      }
-      if (evaluations.length) {
-        const rows = roundRows(evaluations, state.attempts);
+    if (stage.purpose === 'work' && (declared.branches ?? 1) > 1) {
+      const branch = request.invocation.branch?.number ?? latest?.candidates[0].branch ?? 1;
+      add('Branch', `Branch ${branch} of ${declared.branches} in round ${nextRound(state)}.`);
+    }
+    if (stage.purpose === 'work' || state.baseline) {
+      const rows = roundRows(evaluations, state.attempts, state.baseline);
+      if (rows.length) {
         const reports = [];
-        for (const {round, candidates} of evaluations) for (const candidate of candidates) {
+        for (const {round, candidates} of stage.purpose === 'work' ? evaluations : []) for (const candidate of candidates) {
           const report = workReceipt(candidate)?.answerRef;
           if (report) reports.push(`Round ${round}, branch ${candidate.branch}\n\n${fenced(await read(report))}`);
         }
         add('Candidate history', ['| Round | Branch | Score | Outcome |', '| --- | --- | --- | --- |',
-          ...rows.map(row => `| ${row.round} | ${row.branch} | ${row.score ?? '—'} | ${row.outcome} |`)].join('\n')
+          ...rows.map(row => `| ${row.round || 'Baseline'} | ${row.branch || '—'} | ${row.score ?? '—'} | ${row.outcome} |`)].join('\n')
           + (reports.length ? '\n\n' + reports.join('\n\n') : ''));
       }
     }

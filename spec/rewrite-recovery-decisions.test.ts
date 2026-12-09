@@ -127,6 +127,13 @@ it.each([
   const p=coreProjection(), raw={...receipt(p),ending,closure};
   expect(decideRetry({projection:p,receipt:raw})).toMatchObject({kind});
 });
+it('ends a scored run after a closed final review without a valid verdict', () => {
+  const projection = {...coreProjection(),baseline:{checkpoint:'Base',measurement:{score:1,wallMs:5}}};
+  const unparsed = {...receipt(projection),ending:'invalid_answer' as const};
+  expect(decideRetry({projection,receipt:unparsed})).toMatchObject({kind:'retry',charge:'correction'});
+  expect(decideRetry({projection,receipt:{...unparsed,evaluation:'Finalist'}}))
+    .toMatchObject({kind:'stop',conclusion:{status:'failed',reason:'attempt_failed'}});
+});
 it.each([
   ['pending',true,'pending','cancelled'],['running',true,'running','cancelled'],['parked',true,'pending','cancelled'],
   ['complete',false,null,'completed'],['accepted_blocked',false,null,'completed'],['incomplete',false,null,'failed'],['failed',false,null,'failed'],['escalated',false,null,'failed'],['cancelled',false,null,'cancelled'],

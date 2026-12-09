@@ -7,14 +7,173 @@ import { join } from 'node:path';
 import { describe, expect, it, vi } from 'vitest';
 
 import { runWorkflow } from '../../dist-rewrite/core/loop.js';
+import { answerSchema, type StageAnswer } from '../../dist-rewrite/contract/answers.js';
+import { composeInput } from '../../dist-rewrite/exec/input.js';
 
 import * as host from '../../dist-rewrite/host/process.js';
 import { land } from '../../dist-rewrite/ops/land.js';
 
-import { appendEvents, claim, openJournal, openWriter, readEvents, release } from '../../dist-rewrite/records/state.js';
+import { branchScope, captureTree } from '../../dist-rewrite/records/content.js';
+import { appendEvents, claim, commitCommand, openJournal, openWriter, putEvidence, readEvents, release } from '../../dist-rewrite/records/state.js';
+import { readEvidence } from '../../dist-rewrite/records/evidence.js';
 import { runServices } from '../fixtures/rewrite-run-services.js';
 import { get } from '../fixtures/rewrite-state.js';
-import { workflowFixture } from '../fixtures/rewrite-workflow.js';
+import { attemptAudit, workflowFixture } from '../fixtures/rewrite-workflow.js';
+
+const measure = {id:'Measure', argv:['fixture'], env:{}, inputs:[], required:true};
+
+async function scoredRun({direction = 'max', limit = 100, box = 20, rounds, baselineMs = 5, failures = [], rejection}: {
+  direction?: 'min' | 'max'; limit?: number; box?: number; baselineMs?: number;
+  rounds: readonly (readonly {score: number; ms?: number}[])[];
+  failures?: readonly string[]; rejection?: 'rejected_repairable' | 'rejected_irreparable';
+}) {
+  const branches = rounds[0].length;
+  const commands = [{...measure, score:{direction}}, {...measure, id:'Check'}];
+  await resetFixture({runDurationMs:limit, roundDurationMs:box, branches, commands,
+    results:[{id:'again',text:'Continue improving.',continue:true},{id:'done',text:'Deliver.'}],
+    outputs:[{path:'delivery',kind:'file',existing:'replace'}]});
+  await mkdir(join(f.configRoot,'template'));
+  for (const purpose of ['work','gate']) await writeFile(join(f.configRoot,'template',`${purpose}.md`),
+    await readFile(new URL(`../../config/templates/research/${purpose}.md`,import.meta.url)));
+  const {ports} = workflowFixture(f);
+  let clock = 0, stopped = 0;
+  const events: string[] = [], startingTrees: string[] = [], boxes: (number | undefined)[][] = [], inputs: string[] = [];
+  const treeLabel = (project: string) => readFile(join(project, 'delivery'), 'utf8').catch(error => {
+    if (error.code === 'ENOENT') return 'start';
+    throw error;
+  });
+  ports.now = () => ({at: new Date(Date.UTC(2026,0,1) + clock).toISOString(), monotonicMs: clock});
+  ports.wait = async ms => { events.push(`wait ${ms}`); clock += ms; };
+  ports.command = async (request, scope = f.scope) => {
+    const label = await treeLabel(scope.layout.project);
+    events.push(`${request.command.id} ${label}`);
+    const [round, branch] = label.split('.').map(Number);
+    const evaluation = label === 'start' ? { score:10, ms:baselineMs } : rounds[round - 1][branch - 1];
+    if (request.command.id === 'Measure') clock += evaluation.ms ?? 5;
+    if (label !== 'start') expect(stopped).toBe(round * branches);
+    const stdout = get(await putEvidence(f.journal, Buffer.from(`${label}\n${evaluation.score}\n`)));
+    const receipt = {command:request.command.id,key:request.key,before:request.key.tree,after:request.key.tree,
+      execution:{state:'complete' as const,exit:request.command.id === 'Check' && failures.includes(label) ? 7 : 0},
+      // Command wall time is deliberately different from the injected evaluation clock.
+      stdout,stderr:f.ref,delta:f.ref,spent:{durationMs:1}};
+    get(await commitCommand(f.execution,null,request.reservation,receipt));
+    return {ok:true,value:receipt};
+  };
+  let finalInput = '';
+  ports.attempt = async request => {
+    const scope = request.invocation.branch ? branchScope(f.scope,request.address) : f.scope;
+    const before = request.before ?? get(await captureTree(scope)), startingTree = await treeLabel(scope.layout.project);
+    const input = get(await composeInput(request,answerSchema(request.context),scope,f.configRoot,before));
+    const message = Buffer.from(get(await readEvidence(f.journal,input.input))).toString();
+    let answer: StageAnswer;
+    if (request.stage.purpose === 'work') {
+      if (boxes.length === 0) expect(get(await ports.publishStatus(ports.now(), 0)).rounds?.[0]).toMatchObject({
+        round:0,score:failures.includes('start') ? null : 10,
+      });
+      const round = Math.floor(boxes.length / branches) + 1, branch = request.invocation.branch?.number ?? 1;
+      if (round > rounds.length) throw Error('Unexpected additional work round');
+      startingTrees.push(startingTree);
+      boxes.push([request.timing?.timeBoxMs,request.timing?.reserveMs]);
+      events.push(`work ${round}.${branch}`);
+      inputs.push(message);
+      await writeFile(join(scope.layout.project, 'delivery'), `${round}.${branch}`);
+      answer = {kind:'work',answer:{status:'delivered',summary:`Report ${round}.${branch}`,caveats:[],remainingWork:[],blocks:null}};
+    } else {
+      expect(clock).toBe(limit);
+      events.push(`review ${startingTree}`);
+      expect(request.timing).toBeUndefined();
+      expect(request.commandReview?.commands).toHaveLength(commands.length);
+      for (const receipt of request.commandReview!.commands)
+        expect(Buffer.from(get(await readEvidence(f.journal,receipt.stdout))).toString()).toMatch(`${startingTree}\n`);
+      finalInput = message;
+      answer = rejection ? {kind:'gate',answer:{outcome:rejection,reason:'Measurement is unsupported.',
+        criteria:{correct:{status:'fail',evidence:'Reproduction differed.'}},remainingWork:['Fix the evaluator.'],
+        findings:[{id:'unsupported',reason:'Candidate relies on a fixture shortcut.',class:'criterion_unmet',paths:['delivery'],criterionIds:['correct']}]}}
+        : {kind:'gate',answer:{outcome:'accepted',reason:'Measurement is genuine.',criteria:{correct:{status:'pass',evidence:'Reproduced.'}},
+          findings:[],remainingWork:[],result:'again'}};
+    }
+    const receipt = await answerReceipt({address:request.address,before,after:get(await captureTree(scope)),
+      ending:'delivered',closure:'dead',usage:{state:'unknown',raw:[]},evidence:[],inputChars:message.length,
+      ...await attemptAudit(f,request)},answer);
+    if (request.stage.purpose === 'work' && ++stopped % branches === 0) clock += request.timing!.timeBoxMs;
+    return {ok:true,value:receipt};
+  };
+  const outcome = get(await runWorkflow({writer:f.execution,scope:f.scope,ports,abort:new AbortController().signal}));
+  const status = get(await ports.publishStatus(ports.now(), 0));
+  return {outcome,status,events,startingTrees,boxes,inputs,finalInput};
+}
+
+it.each(['max','min'] as const)('keeps the baseline and incumbent on ties or worse %s scores, then reviews only the incumbent', async direction => {
+  const gain = direction === 'max' ? 11 : 9, worse = direction === 'max' ? 8 : 12;
+  const run = await scoredRun({direction,rounds:[[{score:10}],[{score:gain}],[{score:gain}],[{score:worse}]]});
+  expect(run.events).toEqual(['Measure start','Check start','work 1.1','Measure 1.1','Check 1.1','work 2.1','Measure 2.1','Check 2.1',
+    'work 3.1','Measure 3.1','Check 3.1','work 4.1','Measure 4.1','Check 4.1','review 2.1']);
+  expect(run.startingTrees).toEqual(['start','start','2.1','2.1']);
+  expect(run.boxes).toEqual([[20,5],[20,5],[20,5],[15,5]]);
+  expect(run.inputs[0]).toContain('| Baseline | — | 10 | baseline |');
+  expect(run.inputs[0]).toContain('reserves 5 ms for evaluation');
+  expect(run.inputs[2]).toContain('Report 1.1');
+  expect(run.inputs[2]).toContain('Report 2.1');
+  expect(run.finalInput).toContain(`| 2 | 1 | ${gain} | accepted by score |`);
+  expect(run.finalInput).toContain(`| 4 | 1 | ${worse} | not accepted |`);
+  expect(run.finalInput).toContain('## Command results');
+  expect(run.status).toMatchObject({status:'complete',acceptedRound:2,rounds:[{round:0,score:10,outcome:'baseline'},
+    {round:1,score:10,outcome:'not accepted'},{round:2,score:gain,outcome:'accepted by score, final review accepted'},
+    {round:3,score:gain,outcome:'not accepted'},{round:4,score:worse,outcome:'not accepted'}]});
+  expect(run.status.attention?.detail).toContain('Delivery is from round 2');
+  expect(await readFile(join(f.project,'delivery'),'utf8')).toBe('2.1');
+});
+
+it('reserves the longest measured wall time for every branch and waits for the limit before review', async () => {
+  const run = await scoredRun({limit:150,box:40,baselineMs:10,rounds:[[{score:11,ms:30},{score:12,ms:5}],[{score:11,ms:20},{score:11,ms:8}]]});
+  expect(run.boxes).toEqual([[40,20],[40,20],[5,60],[5,60]]);
+  expect(run.startingTrees).toEqual(['start','start','1.2','1.2']);
+  expect(run.events.filter(event => event.startsWith('Measure'))).toEqual(['Measure start','Measure 1.1','Measure 1.2','Measure 2.1','Measure 2.2']);
+  expect(run.events.slice(-2)).toEqual(['wait 32','review 1.2']);
+  expect(run.inputs[2]).toContain('Report 1.1');
+  expect(run.inputs[2]).toContain('Report 1.2');
+  expect(run.finalInput).toContain('| 1 | 1 | 11 | not_selected |');
+  expect(run.status).toMatchObject({status:'complete',acceptedRound:1,gates:[{outcome:'accepted'}]});
+  expect(await readFile(join(f.project,'delivery'),'utf8')).toBe('1.2');
+});
+
+it.each(['rejected_repairable','rejected_irreparable',undefined] as const)(
+  'lands the starting tree after final verdict %s or when no candidate qualifies', async rejection => {
+    const run = await scoredRun({limit:15,rounds:[[{score:rejection ? 3 : 20}]],failures:[rejection ? 'start' : '1.1'],rejection});
+    const p = await f.projection(), result = p.evaluations?.[0];
+    if (rejection) {
+      expect(p.baseline?.measurement?.score).toBeNull();
+      expect(result?.measurement?.accepted).toBe(true);
+      expect(run.events.filter(event => event.startsWith('review'))).toEqual(['review 1.1']);
+      expect(run.status).toMatchObject({status:'failed',stopReason:'gate_irreparable',gates:[{outcome:rejection}]});
+      expect(run.status.attention?.detail).toContain('Final review rejected the best candidate from round 1. Delivery is the starting tree.');
+      expect(run.status.attention?.detail).toContain('Candidate relies on a fixture shortcut.');
+      expect(p.conclusion?.authoredGate).toEqual(p.attempts.at(-1)?.answerRef);
+    } else {
+      expect(result?.candidates[0]).toMatchObject({score:20,outcome:'command_failed'});
+      expect(p.accepted).toBeUndefined();
+      expect(run.status).toMatchObject({status:'cancelled',stopReason:'run_limit',gates:[]});
+    }
+    await f.releaseClaims();
+    const landed = get(await land(f.location,runServices(f).process,f.unitContext));
+    expect(landed.state).toBe('reclaimed');
+    expect((await f.projection()).materialized?.checkpoint).toBe(p.baseline?.checkpoint);
+    await expect(access(join(landed.delivery!,'project','delivery'))).rejects.toMatchObject({code:'ENOENT'});
+    expect(await readFile(join(landed.delivery!,'changes.patch'),'utf8')).toBe('');
+  });
+
+it.each(['time only','score only'])('keeps per-round review with %s', async kind => {
+  await resetFixture(kind === 'time only' ? {runDurationMs:100,commands:[measure]}
+    : {commands:[{...measure,score:{direction:'max'}}]});
+  const {ports,seen} = workflowFixture(f);
+  ports.now = () => ({at:new Date(0).toISOString(),monotonicMs:0});
+  const outcome = get(await runWorkflow({writer:f.execution,scope:f.scope,ports,abort:new AbortController().signal}));
+  expect(outcome.status).toBe('complete');
+  expect(seen.map(request=>request.stage.purpose)).toEqual(['work','gate']);
+  const p = await f.projection();
+  expect(p.baseline).toBeUndefined();
+  expect(p.commands).toHaveLength(1);
+});
 
 it('publishes the last verified tree when the gate accepts after the run limit', async () => {
   await resetFixture({runDurationMs:100, roundDurationMs:200});

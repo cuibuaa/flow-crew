@@ -86,11 +86,17 @@ export interface Candidate {
   readonly outcome: 'measured' | 'command_failed' | 'author_failed';
 }
 
-/** Candidates in rank order, keyed by the checkpoint placed in the main project. */
+/** Candidates in rank order, keyed by the winner's checkpoint. */
 export interface RoundEvaluation {
   readonly checkpoint: CheckpointId;
   readonly round: number;
   readonly candidates: readonly Candidate[];
+  readonly measurement?: { readonly wallMs: number; readonly accepted: boolean };
+}
+
+export interface Baseline {
+  readonly checkpoint: CheckpointId;
+  readonly measurement?: { readonly score: number | null; readonly wallMs: number };
 }
 
 export interface RoundRow {
@@ -115,7 +121,7 @@ export interface AttemptRequest {
   readonly commandReview?: { readonly commands: readonly CommandReceipt[]; readonly reusedCommands: readonly CommandReuse[] };
   readonly evaluation?: CheckpointId;
   readonly timing?: { readonly elapsedMs: number; readonly remainingMs: number | null; readonly timeBoxMs: number;
-    readonly runDeadline?: number };
+    readonly runDeadline?: number; readonly reserveMs?: number };
   readonly address: AttemptAddress;
   readonly brief: AdmittedBrief;
   readonly plan: AdmittedPlan;
@@ -623,6 +629,8 @@ export type JournalPayload = (
   | { readonly type: 'command_reserved'; readonly reservation: Reservation }
   | { readonly type: 'command'; readonly receipt: CommandReceipt }
   | { readonly type: 'checkpoint'; readonly checkpoint: Checkpoint }
+  | { readonly type: 'baseline_started'; readonly checkpoint: CheckpointId; readonly startedAt: string }
+  | { readonly type: 'baseline_measured'; readonly measurement: NonNullable<Baseline['measurement']> }
   | { readonly type: 'round_evaluated'; readonly evaluation: RoundEvaluation }
   | { readonly type: 'checkpoint_restore_started'; readonly checkpoint: CheckpointId }
   | { readonly type: 'checkpoint_materialized'; readonly checkpoint: CheckpointId }
@@ -710,12 +718,20 @@ export interface RunProjection {
   readonly restoring: CheckpointId | null;
   readonly materialized?: { readonly checkpoint: CheckpointId; readonly cursor: number };
   readonly accepted?: { readonly checkpoint: CheckpointId; readonly round: number };
+  readonly baseline?: Baseline;
   readonly workStartedAt?: string;
   readonly evaluations?: readonly RoundEvaluation[];
   readonly checkpoints: readonly Checkpoint[];
   readonly outputs: readonly OutputReceipt[];
 }
 
+export function reviewEvaluation(run: Pick<RunProjection, 'evaluations' | 'baseline' | 'accepted'>) {
+  return run.baseline ? run.evaluations?.find(item => item.checkpoint === run.accepted?.checkpoint) : run.evaluations?.at(-1);
+}
+
+export function nextRound(run: Pick<RunProjection, 'evaluations' | 'baseline' | 'accepted'>): number {
+  return ((run.baseline ? run.evaluations?.at(-1)?.round : run.accepted?.round) ?? 0) + 1;
+}
 
 export interface RunLocation {
   readonly database: string;

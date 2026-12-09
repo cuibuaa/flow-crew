@@ -8,7 +8,7 @@ import { isDeepStrictEqual } from 'node:util';
 import type { AnswerContext } from '../contract/answers.js';
 import type { DeclaredCommand, Hash, Result } from '../contract/brief.js';
 import { planGraph, type Stage } from '../contract/plan.js';
-import { commandEvidenceLabel, currentCommandReceipts, workUsable, type AttemptReceipt, type Candidate, type Checkpoint, type CommandReceipt, type CommandReuse, type Journal, type Conclusion, type GateTransition, type OutputReceipt, type RunProjection } from '../contract/runtime.js';
+import { commandEvidenceLabel, currentCommandReceipts, reviewEvaluation, workUsable, type AttemptReceipt, type Candidate, type Checkpoint, type CommandReceipt, type CommandReuse, type Journal, type Conclusion, type GateTransition, type OutputReceipt, type RunProjection } from '../contract/runtime.js';
 
 /** One common-loop next result based only on admitted dependencies and typed facts; never encodes a research/engineering branch. Refusals use Result; unknown/parked facts never become completion. */
 export type Next =
@@ -48,15 +48,20 @@ export async function requiredCommandResult(journal: Journal, projection: RunPro
 }
 
 async function commandResults(journal: Journal, projection: RunProjection, commands: readonly DeclaredCommand[], target: Target) {
-  const candidates = projection.evaluations?.at(-1)?.candidates;
+  const evaluation = reviewEvaluation(projection), candidates = evaluation?.candidates;
   const matches = ({invocation:{address}}: RunProjection['reservations'][number], candidate: Candidate) =>
     address.kind === 'stage' && address.attempt === candidate.address.attempt && address.invocation === candidate.address.invocation;
   const measured = candidates && projection.reservations.filter(reservation => matches(reservation, candidates[0]));
   const other = new Set(candidates && projection.reservations.filter(reservation => candidates.slice(1)
     .some(candidate => matches(reservation, candidate))).map(reservation => reservation.key.context));
-  const selected = measured ? {...projection, reservations: measured, lineage: projection.lineage.filter(item =>
+  // A scored review uses the authenticated measurement episode of the exact tree it reviews.
+  const end = evaluation?.measurement ? projection.lineage.findIndex(item => item.kind === 'checkpoint'
+    && item.checkpoint.id === evaluation.checkpoint) + 1 : 0;
+  const lineage = end ? projection.lineage.slice(0, end) : projection.lineage;
+  const selected = measured ? {...projection, reservations: measured, lineage: lineage.filter(item =>
     item.kind !== 'command' || !other.has(item.receipt.key.context))} : projection;
-  const events = await readCommandEvents(journal, commands.map(command => command.id), projection.cursor, measured?.map(item => item.key.context));
+  const events = await readCommandEvents(journal, commands.map(command => command.id), projection.cursor,
+    measured?.map(item => item.key.context), evaluation?.measurement ? evaluation.checkpoint : undefined);
   const results = new Map<string, RequiredCommandResult>();
   for (const command of commands) results.set(command.id, await assessCommand(journal, selected, command, target, events));
   return results;
@@ -233,7 +238,7 @@ function stageContext(projection: RunProjection, stage: Stage, final: boolean): 
 /** Review cannot outrun author guidance, including when every author was already settled. */
 export function decideNext(projection: RunProjection): Result<Next> {
   const next = decideUnguidedNext(projection);
-  if (!next.ok || next.value.kind === 'stop' || !pendingGuidance(projection).length) return next;
+  if (!next.ok || next.value.kind === 'stop' || projection.baseline || !pendingGuidance(projection).length) return next;
   // Settlement still authenticates the paid frontier; guidance routes its successor after retention.
   if (projection.invocations.some(invocation=>invocation.charge !== 'command' && invocation.address.kind === 'stage'
     && !projection.attempts.some(receipt=>same(invocation.address,{kind:'stage',...receipt.address}))
@@ -270,8 +275,9 @@ export async function decidePublication(journal: import('../contract/runtime.js'
   if (failure) return ok({ ...failure,detail:[failure.detail,...sources].join('; '),authoredGate:receipt.answerRef });
   const result = conclusion(gate.outcome === 'accepted' ? 'complete' : 'accepted_blocked',
     gate.outcome === 'accepted' ? 'completed' : 'accepted_blocked', receipt.answerRef);
-  const continued = projection.brief.declaration.results.some(item => item.id === gate.result && item.continue);
-  return ok({...result,detail:[result.detail,...sources].join('; '), ...(continued ? {continuedFrom:checkpoint.id} : {})});
+  const continued = !projection.baseline && projection.brief.declaration.results.some(item => item.id === gate.result && item.continue);
+  const detail = projection.baseline ? `Final review accepted. Delivery is from round ${projection.accepted?.round}.` : result.detail;
+  return ok({...result,detail:[detail,...sources].join('; '), ...(continued ? {continuedFrom:checkpoint.id} : {})});
 }
 
 /** One owner selects the outcome and diagnostics from every measured/unknown delivery failure. */
@@ -331,7 +337,11 @@ export function rankCandidates(candidates: readonly Candidate[], direction?: 'mi
     : item.outcome === 'command_failed' ? 2 : 3;
   return [...candidates].sort((a,b) => rank(a) - rank(b)
     || (a.outcome === 'measured' && a.score !== null && b.score !== null
-      ? (direction === 'min' ? a.score - b.score : b.score - a.score) : 0) || a.branch - b.branch);
+      ? compareScores(a.score, b.score, direction) : 0) || a.branch - b.branch);
+}
+
+export function compareScores(a: number, b: number, direction?: 'min' | 'max'): number {
+  return direction === 'min' ? a - b : b - a;
 }
 
 function conclusion(status: Conclusion['status'], reason: Conclusion['reason'], authoredGate?: Conclusion['authoredGate']): Conclusion {

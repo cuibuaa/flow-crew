@@ -107,7 +107,7 @@ containers) must clean them up on every exit path, including failure and cancell
 
 Result IDs are opaque labels. Set `allowBlocked` explicitly; a missing capability is evidence for review. The [answer protocol](agent-protocol.md#answers-and-gate-verdicts) owns result selection and accepting verdicts.
 
-Set `continue: true` on a result that should start another work round after acceptance.
+With per-round review, set `continue: true` on a result that should start another work round after acceptance.
 The next author starts from the accepted tree and receives the earlier accepted reports and required-command receipts.
 Accepting a result without `continue: true` finishes the run. If a later round is cancelled or stopped, the last
 accepted tree is retained and `flowcrew status` shows its `acceptedRound`.
@@ -115,22 +115,39 @@ accepted tree is retained and `flowcrew status` shows its `acceptedRound`.
 ### Round budgets and branches
 
 `roundDurationMs`, `runDurationMs`, and `branches` are optional positive integers.
-`roundDurationMs` caps each author invocation. At the time box the engine stops the author and
-sends the tree it left through commands and review. `runDurationMs` starts with the first work round,
-caps every author's remaining time, and ends the run with the last accepted round.
-Commands and the last gate can finish after that limit. Leave time for them when setting an overall deadline.
-
-```yaml
-runDurationMs: 3600000
-roundDurationMs: 600000
-```
+`roundDurationMs` caps each author invocation. At the time box the engine stops the author and measures
+the tree it left. With per-round review, `runDurationMs` starts with the first work round, caps each author's
+remaining time, and retains the last accepted round. Commands and review can finish after that limit.
 
 `branches` defaults to one. With several branches, each author works in a private copy of the accepted
 tree, so declared outputs must be project-relative. The engine runs required commands on each candidate
 in turn after all authors stop. One required command can declare `score: {direction: max}` or
 `score: {direction: min}`. Its last non-empty stdout line must be a finite number.
 
+Passing candidates with scores rank first. Candidates with passing commands and no readable score follow,
+then candidates with failed required commands. Ties go to the lowest branch number.
+With per-round review the gate reviews the first candidate. A repairable rejection sends that tree to the repair author
+and back through commands and review. An irreparable rejection ends the run. Other candidates stay in the
+history, which appears in status and in the next author's input with their reports.
+
+When a brief declares `runDurationMs` and a required `score`, the budget starts with one measurement of the
+required commands on the starting tree. If they all pass, its score is the baseline to beat. Each author gets
+the smaller of `roundDurationMs` and the remaining time after reserving `branches` times the longest evaluation
+wall time so far, including the baseline. A round starts only if that box is positive. A measurement that takes
+longer than the previous maximum can run past `runDurationMs`.
+
+The highest-ranked candidate becomes the next round's starting tree if all required commands pass and its score
+strictly improves on the incumbent in the declared direction. A passing candidate with a readable score can set
+the incumbent when the baseline failed. The budget determines when these rounds end. At the end of `runDurationMs`,
+one gate reviews the best accepted round with the round table and receipts. Budget for this review after
+`runDurationMs`. Acceptance delivers that round as `complete` or `accepted_blocked`. Rejection records the findings
+and delivers the starting tree as `failed`.
+If no round qualified, the run delivers the starting tree with `cancelled` and `run_limit` and skips review.
+The starting tree is also the fallback on cancellation or a terminal failure before publication.
+
 ```yaml
+runDurationMs: 3600000
+roundDurationMs: 600000
 branches: 2
 commands:
   - id: evaluate
@@ -141,15 +158,9 @@ commands:
     score: {direction: max}
 ```
 
-Passing candidates with scores rank first. Candidates with passing commands and no readable score follow,
-then candidates with failed required commands. Ties go to the lowest branch number.
-The gate reviews the first candidate. A repairable rejection sends that same tree to the repair author
-and back through commands and review. An irreparable rejection ends the run. Other candidates stay in the
-history, which appears in status and in the next author's input with their reports.
-
 ### Required commands that already fail on the base
 
-Required commands must pass. A non-zero exit blocks delivery as `command_nonzero`;
+Required commands must pass for reviewed delivery. A non-zero exit blocks publication as `command_nonzero`;
 an unfinished or not-started command also cannot satisfy a required command. There is no
 second run on a base copy and no automatic pre-existing waiver.
 
@@ -210,8 +221,9 @@ These checklists are examples for tasks whose acceptance calls for them.
 
 ## Research briefs
 
-For time-budgeted optimisation, set `runDurationMs` and `roundDurationMs` so several reviewed rounds
-can fit the budget. To explore several directions per round, set `branches` and declare a scored evaluator.
+For time-budgeted optimisation, set `runDurationMs` and `roundDurationMs` so several measured rounds
+can fit the budget. A time-budgeted research brief without a `score` should mark every result `continue: true`
+so the run budget governs when work ends. To explore several directions per round, set `branches`.
 See [round budgets and branches](#round-budgets-and-branches).
 
 A research brief uses the ordinary fields:

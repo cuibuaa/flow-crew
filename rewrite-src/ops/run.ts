@@ -241,8 +241,11 @@ export async function runUnitEntry(location: RunLocation, unit: RunRef, services
       let recovery = refreshed.value;
       let verifiedInputs = false;
       const restore = async (): Promise<Result<true>> => {
-        const selected = recovery.restoring ?? recovery.materialized?.checkpoint;
-        const checkpoint = selected ? recovery.checkpoints.find(item => item.id === selected) : recovery.checkpoints.at(-1);
+        const last = recovery.checkpoints.at(-1), evaluation = recovery.evaluations?.at(-1);
+        const declined = evaluation?.measurement?.accepted === false && evaluation.checkpoint === last?.id;
+        const selected = recovery.restoring ?? recovery.materialized?.checkpoint
+          ?? (declined ? recovery.accepted?.checkpoint ?? recovery.baseline?.checkpoint : undefined);
+        const checkpoint = selected ? recovery.checkpoints.find(item => item.id === selected) : last;
         if (!checkpoint) return { ok: true, value: true };
         if (checkpoint.state !== 'safe') return refusal('conflict', 'Quarantined checkpoint cannot execute');
         const stored = await readCheckpoint(journal.value, checkpoint.id); if (!stored.ok) return stored;

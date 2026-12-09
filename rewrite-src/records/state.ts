@@ -158,11 +158,14 @@ const schemas: Partial<Record<JournalPayload['type'], z.ZodType>> = {
   command_limit: z.strictObject({ type: z.literal('command_limit'), key: keySchema }),
   command: z.strictObject({ type: z.literal('command'), receipt: commandSchema }),
   checkpoint: z.strictObject({ type: z.literal('checkpoint'), checkpoint: checkpointSchema }),
+  baseline_started: z.strictObject({ type: z.literal('baseline_started'), checkpoint: idSchema, startedAt: z.iso.datetime() }),
+  baseline_measured: z.strictObject({ type: z.literal('baseline_measured'), measurement: z.strictObject({ score: z.number().nullable(), wallMs: natural }) }),
   round_evaluated: z.strictObject({ type: z.literal('round_evaluated'), evaluation: z.strictObject({
     round: natural.positive(), checkpoint: idSchema, candidates: z.array(z.strictObject({
       address: addressSchema, branch: natural.positive(), score: z.number().nullable(),
       outcome: z.enum(['measured', 'command_failed', 'author_failed']),
     })).min(1),
+    measurement: z.strictObject({ wallMs: natural, accepted: z.boolean() }).optional(),
   }) }),
   checkpoint_restore_started: z.strictObject({ type: z.literal('checkpoint_restore_started'), checkpoint: idSchema }),
   checkpoint_materialized: z.strictObject({ type: z.literal('checkpoint_materialized'), checkpoint: idSchema }),
@@ -277,8 +280,10 @@ export function commandInterrupted(projection: Pick<RunProjection, 'reservations
 const invalid = (detail: string): Result<never> => ({ ok: false, kind: 'invalid', detail });
 
 const delivered = (status: RunStatus) => status === 'complete' || status === 'accepted_blocked';
-export function acceptedFallback(run: Pick<RunProjection, 'accepted' | 'status' | 'delivery'>): Id | undefined {
-  if (!run.delivery && (run.status === 'parked' || isFinal(run.status) && !delivered(run.status))) return run.accepted?.checkpoint;
+export function acceptedFallback(run: Pick<RunProjection, 'accepted' | 'baseline' | 'status' | 'delivery'>): Id | undefined {
+  if (run.delivery) return;
+  if (run.status === 'parked') return run.accepted?.checkpoint;
+  if (isFinal(run.status) && !delivered(run.status)) return run.baseline?.checkpoint ?? run.accepted?.checkpoint;
 }
 
 // Dormancy is a property of the admitted dependency graph, not a chosen route.
@@ -428,6 +433,7 @@ interface Current {
   backstop: Backstop; restoring: Id | null; fenced: boolean;
   materialized?: RunProjection['materialized'];
   accepted?: RunProjection['accepted'];
+  baseline?: RunProjection['baseline'];
   workStartedAt?: string;
 }
 const emptyCurrent = (): Current => ({ backstop: initialBackstop(), status: 'pending', statusSince: 0, currentStage: null, restoring: null,
@@ -499,7 +505,7 @@ function transition(db: DatabaseSync, journal: Journal, events: readonly Journal
   let timeline = saved.value.timeline;
   let endingAt = timeline?.endedAt;
   let preparationReason = saved.value.preparationReason;
-  let { accepted, materialized, workStartedAt } = saved.value;
+  let { accepted, baseline, materialized, workStartedAt } = saved.value;
   const outcomes = new Set<string>();
   for (const [index, event] of events.entries()) {
     const cursor = start + index + 1, fact = event.payload;
@@ -702,20 +708,41 @@ function transition(db: DatabaseSync, journal: Journal, events: readonly Journal
         checkpoints.set(fact.checkpoint.id, fact.checkpoint);
         materialized = undefined;
         break;
+      case 'baseline_started': {
+        const checkpoint = checkpoints.get(fact.checkpoint);
+        if (!plan || baseline || workStartedAt || checkpoint?.state !== 'safe' || checkpoint.tree !== launch?.setup.tree)
+          return invalid('Baseline must start from the setup tree before work');
+        baseline = { checkpoint: fact.checkpoint };
+        workStartedAt = fact.startedAt;
+        status = 'running';
+        break;
+      }
+      case 'baseline_measured':
+        if (!baseline || baseline.measurement) return invalid('Baseline measurement requires an open baseline');
+        baseline = { ...baseline, measurement: fact.measurement };
+        break;
       case 'round_evaluated': {
         const { evaluation } = fact, checkpoint = checkpoints.get(evaluation.checkpoint);
         const winner = attempts.get(addressOf(evaluation.candidates[0].address));
-        if (checkpoint?.state !== 'safe' || evaluation.round !== (accepted?.round ?? 0) + 1
+        const rounds = rows<RoundEvaluation>(db, journal.root, 'evaluation', cursor);
+        const previous = baseline ? rounds.values().at(-1)?.round : accepted?.round;
+        if (checkpoint?.state !== 'safe' || evaluation.round !== (previous ?? 0) + 1
           || !equal(checkpoint.address, evaluation.candidates[0].address)
           || !winner || !workUsable(winner)
           || evaluation.candidates.some(candidate => !attempts.has(addressOf(candidate.address)))
-          || new Set(evaluation.candidates.map(candidate => candidate.branch)).size !== evaluation.candidates.length)
+          || new Set(evaluation.candidates.map(candidate => candidate.branch)).size !== evaluation.candidates.length
+          || !!evaluation.measurement !== !!baseline?.measurement)
           return invalid('Round evaluation requires settled candidates and their selected checkpoint');
-        rows<RoundEvaluation>(db, journal.root, 'evaluation', cursor).set(evaluation.checkpoint, evaluation);
+        rounds.set(evaluation.checkpoint, evaluation);
+        if (evaluation.measurement && plan) {
+          if (evaluation.measurement.accepted) accepted = { checkpoint: evaluation.checkpoint, round: evaluation.round };
+          for (const state of initialStates(plan)) stageStates.set(state.stage, state);
+          currentStage = null;
+        }
         break;
       }
       case 'checkpoint_restore_started': {
-        const fallback = acceptedFallback({ accepted, status, delivery }) === fact.checkpoint;
+        const fallback = acceptedFallback({ accepted, baseline, status, delivery }) === fact.checkpoint;
         if (fenced && !fallback) return bad('conflict', 'Run execution is fenced');
         if (checkpoints.get(fact.checkpoint)?.state !== 'safe' || (restoring &&
           restoring !== fact.checkpoint && !fallback)) return invalid('Restore requires the same admitted safe checkpoint');
@@ -723,7 +750,7 @@ function transition(db: DatabaseSync, journal: Journal, events: readonly Journal
         break;
       }
       case 'checkpoint_materialized': {
-        const fallback = acceptedFallback({ accepted, status, delivery }) === fact.checkpoint;
+        const fallback = acceptedFallback({ accepted, baseline, status, delivery }) === fact.checkpoint;
         if (fenced && !fallback) return bad('conflict', 'Run execution is fenced');
         if (checkpoints.get(fact.checkpoint)?.state !== 'safe' ||
           restoring !== fact.checkpoint) return invalid('Materialized checkpoint is absent, quarantined or not started');
@@ -866,7 +893,7 @@ function transition(db: DatabaseSync, journal: Journal, events: readonly Journal
   else if (!unsettledAccounting(db, journal)) accounting.delete(obligationKey(obligation));
   const cursor = start + events.length;
   if (status !== batchStatus || (statusSince === 0 && launch && plan)) statusSince = cursor;
-  const value: Current = { preparation: saved.value.preparation, preparationReason, heldSpace, delivery, timeline, reclaimed, hostClosure, stepStartedAt: currentStage === null ? null : stepStartedAt, backstop, launch, plan, setup, authority, status, statusSince, conclusion, currentStage, restoring, fenced, accepted, materialized, workStartedAt };
+  const value: Current = { preparation: saved.value.preparation, preparationReason, heldSpace, delivery, timeline, reclaimed, hostClosure, stepStartedAt: currentStage === null ? null : stepStartedAt, backstop, launch, plan, setup, authority, status, statusSince, conclusion, currentStage, restoring, fenced, accepted, baseline, materialized, workStartedAt };
   endCurrent(value, endingWriter, cursor, endingAt);
   db.prepare('UPDATE runs SET cursor=?,current=? WHERE root=?').run(cursor, encode(value), journal.root);
   return valid(cursor);
@@ -1014,7 +1041,8 @@ function appendTransaction(db: DatabaseSync, writer: Writer, expectedCursor: num
   if (!db.prepare('SELECT 1 FROM resources WHERE holder=? AND epoch=? AND owner=?').get(writer.journal.root, writer.epoch,
     encode(writer.owner))) return bad('conflict', 'Writer claim is no longer held');
   if (expectedCursor !== null && saved.cursor !== expectedCursor) return { ok: false, kind: 'conflict', detail: 'Stale expected cursor', staleCursor: true };
-  const executionOnly = new Set(['invocation_reserved', 'command_reserved', 'stage_settled', 'gate_transition', 'outcome_settled', 'round_evaluated']);
+  const executionOnly = new Set(['invocation_reserved', 'command_reserved', 'stage_settled', 'gate_transition', 'outcome_settled',
+    'baseline_started', 'baseline_measured', 'round_evaluated']);
   for (const payload of payloads) if (writer.kind === 'execution' && ['control_intent', 'control_settled', 'admitted'].includes(payload.type) ||
     writer.kind === 'control' && (executionOnly.has(payload.type) || payload.type === 'outputs_preserved' && payload.receipt?.continuedFrom
       || payload.type === 'checkpoint_materialized' && acceptedFallback(saved.value) !== payload.checkpoint))
@@ -1034,10 +1062,15 @@ export async function readEvents(journal: Journal, afterCursor: number): Promise
 }
 /** The episode containing the latest receipt of each selected command, bounded by the decision's cursor. */
 export async function readCommandEvents(journal: Journal, commands: readonly string[], cursor: number,
-  contexts?: readonly string[]): Promise<Result<readonly JournalEvent[]>> {
+  contexts?: readonly string[], evaluation?: Id): Promise<Result<readonly JournalEvent[]>> {
   return withState(journal.database, false, db => {
     if (!current(db, journal)) return bad('unavailable', 'Run state unavailable');
     if (!commands.length) return valid([]);
+    if (evaluation) {
+      const measured = db.prepare("SELECT ordinal FROM current_rows WHERE root=? AND kind='evaluation' AND key=?").get(journal.root, evaluation);
+      if (!measured) return bad('unavailable', 'Selected evaluation unavailable');
+      cursor = Math.min(cursor, Number(measured.ordinal));
+    }
     const start = db.prepare(`SELECT min(ordinal) AS seq FROM (
       SELECT max(ordinal) AS ordinal FROM current_rows WHERE root=? AND kind='command' AND ordinal<=?
       AND json_extract(value,'$.command') IN (SELECT value FROM json_each(?))
@@ -1076,6 +1109,7 @@ export async function readProjection(journal: Journal): Promise<Result<RunProjec
       backstop: state.backstop, status: state.status, statusSince: state.statusSince,
       currentStage: state.currentStage, restoring: state.restoring,
       ...(state.accepted ? {accepted: state.accepted} : {}),
+      ...(state.baseline ? {baseline: state.baseline} : {}),
       ...(state.workStartedAt ? {workStartedAt: state.workStartedAt} : {}),
       ...(evaluations.length ? {evaluations} : {}),
       ...(state.materialized ? {materialized: state.materialized} : {}),
@@ -1549,19 +1583,24 @@ function stageFocus(state: Current, stages: readonly import('../contract/runtime
     ?? stages.find(stageNeedsCorrection)?.id ?? null;
 }
 
-export function roundRows(evaluations: readonly RoundEvaluation[], attempts: readonly AttemptReceipt[]): RoundRow[] {
+export function roundRows(evaluations: readonly RoundEvaluation[], attempts: readonly AttemptReceipt[], baseline?: RunProjection['baseline']): RoundRow[] {
   const endings = new Map(attempts.map(receipt => [addressOf(receipt.address), receipt.ending]));
   const reviews = new Map(attempts.flatMap(item => item.evaluation && item.ending === 'delivered' && item.closure === 'dead' && item.answer?.kind === 'gate'
     ? [[item.evaluation, item.answer.answer.outcome] as const] : []));
-  return evaluations.flatMap(({round, checkpoint, candidates}) => {
+  const rows = evaluations.flatMap(({round, checkpoint, candidates, measurement}) => {
+    const review = reviews.get(checkpoint);
     return candidates.map(({address, branch, score, outcome}, rank) => ({
       round, branch, score, outcome: [
-        rank === 0 ? reviews.get(checkpoint) ?? 'selected' : 'not_selected',
+        rank > 0 ? 'not_selected' : measurement ? measurement.accepted ? 'accepted by score' : 'not accepted' : review ?? 'selected',
+        rank === 0 && measurement && review ? `final review ${review}` : null,
         outcome === 'measured' ? null : outcome,
         endings.get(addressOf(address)) === 'time_box' ? 'time box ended' : null,
       ].filter(Boolean).join(', '),
     }));
   });
+  if (baseline?.measurement) rows.unshift({ round: 0, branch: 0, score: baseline.measurement.score,
+    outcome: baseline.measurement.score === null ? 'baseline unavailable' : 'baseline' });
+  return rows;
 }
 
 /** Current semantic read model on the export owner's private connection. No journal replay, native work or nested transaction. */
@@ -1621,8 +1660,9 @@ export function statusView(db: DatabaseSync, journal: Journal, publishedAt: stri
     ? finalReview.answer.findings.filter(item => item.class === 'advisory').map(item => ({text:item.reason,criterionIds:item.criterionIds})) : [];
   const activityOwners = currentActivityOwners(db, journal), executions = currentExecutionActivities(db, journal, activityOwners);
   return parseRunStatusFile({...(state.reclaimed ? { reclaimed: state.reclaimed } : {}),
-    ...(history.length ? {rounds: roundRows(history, attempts)} : {}),
-    ...(state.accepted ? {acceptedRound: state.accepted.round + Number(delivered(state.status))} : {}),
+    ...(history.length || state.baseline?.measurement ? {rounds:roundRows(history, attempts, state.baseline)} : {}),
+    ...(state.accepted && (!state.baseline || !isFinal(state.status) || delivered(state.status))
+      ? {acceptedRound: state.accepted.round + Number(!state.baseline && delivered(state.status))} : {}),
     ...(state.heldSpace && held === undefined ? { heldSpacePending: true, retainedPaths: { run: journal.root,
       ...reclaimTargets(dirname(dirname(journal.root)), basename(journal.root), state.launch) } } : {}),...(held === undefined ? {} : {heldBytes:held}),version:4,publishedAt,run:basename(journal.root),identity,
     ...(title === undefined ? {} : {title}), briefDigest: brief.digest, sourceProject: setup.project,
