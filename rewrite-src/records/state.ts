@@ -99,7 +99,7 @@ const stageAnswerSchema = z.union([
       kind: z.literal('work'), answer: z.strictObject({
         status: z.enum(['delivered', 'blocked', 'environment_gap']), summary: z.string().min(1),
         caveats: z.array(z.string()), remainingWork: z.array(z.string()),
-        blocks: z.strictObject({ criterionIds: z.array(idSchema), paths: z.array(declaredPathSchema) }).nullable(),
+        blocks: z.strictObject({ criterionIds: z.array(idSchema), paths: z.array(z.string()) }).nullable(),
       })
     }),
     z.strictObject({
@@ -107,7 +107,7 @@ const stageAnswerSchema = z.union([
         outcome: z.enum(['accepted', 'accepted_blocked', 'rejected_repairable', 'rejected_irreparable']), reason: z.string().min(1),
         criteria: z.record(idSchema, z.strictObject({ status: z.enum(['pass', 'fail']), evidence: z.string().min(1), briefQuote: z.string().min(1).optional() })),
         findings: z.array(z.strictObject({
-          id: idSchema, paths: z.array(declaredPathSchema), reason: z.string().min(1),
+          id: idSchema, paths: z.array(z.string()), reason: z.string().min(1),
           criterionIds: z.array(idSchema), class: z.enum(['criterion_unmet', 'regression', 'advisory']), briefQuote: z.string().min(1).optional(), commandEvidence: refSchema.optional()
         })),
         commandEvidence: z.array(z.strictObject({ command: idSchema, context: z.string(), executions: z.array(z.string()) })).optional(),

@@ -161,21 +161,36 @@ describe('rewrite contract: exact brief declaration', () => {
   });
   it.each(['a\u2028\\.md', 'a\u2029b\\c'])('refuses reviewed path bypass %j', path => {
     expect(parseBrief(brief({ ...declaration(), outputs: [{ ...declaration().outputs[0], path }] })).ok).toBe(false);
-    expect(answerSchema(gateContext).parse({ ...gate(), answer: { ...gate().answer,
-        findings: [{ id: 'f1', paths: [path], reason: 'Evidence.', criterionIds: ['c1'], class: 'advisory' }],
-      } }).ok).toBe(false);
   });
   it.each(['a\u2028b.md', 'a\u2029b', '文档/😀.md'])('admits literal Unicode components %j', path => {
     expect(pathSchema.safeParse(path).success).toBe(true);
   });
-  it('refuses malformed finding paths; absolute declared products remain admissible', () => {
-    for (const path of ['docs//file', 'docs/../file']) {
+  it('refuses malformed declaration paths that a reviewer may still report', () => {
+    for (const path of ['docs//file', 'docs/../file', 'scratch/']) {
       expect(parseBrief(brief({ ...declaration(), inputs: [{ ...declaration().inputs[0], path }] })).ok).toBe(false);
       expect(parseBrief(brief({ ...declaration(), outputs: [{ ...declaration().outputs[0], path }] })).ok).toBe(false);
-      expect(answerSchema(gateContext).parse({ ...gate(), answer: { ...gate().answer,
-          findings: [{ id: 'f1', paths: [path], reason: 'Evidence.', criterionIds: ['c1'], class: 'advisory' }],
-        } }).ok).toBe(false);
     }
+  });
+  // A reviewer's or author's paths are only quoted back as text; their spelling cannot void the answer.
+  const reported = ['dir/', '../x', 'docs//file', './a', 'a\\b', ''];
+  it('admits an accepting verdict whatever spelling its findings report, verbatim', () => {
+    const value = { ...gate(), answer: { ...gate().answer,
+      findings: [{ id: 'f1', paths: ['data/input.txt'], reason: 'Evidence.', criterionIds: ['c1'], class: 'advisory' },
+        { id: 'f2', paths: reported, reason: 'Scratch left behind.', criterionIds: [], class: 'advisory' }] } };
+    expect(answerSchema(gateContext).parse(value)).toEqual({ ok: true, value });
+    const work = { kind: 'work', answer: { status: 'blocked', summary: 'No device.', caveats: [], remainingWork: [],
+      blocks: { criterionIds: ['c1'], paths: reported } } };
+    expect(answerSchema({ ...gateContext, purpose: 'work' }).parse(work)).toEqual({ ok: true, value: work });
+  });
+  it.each([
+    ['unknown outcome', { outcome: 'approved' }],
+    ['missing criterion verdict', { criteria: {} }],
+    ['blocking finding on acceptance', { findings: [{ id: 'f1', paths: ['dir/'], reason: 'Broken.', criterionIds: ['c1'], class: 'regression' }] }],
+    ['finding paths that are not a list', { findings: [{ id: 'f1', paths: 'dir/', reason: 'Evidence.', criterionIds: ['c1'], class: 'advisory' }] }],
+    ['a finding path that is not text', { findings: [{ id: 'f1', paths: [7], reason: 'Evidence.', criterionIds: ['c1'], class: 'advisory' }] }],
+  ])('still refuses a malformed verdict: %s', (_name, patch) => {
+    expect(answerSchema(gateContext).parse(gate()).ok).toBe(true);
+    expect(answerSchema(gateContext).parse({ ...gate(), answer: { ...gate().answer, ...patch } }).ok).toBe(false);
   });
   it('admits explicitly declared external inputs and outputs without granting physical access', () => {
     const value = { ...declaration(),

@@ -1,6 +1,6 @@
 import { ignoreRetired } from './retirement.mjs';
 import { z } from 'zod';
-import { idSchema, declaredPathSchema, parseValue, type Id, type Ref, type Result } from './brief.js';
+import { idSchema, parseValue, type Id, type Ref, type Result } from './brief.js';
 import { validatePlanContext, type PlanContext, type Stage } from './plan.js';
 
 /** Name the four reviewer dispositions; core routes them without reclassifying narrative evidence. */
@@ -8,7 +8,7 @@ export type GateOutcome = 'accepted' | 'accepted_blocked' | 'rejected_repairable
 /** Carry pass/fail evidence; stored failures may carry the retired briefQuote. */
 export type CriterionAnswer = { readonly status: 'pass'; readonly evidence: string }
   | { readonly status: 'fail'; readonly evidence: string; readonly briefQuote?: string };
-/** Bind independent review evidence to canonical criteria and literal paths; findings never create a second routing channel. */
+/** Bind independent review evidence to canonical criteria; paths are reported text, and findings never create a second routing channel. */
 export interface Finding {
   readonly id: Id; readonly paths: readonly string[]; readonly reason: string;
   readonly criterionIds: readonly Id[]; readonly class: 'criterion_unmet' | 'regression' | 'advisory';
@@ -64,7 +64,8 @@ export function answerSchema(context: AnswerContext): AnswerSchema {
   const evidenceText = z.string().min(1).describe('What you ran or read and what it showed.');
   const pass = z.strictObject({ status: z.literal('pass'), evidence: evidenceText });
   const fail = z.strictObject({ status: z.literal('fail'), evidence: evidenceText });
-  const paths = z.array(declaredPathSchema).describe('Literal paths of the files involved.');
+  // Reported text only: no engine step resolves these, so their spelling cannot void an answer.
+  const paths = z.array(z.string()).describe('Literal paths of the files involved.');
   const findingFields = z.strictObject({
     id: idSchema.describe('A short identifier you choose.'), paths,
     reason: z.string().min(1).describe('What is wrong and how you showed it.'),
