@@ -528,6 +528,38 @@ describe('one attempt', () => {
     expect(get(await runAttempt(request, context)).ending).toBe('invalid_answer');
     expect(context.adapter.invoke).toHaveBeenCalledTimes(1);
   });
+  // Sent as raw text, as a provider does: 'DEEP' stands for 7,500 nested arrays, which no serializer here could rebuild.
+  const nested = '['.repeat(7500) + ']'.repeat(7500);
+  const note = { id: 'f1', paths: ['a'], reason: 'Note.', criterionIds: ['criterion'], class: 'advisory' };
+  const verdict = (finding: object, patch: object = {}) => JSON.stringify({ kind: 'gate', answer: { outcome: 'accepted', reason: 'Observed.',
+    criteria: { criterion: { status: 'pass', evidence: 'Observed.' } }, findings: [{ ...note, ...finding }], remainingWork: [], ...patch,
+  } }).replace('"DEEP"', nested);
+  it.each([
+    ['a non-canonical path', { paths: ['scratch/', '../x'] }],
+    ['a numeric path element', { paths: ['a', 7] }],
+    ['a malformed ID', { id: '1: scratch' }],
+    ['7,500 nested arrays as its reason', { reason: 'DEEP' }],
+    ['an unknown extra field', { severity: 'low' }],
+  ])('delivers an accepting verdict whose advisory finding has %s', async (_name, finding) => {
+    purpose('gate');
+    const sent = verdict(finding);
+    await backendReply({}, sent);
+    const receipt = get(await runAttempt(request, context));
+    expect(receipt).toMatchObject({ ending: 'delivered', answer: { kind: 'gate', answer: { outcome: 'accepted' } } });
+    expect(await read(receipt.answerRef!)).toBe(sent);
+  });
+  it.each([
+    ['outcome', {}, { outcome: 'approved' }],
+    ['criterion status', {}, { criteria: { criterion: { status: 'ok', evidence: 'Observed.' } } }],
+    ['finding class', { class: 'DEEP' }, {}],
+    ['findings list', {}, { findings: 'DEEP' }],
+  ])('ends invalid_answer on a malformed %s', async (_name, finding, patch) => {
+    purpose('gate');
+    await backendReply({}, verdict(finding, patch));
+    const receipt = get(await runAttempt(request, context));
+    expect(receipt).toMatchObject({ ending: 'invalid_answer' });
+    expect(receipt.answer).toBeUndefined();
+  });
   it('authenticates answer reference and request/schema binding', async () => {
     await backendReply({ answerBytes: { path: 'missing', sha256: h('missing') } });
     expect(await runAttempt(request, context)).toMatchObject({ ok: false, kind: 'conflict' });

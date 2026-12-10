@@ -183,28 +183,31 @@ describe('rewrite contract: exact brief declaration', () => {
     expect(answerSchema({ ...gateContext, purpose: 'work' }).parse(work)).toEqual({ ok: true, value: work });
   });
   const note = { id: 'f1', paths: ['a'], reason: 'Note.', criterionIds: ['c1'], class: 'advisory' };
+  const absent = '(not sent as text)';
+  // Deep enough that any recursive read or serialization of it overflows the stack.
+  const deep: unknown = JSON.parse('['.repeat(7500) + ']'.repeat(7500));
   it.each([
-    ['a numeric path element', { paths: ['a', 7] }, { paths: ['a', '7'] }],
     ['a malformed ID', { id: '1: scratch' }, { id: '1: scratch' }],
     ['an undeclared criterion ID', { criterionIds: ['the report'] }, { criterionIds: ['the report'] }],
     ['an empty reason', { reason: '' }, { reason: '' }],
-    ['paths that are not a list', { paths: 'dir/' }, { paths: ['dir/'] }],
-    ['a structured reason', { reason: { line: 3 } }, { reason: '{"line":3}' }],
-    ['an extra key', { severity: 'low' }, {}],
+    ['a numeric path element', { paths: ['a', 7] }, { paths: [absent] }],
+    ['paths that are not a list', { paths: 'dir/' }, { paths: [absent] }],
+    ['a structured reason', { reason: { line: 3 } }, { reason: absent }],
+    ['deeply nested fields', { id: deep, paths: deep, reason: deep, criterionIds: deep, severity: deep },
+      { id: absent, paths: [absent], reason: absent, criterionIds: [absent] }],
     ['only a class', { id: undefined, paths: undefined, reason: undefined, criterionIds: undefined },
-      { id: '', paths: [], reason: '', criterionIds: [] }],
+      { id: absent, paths: [absent], reason: absent, criterionIds: [absent] }],
   ])('keeps an accepting verdict whose finding has %s', (_name, sent, kept) => {
-    const parsed = answerSchema(gateContext).parse(JSON.parse(JSON.stringify(
-      { ...gate(), answer: { ...gate().answer, findings: [{ ...note, ...sent }] } })));
-    expect(parsed).toMatchObject({ ok: true, value: { answer: { outcome: 'accepted', findings: [{ ...note, ...kept }] } } });
+    const parsed = answerSchema(gateContext).parse({ ...gate(), answer: { ...gate().answer, findings: [{ ...note, ...sent }] } });
+    expect(parsed).toEqual({ ok: true, value: { ...gate(), answer: { ...gate().answer, findings: [{ ...note, ...kept }] } } });
   });
-  it('keeps the other reported text of a gate or work answer, whatever its shape', () => {
-    expect(answerSchema(gateContext).parse({ ...gate(), answer: { ...gate().answer, reason: '', remainingWork: 'Later.',
-      criteria: { c1: { status: 'pass' } } } })).toMatchObject({ ok: true, value: { answer: { reason: '', remainingWork: ['Later.'],
-      criteria: { c1: { status: 'pass', evidence: '' } } } } });
+  it('never refuses or converts the other reported content of a gate or work answer', () => {
+    expect(answerSchema(gateContext).parse({ ...gate(), answer: { ...gate().answer, reason: deep, remainingWork: 'Later.',
+      criteria: { c1: { status: 'pass' } } } })).toMatchObject({ ok: true, value: { answer: { reason: absent, remainingWork: [absent],
+      criteria: { c1: { status: 'pass', evidence: absent } } } } });
     expect(answerSchema({ ...gateContext, purpose: 'work' }).parse({ kind: 'work', answer: { status: 'blocked', summary: 5,
       caveats: null, remainingWork: [1], blocks: 'no device' } })).toEqual({ ok: true, value: { kind: 'work', answer: { status: 'blocked',
-      summary: '5', caveats: [], remainingWork: ['1'], blocks: { criterionIds: [], paths: ['no device'] } } } });
+      summary: absent, caveats: [absent], remainingWork: [absent], blocks: null } } });
   });
   it.each([
     ['unknown outcome', { outcome: 'approved' }],

@@ -50,9 +50,13 @@ const GATE_OUTCOMES: Record<GateOutcome, string> = {
 };
 
 // Receiving is strict only where the engine acts: work status; gate outcome, criterion statuses, finding classes and result.
-// The rest is only reported: the wire schema asks for its shape, and whatever arrives is kept as text, never refused.
-const reportedText = z.preprocess(value => typeof value === 'string' ? value : JSON.stringify(value) ?? '', z.string());
-const reportedList = z.preprocess(value => value == null ? [] : [value].flat(), z.array(reportedText));
+// The rest is only reported and is never refused or converted: a value of the asked shape is kept as sent; anything else is
+// replaced without being read into, and the saved answer bytes keep what was sent.
+const reported = <T extends z.ZodType>(shape: T, otherwise: z.output<T>) =>
+  z.preprocess(value => shape.safeParse(value).success ? value : otherwise, shape);
+const NOT_TEXT = '(not sent as text)';
+const reportedText = reported(z.string(), NOT_TEXT);
+const reportedList = reported(z.array(z.string()), [NOT_TEXT]);
 
 /** Build one purpose/scope-bound generation and receiving grammar; bad context throws, bad answers return invalid, labels stay opaque. */
 export function answerSchema(context: AnswerContext): AnswerSchema {
@@ -85,8 +89,7 @@ export function answerSchema(context: AnswerContext): AnswerSchema {
     summary: reportedText.describe('What you delivered, or why you could not: what you tried, the exact error, your suspected cause.'),
     caveats: reportedList.describe('What you skipped or could not verify, and any risk; empty when none.'),
     remainingWork: reportedList.describe('Work still to do; empty when none.'),
-    blocks: z.preprocess(value => value == null ? null : typeof value === 'object' && !Array.isArray(value) ? value : { paths: value },
-      z.object({ criterionIds, paths }).nullable())
+    blocks: reported(z.object({ criterionIds, paths }).nullable(), null)
       .describe('null unless status is blocked or environment_gap; then what the obstacle affects.'),
   });
   const gateBranch = (outcome: GateOutcome) => {

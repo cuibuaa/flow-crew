@@ -32,10 +32,11 @@ reader below keeps them readable, and no engine step consumes the field.
 a gate's `outcome`, each criterion's `status`, that `findings` is a list whose entries each have a
 `class`, and `result`. Unknown fields on the answer or on a criterion verdict are refused too.
 Everything else is only reported: `reason`, evidence, `summary`, `caveats`, `remainingWork`,
-`blocks` and every other finding field. The schema asks for their shape, but whatever arrives is
-kept as text (a missing value is empty, an unknown finding field is dropped from the parsed answer
-and stays in the saved answer bytes). Their spelling is not checked and the engine opens no
-reported path.
+`blocks` and every other finding field. The schema asks for their shape, and a value of that shape
+(text, or a list of text) is kept exactly as sent: spelling is not checked and the engine opens no
+reported path. Any other value, or a missing one, is neither converted nor read into. The parsed
+answer says `(not sent as text)` in its place (`blocks` becomes `null`), and an unknown finding
+field is left out of it. The saved answer bytes keep everything as received.
 
 Both `accepted` and `accepted_blocked` refuse any `fail` criterion or `criterion_unmet`
 or `regression` finding. Advisory findings are allowed with acceptance and do not create

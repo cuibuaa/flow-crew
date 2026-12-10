@@ -10,7 +10,7 @@ retained as reported release history, not current guarantees or benchmark eviden
 
 ## [Unreleased]
 
-- A gate or work answer is no longer refused for the content of what it only reports, such as a finding path like `dir/`, a numeric path or an unusual finding ID. Only the verdict fields the engine acts on are checked; the rest is kept as text.
+- A gate or work answer is no longer refused for the content of what it only reports, such as a finding path like `dir/`, a numeric path or an unusual finding ID. Only the verdict fields the engine acts on are checked. Reported text is kept as sent; anything that is not text is left in the saved answer and shown as `(not sent as text)`.
 - Setup selects role prompts with `--template <name>` and pins the selected bytes. The default is `engineering`.
 - Delete `roles[].prompt` from runtime configuration and move the role text to a [user template](guide/configuration.md#role-templates). Setup refuses runtime files that still set the field.
 - Brief results can declare `continue: true` to start another work round after acceptance.
