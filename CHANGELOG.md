@@ -16,6 +16,7 @@ Read these before upgrading. The first two apply to every brief written for 0.12
 
 - **Migrate briefs that relied on the review: add `review: true`.** No model review runs unless a brief declares it, so existing briefs lose the automatic review. A declared review runs once, reports findings with the commands that reproduce them and never decides pass or fail. Anything that must hold for a run to pass has to be a required command.
 - **Make sure a required command tests the outcome.** The required commands alone decide. A check that already passes before the work lets the loop deliver after one round, whatever that round did, and a brief with no required command delivers `unverified` as soon as its author stops.
+- **Revise a custom review role text.** A `gate` template written for accept or reject verdicts should ask for findings instead, each with the command that shows it and what it printed.
 - **Migrate Claude Code hooks.** The session hooks are now the `flowcrew@flowcrew` Claude Code plugin, and an old
   settings entry runs alongside it. Run the previous version's `install.sh --uninstall` before upgrading, or delete the
   FlowCrew `flowcrew-session.mjs` hook entries from your Claude settings by hand
