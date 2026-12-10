@@ -99,7 +99,7 @@ it.each([['--global', 'user'], ['--project', 'project']])('installs the %s Claud
     writeFileSync(join(directory, 'settings.json'), '{not json');
     return join(directory, 'settings.json');
   });
-  const expected = [`plugin marketplace add ${packageRoot} --scope ${scope}`, `plugin install flowcrew@flowcrew --scope ${scope}`];
+  const expected = [`plugin marketplace add ${packageRoot} --scope user`, `plugin install flowcrew@flowcrew --scope ${scope}`];
   const first = claude(f, [flag]);
   expect(first.status, first.stderr).toBe(0);
   expect(first.calls).toEqual(expected);
@@ -109,32 +109,28 @@ it.each([['--global', 'user'], ['--project', 'project']])('installs the %s Claud
   const again = claude(f, [flag]);
   expect(again.status, again.stderr).toBe(0);
   expect(again.calls).toEqual(expected);
-  const removed = claude(f, [flag, '--uninstall'], { list: { out: '[]' } });
+  const removed = claude(f, [flag, '--uninstall']);
   expect(removed.status, removed.stderr).toBe(0);
-  expect(removed.calls).toEqual([`plugin uninstall flowcrew@flowcrew --scope ${scope} --json`, 'plugin list --json',
-    'plugin marketplace remove flowcrew --json']);
+  expect(removed.calls).toEqual([`plugin uninstall flowcrew@flowcrew --scope ${scope} --json`]);
   expect(json(sessionConfig)).toEqual(edited);
   for (const path of settings) expect(readFileSync(path, 'utf8')).toBe('{not json');
 });
 
-it('keeps the marketplace while another installation uses it, and tolerates only an absent installation or marketplace', () => {
+it('uninstalls only the plugin, tolerates only an absent installation, and stops on any other failure', () => {
   const f = fixture();
   const absent = (code: string) => ({ code: 1, out: JSON.stringify({ outcome: 'failed', failureCode: code }) });
-  const kept = claude(f, ['--uninstall'], { uninstall: absent('not_installed_at_scope'), list: { out: '[{"id": "flowcrew@flowcrew"}]' } });
-  expect(kept.status, kept.stderr).toBe(0);
-  expect(kept.stdout).toContain('Kept the flowcrew marketplace');
-  expect(kept.calls.some(call => call.startsWith('plugin marketplace'))).toBe(false);
-  const repeated = claude(f, ['--uninstall'], { uninstall: absent('not_installed'), list: { out: '[]' }, 'marketplace remove': absent('not_configured') });
-  expect(repeated.status, repeated.stderr).toBe(0);
-  for (const failing of ['uninstall', 'list', 'marketplace remove']) {
-    const refused = claude(f, ['--uninstall'], { list: { out: '[]' }, [failing]: absent('something_else') });
-    expect(refused.status, failing).not.toBe(0);
-    expect(refused.stdout).not.toContain('integration removed');
+  for (const code of ['not_installed', 'not_installed_at_scope']) {
+    const repeated = claude(f, ['--uninstall'], { uninstall: absent(code) });
+    expect(repeated.status, repeated.stderr).toBe(0);
+    expect(repeated.calls.some(call => call.startsWith('plugin marketplace'))).toBe(false);
   }
+  const refused = claude(f, ['--uninstall'], { uninstall: absent('something_else') });
+  expect(refused.status).not.toBe(0);
+  expect(refused.stdout).not.toContain('integration removed');
   for (const failing of ['marketplace add', 'install']) {
-    const refused = claude(f, [], { [failing]: { code: 1 } });
-    expect(refused.status, failing).not.toBe(0);
-    expect(refused.stdout).not.toContain('plugin installed');
+    const failed = claude(f, [], { [failing]: { code: 1 } });
+    expect(failed.status, failing).not.toBe(0);
+    expect(failed.stdout).not.toContain('plugin installed');
   }
 });
 

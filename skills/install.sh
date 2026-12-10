@@ -158,31 +158,20 @@ try { writeFileSync(join(root, 'flowcrew-session.json'), JSON.stringify(config, 
 catch (error) { if (error.code !== 'EEXIST') throw error; }
 NODE
   # Both commands succeed when already done; adding another package folder re-points the marketplace.
-  "$CLAUDE_BIN" plugin marketplace add "$PACKAGE_ROOT" --scope "$SCOPE"
+  # The marketplace names a folder on this machine, so it is always a user setting; only the plugin follows --project.
+  "$CLAUDE_BIN" plugin marketplace add "$PACKAGE_ROOT" --scope user
   "$CLAUDE_BIN" plugin install "$PLUGIN" --scope "$SCOPE"
 }
 
 uninstall_claude_plugin() {
-  local result installed
+  local result
   if ! result="$("$CLAUDE_BIN" plugin uninstall "$PLUGIN" --scope "$SCOPE" --json 2>&1)"; then
     case "$result" in
       *'"failureCode":"not_installed'*) ;;
       *) printf '%s\n' "$result" >&2; exit 1 ;;
     esac
   fi
-  # Removing a marketplace also uninstalls its plugins, including other projects' installations.
-  installed="$("$CLAUDE_BIN" plugin list --json)"
-  case "$installed" in
-    *"\"$PLUGIN\""*)
-      printf '%s\n' 'Kept the flowcrew marketplace: another installation of the plugin still uses it.'
-      return ;;
-  esac
-  if ! result="$("$CLAUDE_BIN" plugin marketplace remove flowcrew --json 2>&1)"; then
-    case "$result" in
-      *'"failureCode":"not_configured"'*) ;;
-      *) printf '%s\n' "$result" >&2; exit 1 ;;
-    esac
-  fi
+  printf '%s\n' 'The flowcrew marketplace entry stays; remove it with: claude plugin marketplace remove flowcrew'
 }
 
 verify_codex_enumeration() {
