@@ -97,18 +97,18 @@ const endingSchema = z.enum(['delivered', 'invalid_answer', 'work_failed',
 const stageAnswerSchema = z.union([
     z.strictObject({
       kind: z.literal('work'), answer: z.strictObject({
-        status: z.enum(['delivered', 'blocked', 'environment_gap']), summary: z.string().min(1),
+        status: z.enum(['delivered', 'blocked', 'environment_gap']), summary: z.string(),
         caveats: z.array(z.string()), remainingWork: z.array(z.string()),
-        blocks: z.strictObject({ criterionIds: z.array(idSchema), paths: z.array(z.string()) }).nullable(),
+        blocks: z.strictObject({ criterionIds: z.array(z.string()), paths: z.array(z.string()) }).nullable(),
       })
     }),
     z.strictObject({
       kind: z.literal('gate'), answer: z.strictObject({
-        outcome: z.enum(['accepted', 'accepted_blocked', 'rejected_repairable', 'rejected_irreparable']), reason: z.string().min(1),
-        criteria: z.record(idSchema, z.strictObject({ status: z.enum(['pass', 'fail']), evidence: z.string().min(1), briefQuote: z.string().min(1).optional() })),
+        outcome: z.enum(['accepted', 'accepted_blocked', 'rejected_repairable', 'rejected_irreparable']), reason: z.string(),
+        criteria: z.record(idSchema, z.strictObject({ status: z.enum(['pass', 'fail']), evidence: z.string(), briefQuote: z.string().min(1).optional() })),
         findings: z.array(z.strictObject({
-          id: idSchema, paths: z.array(z.string()), reason: z.string().min(1),
-          criterionIds: z.array(idSchema), class: z.enum(['criterion_unmet', 'regression', 'advisory']), briefQuote: z.string().min(1).optional(), commandEvidence: refSchema.optional()
+          id: z.string(), paths: z.array(z.string()), reason: z.string(),
+          criterionIds: z.array(z.string()), class: z.enum(['criterion_unmet', 'regression', 'advisory']), briefQuote: z.string().min(1).optional(), commandEvidence: refSchema.optional()
         })),
         commandEvidence: z.array(z.strictObject({ command: idSchema, context: z.string(), executions: z.array(z.string()) })).optional(),
         remainingWork: z.array(z.string()), result: idSchema.optional(),

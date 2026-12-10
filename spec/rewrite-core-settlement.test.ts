@@ -207,23 +207,28 @@ it.each(['rejected_irreparable','rejected_repairable'] as const)('corrects a ref
   if (outcome === 'rejected_repairable') expect(p.transitions.map(item=>item.outcome)).toEqual(['rejected_repairable','accepted']);
 });
 
-it('completes on an accepting verdict whose advisory findings report non-canonical paths, and keeps them readable', async () => {
+it('completes on an accepting verdict whose advisory findings report malformed details, and keeps them readable', async () => {
   const {ports,seen} = workflowFixture(f), native = ports.attempt;
   const findings = [
     {id:'report',paths:['delivery'],reason:'The report omits one caveat.',criterionIds:['correct'],class:'advisory' as const},
     {id:'scratch',paths:['src/a.ts','src/b.ts','src/c.ts','src/d.ts','src/e.ts','src/f.ts','scorer-scratch/','../outside'],
-      reason:'A scratch directory remains.',criterionIds:[],class:'advisory' as const}];
+      reason:'A scratch directory remains.',criterionIds:[],class:'advisory' as const},
+    {id:'2: odd',paths:['delivery',7],reason:'',criterionIds:['the report'],class:'advisory' as const}];
   ports.attempt = async request => {
     const receipt = get(await native(request));
     if (request.stage.purpose !== 'gate') return {ok:true,value:receipt};
-    return {ok:true,value:await answerReceipt(receipt,{kind:'gate',answer:{outcome:'accepted',reason:'Every criterion passes.',
-      criteria:{correct:{status:'pass',evidence:'Independent observation'}},findings,remainingWork:[]}})};
+    // As an attempt does it: the provider's bytes are the evidence, and the receipt carries what receiving them yields.
+    const sent = {kind:'gate',answer:{outcome:'accepted',reason:'Every criterion passes.',
+      criteria:{correct:{status:'pass',evidence:'Independent observation'}},findings,remainingWork:[]}};
+    return {ok:true,value:{...receipt,answer:get(answerSchema(request.context).parse(sent)),
+      answerRef:get(await putEvidence(f.journal,Buffer.from(JSON.stringify(sent))))}};
   };
   expect(get(await runWorkflow({writer:f.execution,scope:f.scope,ports,abort:new AbortController().signal})))
     .toMatchObject({status:'complete',reason:'completed'});
   expect(seen.map(request=>request.stage.id)).toEqual(['work','gate']);
   // The stored-answer reader must admit what the receiving grammar admitted.
-  expect((await f.projection()).attempts.at(-1)).toMatchObject({ending:'delivered',answer:{kind:'gate',answer:{outcome:'accepted',findings}}});
+  expect((await f.projection()).attempts.at(-1)).toMatchObject({ending:'delivered',answer:{kind:'gate',answer:{outcome:'accepted',
+    findings:[...findings.slice(0,2),{...findings[2],paths:['delivery','7']}]}}});
 });
 
 it('reruns a command when its current mutable input changes outside the checkpoint tree', async () => {

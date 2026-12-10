@@ -8,10 +8,10 @@ export type GateOutcome = 'accepted' | 'accepted_blocked' | 'rejected_repairable
 /** Carry pass/fail evidence; stored failures may carry the retired briefQuote. */
 export type CriterionAnswer = { readonly status: 'pass'; readonly evidence: string }
   | { readonly status: 'fail'; readonly evidence: string; readonly briefQuote?: string };
-/** Bind independent review evidence to canonical criteria; paths are reported text, and findings never create a second routing channel. */
+/** Carry reported review evidence; only `class` is acted on, and findings never create a second routing channel. */
 export interface Finding {
-  readonly id: Id; readonly paths: readonly string[]; readonly reason: string;
-  readonly criterionIds: readonly Id[]; readonly class: 'criterion_unmet' | 'regression' | 'advisory';
+  readonly id: string; readonly paths: readonly string[]; readonly reason: string;
+  readonly criterionIds: readonly string[]; readonly class: 'criterion_unmet' | 'regression' | 'advisory';
   /** Retired: stored findings may carry a brief quote or command evidence; new answers carry neither. */
   readonly briefQuote?: string; readonly commandEvidence?: Ref;
 }
@@ -19,7 +19,7 @@ export interface Finding {
 export interface AuthorAnswer {
   readonly status: 'delivered' | 'blocked' | 'environment_gap'; readonly summary: string;
   readonly caveats: readonly string[]; readonly remainingWork: readonly string[];
-  readonly blocks: null | { readonly criterionIds: readonly Id[]; readonly paths: readonly string[] };
+  readonly blocks: null | { readonly criterionIds: readonly string[]; readonly paths: readonly string[] };
 }
 /** Report full-brief disposition and context-permitted result ID; schema enforces label presence/membership without interpreting it. */
 export interface GateAnswer {
@@ -49,6 +49,11 @@ const GATE_OUTCOMES: Record<GateOutcome, string> = {
   rejected_irreparable: 'No repair can meet the brief.',
 };
 
+// Receiving is strict only where the engine acts: work status; gate outcome, criterion statuses, finding classes and result.
+// The rest is only reported: the wire schema asks for its shape, and whatever arrives is kept as text, never refused.
+const reportedText = z.preprocess(value => typeof value === 'string' ? value : JSON.stringify(value) ?? '', z.string());
+const reportedList = z.preprocess(value => value == null ? [] : [value].flat(), z.array(reportedText));
+
 /** Build one purpose/scope-bound generation and receiving grammar; bad context throws, bad answers return invalid, labels stay opaque. */
 export function answerSchema(context: AnswerContext): AnswerSchema {
   // Context is engine-owned. Refuse ambiguous or noncanonical contexts before generation.
@@ -60,16 +65,14 @@ export function answerSchema(context: AnswerContext): AnswerSchema {
   if (!context.criterionIds.length || !idSchema.safeParse(context.revision).success)
     throw new Error('Missing criterion or revision context');
   const member = (ids: readonly Id[]) => ids.length ? z.enum(ids) : z.never();
-  const criterionId = member(context.criterionIds);
-  const evidenceText = z.string().min(1).describe('What you ran or read and what it showed.');
+  const evidenceText = reportedText.describe('What you ran or read and what it showed.');
   const pass = z.strictObject({ status: z.literal('pass'), evidence: evidenceText });
   const fail = z.strictObject({ status: z.literal('fail'), evidence: evidenceText });
-  // Reported text only: no engine step resolves these, so their spelling cannot void an answer.
-  const paths = z.array(z.string()).describe('Literal paths of the files involved.');
-  const findingFields = z.strictObject({
-    id: idSchema.describe('A short identifier you choose.'), paths,
-    reason: z.string().min(1).describe('What is wrong and how you showed it.'),
-    criterionIds: z.array(criterionId).describe('The criteria affected.'),
+  const paths = reportedList.describe('Literal paths of the files involved.');
+  const criterionIds = reportedList.describe('The criteria affected.');
+  const findingFields = z.object({
+    id: reportedText.describe('A short identifier you choose.'), paths,
+    reason: reportedText.describe('What is wrong and how you showed it.'), criterionIds,
   });
   const advisory = findingFields.extend({ class: z.literal('advisory').describe('Worth knowing; does not block acceptance.') });
   const finding = z.union([advisory, findingFields.extend({
@@ -79,10 +82,11 @@ export function answerSchema(context: AnswerContext): AnswerSchema {
   const author = z.strictObject({
     status: z.enum(['delivered', 'blocked', 'environment_gap'])
       .describe('delivered: the stage goal is met in the working copy and you saw it work. blocked: you could not meet it. environment_gap: a resource you are entitled to use is unavailable.'),
-    summary: z.string().min(1).describe('What you delivered, or why you could not: what you tried, the exact error, your suspected cause.'),
-    caveats: z.array(z.string()).describe('What you skipped or could not verify, and any risk; empty when none.'),
-    remainingWork: z.array(z.string()).describe('Work still to do; empty when none.'),
-    blocks: z.strictObject({ criterionIds: z.array(criterionId).describe('The criteria affected.'), paths }).nullable()
+    summary: reportedText.describe('What you delivered, or why you could not: what you tried, the exact error, your suspected cause.'),
+    caveats: reportedList.describe('What you skipped or could not verify, and any risk; empty when none.'),
+    remainingWork: reportedList.describe('Work still to do; empty when none.'),
+    blocks: z.preprocess(value => value == null ? null : typeof value === 'object' && !Array.isArray(value) ? value : { paths: value },
+      z.object({ criterionIds, paths }).nullable())
       .describe('null unless status is blocked or environment_gap; then what the obstacle affects.'),
   });
   const gateBranch = (outcome: GateOutcome) => {
@@ -93,9 +97,9 @@ export function answerSchema(context: AnswerContext): AnswerSchema {
     const result = !context.final || !context.resultIds.length ? z.never().optional()
       : (accepted ? member(context.resultIds) : member(context.resultIds).optional()).describe('The brief result label that describes what was delivered.');
     const object = z.strictObject({
-      outcome: z.literal(outcome), reason: z.string().min(1).describe('The decisive evidence for the outcome, and what you did not check.'), criteria,
+      outcome: z.literal(outcome), reason: reportedText.describe('The decisive evidence for the outcome, and what you did not check.'), criteria,
       findings: z.array(accepted ? advisory : finding).describe('Each defect, regression or advisory you found; empty when none.'),
-      remainingWork: z.array(z.string()).describe('What must still happen before the brief is met; empty when none.'), result,
+      remainingWork: reportedList.describe('What must still happen before the brief is met; empty when none.'), result,
     }).describe(GATE_OUTCOMES[outcome]);
     // Receive-side only: the wire schema does not show it.
     return outcome !== 'rejected_repairable' ? object : object.refine(value => value.findings.some(item => item.class !== 'advisory'),

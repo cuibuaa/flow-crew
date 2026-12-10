@@ -171,7 +171,7 @@ describe('rewrite contract: exact brief declaration', () => {
       expect(parseBrief(brief({ ...declaration(), outputs: [{ ...declaration().outputs[0], path }] })).ok).toBe(false);
     }
   });
-  // A reviewer's or author's paths are only quoted back as text; their spelling cannot void the answer.
+  // Only what the engine acts on is checked; report content is only quoted back, so it cannot void the answer.
   const reported = ['dir/', '../x', 'docs//file', './a', 'a\\b', ''];
   it('admits an accepting verdict whatever spelling its findings report, verbatim', () => {
     const value = { ...gate(), answer: { ...gate().answer,
@@ -182,12 +182,39 @@ describe('rewrite contract: exact brief declaration', () => {
       blocks: { criterionIds: ['c1'], paths: reported } } };
     expect(answerSchema({ ...gateContext, purpose: 'work' }).parse(work)).toEqual({ ok: true, value: work });
   });
+  const note = { id: 'f1', paths: ['a'], reason: 'Note.', criterionIds: ['c1'], class: 'advisory' };
+  it.each([
+    ['a numeric path element', { paths: ['a', 7] }, { paths: ['a', '7'] }],
+    ['a malformed ID', { id: '1: scratch' }, { id: '1: scratch' }],
+    ['an undeclared criterion ID', { criterionIds: ['the report'] }, { criterionIds: ['the report'] }],
+    ['an empty reason', { reason: '' }, { reason: '' }],
+    ['paths that are not a list', { paths: 'dir/' }, { paths: ['dir/'] }],
+    ['a structured reason', { reason: { line: 3 } }, { reason: '{"line":3}' }],
+    ['an extra key', { severity: 'low' }, {}],
+    ['only a class', { id: undefined, paths: undefined, reason: undefined, criterionIds: undefined },
+      { id: '', paths: [], reason: '', criterionIds: [] }],
+  ])('keeps an accepting verdict whose finding has %s', (_name, sent, kept) => {
+    const parsed = answerSchema(gateContext).parse(JSON.parse(JSON.stringify(
+      { ...gate(), answer: { ...gate().answer, findings: [{ ...note, ...sent }] } })));
+    expect(parsed).toMatchObject({ ok: true, value: { answer: { outcome: 'accepted', findings: [{ ...note, ...kept }] } } });
+  });
+  it('keeps the other reported text of a gate or work answer, whatever its shape', () => {
+    expect(answerSchema(gateContext).parse({ ...gate(), answer: { ...gate().answer, reason: '', remainingWork: 'Later.',
+      criteria: { c1: { status: 'pass' } } } })).toMatchObject({ ok: true, value: { answer: { reason: '', remainingWork: ['Later.'],
+      criteria: { c1: { status: 'pass', evidence: '' } } } } });
+    expect(answerSchema({ ...gateContext, purpose: 'work' }).parse({ kind: 'work', answer: { status: 'blocked', summary: 5,
+      caveats: null, remainingWork: [1], blocks: 'no device' } })).toEqual({ ok: true, value: { kind: 'work', answer: { status: 'blocked',
+      summary: '5', caveats: [], remainingWork: ['1'], blocks: { criterionIds: [], paths: ['no device'] } } } });
+  });
   it.each([
     ['unknown outcome', { outcome: 'approved' }],
     ['missing criterion verdict', { criteria: {} }],
-    ['blocking finding on acceptance', { findings: [{ id: 'f1', paths: ['dir/'], reason: 'Broken.', criterionIds: ['c1'], class: 'regression' }] }],
-    ['finding paths that are not a list', { findings: [{ id: 'f1', paths: 'dir/', reason: 'Evidence.', criterionIds: ['c1'], class: 'advisory' }] }],
-    ['a finding path that is not text', { findings: [{ id: 'f1', paths: [7], reason: 'Evidence.', criterionIds: ['c1'], class: 'advisory' }] }],
+    ['criterion without a status', { criteria: { c1: { evidence: 'Ran it.' } } }],
+    ['blocking finding on acceptance', { findings: [{ ...note, class: 'regression' }] }],
+    ['finding without a class', { findings: [{ ...note, class: undefined }] }],
+    ['finding that is not an object', { findings: ['Scratch left behind.'] }],
+    ['findings that are not a list', { findings: note }],
+    ['undeclared result', { result: 'undeclared' }],
   ])('still refuses a malformed verdict: %s', (_name, patch) => {
     expect(answerSchema(gateContext).parse(gate()).ok).toBe(true);
     expect(answerSchema(gateContext).parse({ ...gate(), answer: { ...gate().answer, ...patch } }).ok).toBe(false);

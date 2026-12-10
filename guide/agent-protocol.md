@@ -23,12 +23,19 @@ The generated schema is authoritative. Answers carry `kind` and `answer`:
   context-permitted `result`.
 
 Each criterion has pass/fail evidence. Findings have IDs, paths, reasons,
-criterion IDs and class `criterion_unmet`, `regression` or `advisory`. Finding paths, like the paths in a work
-answer's `blocks`, are reported text: later stages read them, the engine does not open them, and their spelling
-is not checked. No answer quotes the
+criterion IDs and class `criterion_unmet`, `regression` or `advisory`. No answer quotes the
 brief: a blocking finding is judged on what the reviewer ran, not on a sentence it matched. Answers
 settled before this change may carry `briefQuote` on failing criteria and findings; the stored-answer
 reader below keeps them readable, and no engine step consumes the field.
+
+**What can refuse an answer.** Receiving checks what the engine acts on: a work answer's `status`;
+a gate's `outcome`, each criterion's `status`, that `findings` is a list whose entries each have a
+`class`, and `result`. Unknown fields on the answer or on a criterion verdict are refused too.
+Everything else is only reported: `reason`, evidence, `summary`, `caveats`, `remainingWork`,
+`blocks` and every other finding field. The schema asks for their shape, but whatever arrives is
+kept as text (a missing value is empty, an unknown finding field is dropped from the parsed answer
+and stays in the saved answer bytes). Their spelling is not checked and the engine opens no
+reported path.
 
 Both `accepted` and `accepted_blocked` refuse any `fail` criterion or `criterion_unmet`
 or `regression` finding. Advisory findings are allowed with acceptance and do not create

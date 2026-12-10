@@ -71,6 +71,14 @@ it('a final accepting review with two advisory findings shows both, with their c
   }
 });
 
+it('an advisory finding that names no declared criterion is still published and readable', async () => {
+  await review('Only', 1, 'accepted', [advisory('1: odd', 'The report is thin', 'the report')]);
+  await conclude('complete');
+  const seen = await places();
+  expect(seen.cli.advisoryFindings).toEqual([{ text: 'The report is thin', criterionIds: ['the report'] }]);
+  for (const text of [seen.monitor, seen.sent, seen.hook]) expect(text).toContain('The report is thin (the report)');
+});
+
 it('a final review with no advisory findings shows no list, heading or field', async () => {
   await review('Only', 1, 'accepted', []);
   await conclude('complete');
