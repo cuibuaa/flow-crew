@@ -40,6 +40,8 @@
   "license": "MIT",
   "type": "module",
   "files": [
+    ".claude-plugin",
+    "hooks",
     "dist-monitor",
     "config",
     "skills",

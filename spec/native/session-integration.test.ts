@@ -3,10 +3,11 @@ import { chmodSync, cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rm
 import { tmpdir } from 'node:os';
 import { delimiter, dirname, join } from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
+import { fixture as hookFixture, status } from '../fixtures/rewrite-hooks.js';
 
 const packageRoot = join(import.meta.dirname, '../..');
-const integration = join(packageRoot, 'skills', 'session-integration.mjs');
 const installer = join(packageRoot, 'skills', 'install.sh');
+const json = (path: string) => JSON.parse(readFileSync(path, 'utf8'));
 const roots: string[] = [];
 afterEach(() => { for (const root of roots.splice(0)) rmSync(root, { recursive: true, force: true }); });
 function fixture() {
@@ -27,7 +28,14 @@ function fixture() {
     '}',
   ].join('\n'));
   chmodSync(join(bin, 'codex'), 0o755);
-  writeFileSync(join(bin, 'claude'), `#!${process.execPath}\nconsole.log('2.1.308 (Claude Code)');\n`);
+  // Records each call; ANSWERS gives a subcommand's exit code and output.
+  writeFileSync(join(bin, 'claude'), [
+    `#!${process.execPath}`,
+    "const args = process.argv.slice(2);",
+    "require('node:fs').appendFileSync(process.env.CLAUDE_LOG, JSON.stringify(args) + '\\n');",
+    "const answer = JSON.parse(process.env.CLAUDE_ANSWERS || '{}')[args[1] === 'marketplace' ? args[1] + ' ' + args[2] : args[1]] || {};",
+    "process.stdout.write(answer.out || ''); process.exit(answer.code || 0);",
+  ].join('\n'));
   chmodSync(join(bin, 'claude'), 0o755);
   writeFileSync(join(home, 'runner.mjs'), [
     "import { spawnSync } from 'node:child_process';",
@@ -43,9 +51,6 @@ function command(file: string, args: string[], env: NodeJS.ProcessEnv, input?: s
   return spawnSync(process.execPath, [join(env.HOME!, 'runner.mjs'), file, ...args], {
     cwd: packageRoot, env: { ...env, HOME: env.HOME, FC_HOME: env.FC_HOME }, input, encoding: 'utf8', timeout: 26 * 60_000, killSignal: 'SIGKILL',
   });
-}
-function integrate(action: string, frontend: string, root: string, env: NodeJS.ProcessEnv) {
-  return command(process.execPath, [integration, action, frontend, root, packageRoot], env);
 }
 describe('installer configuration ownership', () => {
   it('installs Codex skills without creating a second session integration or editing hook trust', () => {
@@ -75,172 +80,129 @@ describe('installer configuration ownership', () => {
     expect(removed.status, removed.stderr).toBe(0);
     expect(readFileSync(join(f.codexHome, 'config.toml'), 'utf8').trim()).toBe(other.trim());
   });
+});
 
-  it('refuses malformed user settings without overwriting either the config or hooks', () => {
-    const f = fixture();
-    writeFileSync(join(f.home, 'settings.json'), '{malformed');
-    expect(integrate('install', 'claude', f.home, f.env).status).not.toBe(0);
-    expect(readFileSync(join(f.home, 'settings.json'), 'utf8')).toBe('{malformed');
-    expect(existsSync(join(f.codexHome, 'hooks', 'flowcrew-session.mjs'))).toBe(false);
+function claude(f: ReturnType<typeof fixture>, args: string[], answers: object = {}, root = packageRoot) {
+  const log = join(f.root, 'claude.log');
+  rmSync(log, { force: true });
+  const result = spawnSync('/bin/bash', [join(root, 'skills/install.sh'), '--claude', ...args], { cwd: f.project, encoding: 'utf8',
+    env: { ...f.env, CLAUDE_LOG: log, CLAUDE_ANSWERS: JSON.stringify(answers) } });
+  const calls: string[] = existsSync(log) ? readFileSync(log, 'utf8').trim().split('\n').map(line => JSON.parse(line).join(' ')) : [];
+  return { ...result, calls };
+}
+
+it.each([['--global', 'user'], ['--project', 'project']])('installs the %s Claude plugin through the CLI and never touches settings', (flag, scope) => {
+  const f = fixture(), config = join(f.home, '.claude'), sessionConfig = join(config, 'flowcrew-session.json');
+  // Bytes no JSON reader would accept: any read-modify-write of either file would fail or change them.
+  const settings = [config, join(f.project, '.claude')].map(directory => {
+    mkdirSync(directory, { recursive: true });
+    writeFileSync(join(directory, 'settings.json'), '{not json');
+    return join(directory, 'settings.json');
   });
-
+  const expected = [`plugin marketplace add ${packageRoot} --scope ${scope}`, `plugin install flowcrew@flowcrew --scope ${scope}`];
+  const first = claude(f, [flag]);
+  expect(first.status, first.stderr).toBe(0);
+  expect(first.calls).toEqual(expected);
+  expect(json(sessionConfig)).toEqual({ storeRoots: [join(f.env.FC_HOME!, 'store')], tasksRoot: join(config, 'tasks') });
+  const edited = { storeRoots: [join(f.root, 'custom-store')], tasksRoot: join(f.root, 'custom-tasks') };
+  writeFileSync(sessionConfig, JSON.stringify(edited));
+  const again = claude(f, [flag]);
+  expect(again.status, again.stderr).toBe(0);
+  expect(again.calls).toEqual(expected);
+  const removed = claude(f, [flag, '--uninstall'], { list: { out: '[]' } });
+  expect(removed.status, removed.stderr).toBe(0);
+  expect(removed.calls).toEqual([`plugin uninstall flowcrew@flowcrew --scope ${scope} --json`, 'plugin list --json',
+    'plugin marketplace remove flowcrew --json']);
+  expect(json(sessionConfig)).toEqual(edited);
+  for (const path of settings) expect(readFileSync(path, 'utf8')).toBe('{not json');
 });
 
-it('registers and upgrades the standalone Claude Wake timeout without duplicating hooks or changing user settings', () => {
-  const f = fixture(), copy = join(f.root, 'package');
-  mkdirSync(join(copy, 'dist-rewrite'), { recursive: true });
-  writeFileSync(join(copy, 'dist-rewrite', 'cli.js'), 'throw Error("check must not invoke the CLI")');
-  writeFileSync(join(copy, 'dist-rewrite', 'flowcrew-session.mjs'), 'throw Error("check must not run a hook")');
-  const settings = { statusLine: { type: 'command', command: 'user-status' }, hooks: { Stop: [{ hooks: [{ type: 'command', command: 'user-hook' }] }] } };
-  writeFileSync(join(f.home, 'settings.json'), JSON.stringify(settings));
-  const run = action => command(process.execPath, [integration, action, 'claude', f.home, copy], f.env);
-  for (const action of ['install', 'install', 'check']) { const result = run(action); expect(result.status, result.stderr).toBe(0); }
-  const config = JSON.parse(readFileSync(join(f.home, 'settings.json'), 'utf8'));
-  expect(config.statusLine).toEqual(settings.statusLine);
-  expect(config.hooks.Stop).toHaveLength(3);
-  for (const event of ['Stop', 'SessionStart']) {
-    const wakes = config.hooks[event].flatMap(group => group.hooks).filter(handler => handler.asyncRewake);
-    expect(wakes).toHaveLength(1);
-    expect(wakes[0].timeout).toBe(86400);
-  }
-  // Reproduce v0.12.0 registrations: same owned command, no explicit timeout.
-  const legacy = JSON.parse(JSON.stringify(config));
-  for (const event of ['Stop', 'SessionStart'])
-    for (const group of legacy.hooks[event]) for (const handler of group.hooks)
-      if (handler.asyncRewake) delete handler.timeout;
-  writeFileSync(join(f.home, 'settings.json'), JSON.stringify(legacy));
-  expect(run('check').status).toBe(1);
-  for (const action of ['install', 'install', 'check']) {
-    const result = run(action); expect(result.status, result.stderr).toBe(0);
-  }
-  expect(JSON.parse(readFileSync(join(f.home, 'settings.json'), 'utf8'))).toEqual(config);
-  expect(JSON.stringify(config)).toContain('dist-rewrite');
-  expect(JSON.stringify(config)).not.toContain('session-push');
-  expect(existsSync(join(f.home, 'hooks'))).toBe(false);
-  expect(JSON.parse(readFileSync(join(f.home, 'flowcrew-session.json'), 'utf8'))).toEqual({
-    storeRoots: [join(f.env.FC_HOME!, 'store')], tasksRoot: join(f.home, 'tasks') });
-  const removed = run('remove'); expect(removed.status, removed.stderr).toBe(0);
-  expect(JSON.parse(readFileSync(join(f.home, 'settings.json'), 'utf8'))).toEqual(settings);
-});
-
-it('keeps each frontend configuration through package rebuild/replacement and runs the registered hook', () => {
-  const f = fixture(), copy = join(f.root, "package with ' quote"), dist = join(copy, 'dist-rewrite');
-  const replace = () => {
-    rmSync(dist, { recursive: true, force: true });
-    mkdirSync(dist, { recursive: true });
-    cpSync(join(packageRoot, 'dist-rewrite', 'flowcrew-session.mjs'), join(dist, 'flowcrew-session.mjs'));
-    writeFileSync(join(dist, 'cli.js'), 'throw Error("must not run the CLI")');
-  };
-  replace();
-  const run = action => command(process.execPath, [integration, action, 'claude', f.home, copy], f.env);
-  expect(run('install').status).toBe(0);
-  const configPath = join(f.home, 'flowcrew-session.json');
-  expect(existsSync(configPath)).toBe(true);
-  const config = { storeRoots: [join(f.root, 'custom-store')], tasksRoot: join(f.root, 'custom-tasks') };
-  writeFileSync(configPath, JSON.stringify(config));
-  replace();
-  expect(run('check').status).toBe(0);
-  expect(run('install').status).toBe(0);
-  expect(JSON.parse(readFileSync(configPath, 'utf8'))).toEqual(config);
-  expect(existsSync(join(dist, 'flowcrew-session.json'))).toBe(false);
-  const settings = JSON.parse(readFileSync(join(f.home, 'settings.json'), 'utf8'));
-  const hook = command('/bin/sh', ['-c', settings.hooks.Stop[0].hooks[0].command], { ...f.env, PATH: `${f.env.PATH}${delimiter}/usr/bin` }, '{"session_id":"SurvivesUpgrade"}');
-  expect(hook.status, hook.stderr).toBe(0);
-  expect(hook.stderr).toBe('');
-  expect(existsSync(join(config.tasksRoot, 'SurvivesUpgrade', '.flowcrew-state'))).toBe(true);
-});
-
-// Closed installer grammar from 376be84 (shared shim) and 8448e99 (packaged hook).
-it.each(['install', 'remove'])('retires every historical hook/status command on %s without matching user lookalikes', action => {
+it('keeps the marketplace while another installation uses it, and tolerates only an absent installation or marketplace', () => {
   const f = fixture();
-  const quote = value => "'" + value.replaceAll("'", "'\"'\"'") + "'";
-  const bases = [
-    `${quote(process.execPath)} ${quote(join(f.home, 'hooks', 'flowcrew-session.mjs'))}`,
-    `nice -n 19 ${quote(process.execPath)} ${quote(join(packageRoot, 'dist-rewrite', 'flowcrew-session.mjs'))}`,
-  ];
-  const old = bases.flatMap(base => ['Stop', 'SessionStart', 'Wake', '--statusline'].map(event => `${base} ${event}`));
-  const user = old.map(command => ({ type: 'command', command: command + ' --user' }));
-  for (const statusCommand of bases.map(base => `${base} --statusline`)) {
-    const settings = { hooks: Object.fromEntries(['Stop', 'SessionStart'].map(event => [event,
-      [{ matcher: '*', hooks: [...old.map(command => ({ type: 'command', command })), ...user] }]])),
-      statusLine: { type: 'command', command: statusCommand } };
-    writeFileSync(join(f.home, 'settings.json'), JSON.stringify(settings));
-    const result = integrate(action, 'claude', f.home, f.env);
-    expect(result.status, result.stderr).toBe(0);
-    const after = JSON.parse(readFileSync(join(f.home, 'settings.json'), 'utf8'));
-    for (const event of ['Stop', 'SessionStart']) {
-      expect(after.hooks[event][0]).toEqual({ matcher: '*', hooks: user });
-      expect(after.hooks[event]).toHaveLength(action === 'install' ? 3 : 1);
-    }
-    if (action === 'remove') expect(after.statusLine).toBeUndefined();
-    else expect(old).not.toContain(after.statusLine.command);
+  const absent = (code: string) => ({ code: 1, out: JSON.stringify({ outcome: 'failed', failureCode: code }) });
+  const kept = claude(f, ['--uninstall'], { uninstall: absent('not_installed_at_scope'), list: { out: '[{"id": "flowcrew@flowcrew"}]' } });
+  expect(kept.status, kept.stderr).toBe(0);
+  expect(kept.stdout).toContain('Kept the flowcrew marketplace');
+  expect(kept.calls.some(call => call.startsWith('plugin marketplace'))).toBe(false);
+  const repeated = claude(f, ['--uninstall'], { uninstall: absent('not_installed'), list: { out: '[]' }, 'marketplace remove': absent('not_configured') });
+  expect(repeated.status, repeated.stderr).toBe(0);
+  for (const failing of ['uninstall', 'list', 'marketplace remove']) {
+    const refused = claude(f, ['--uninstall'], { list: { out: '[]' }, [failing]: absent('something_else') });
+    expect(refused.status, failing).not.toBe(0);
+    expect(refused.stdout).not.toContain('integration removed');
+  }
+  for (const failing of ['marketplace add', 'install']) {
+    const refused = claude(f, [], { [failing]: { code: 1 } });
+    expect(refused.status, failing).not.toBe(0);
+    expect(refused.stdout).not.toContain('plugin installed');
   }
 });
 
-
-it.each(['install', 'remove'])('uses the recorded command from another Node installation on %s, without guessing other commands', action => {
+it('says the plugin remains when uninstalling without a Claude CLI', () => {
   const f = fixture();
-  const quote = value => "'" + value.replaceAll("'", "'\"'\"'") + "'";
-  const recorded = `${quote('/opt/previous-node/bin/node')} ${quote(join(f.home, 'hooks', 'flowcrew-session.mjs'))}`;
-  const guessed = `${quote(process.execPath)} ${quote(join(f.home, 'hooks', 'flowcrew-session.mjs'))} Stop`;
-  const old = ['Stop', 'SessionStart', 'Wake', '--statusline'].map(event => `${recorded} ${event}`);
-  const user = [...old.map(command => ({ type: 'command', command: command + ' --user' })), { type: 'command', command: guessed }];
-  mkdirSync(join(f.home, 'hooks'));
-  writeFileSync(join(f.home, 'hooks', 'flowcrew-session.json'), JSON.stringify({ command: recorded }));
-  writeFileSync(join(f.home, 'settings.json'), JSON.stringify({
-    hooks: Object.fromEntries(['Stop', 'SessionStart'].map(event => [event,
-      [{ matcher: '*', hooks: [...old.map(command => ({ type: 'command', command })), ...user] }]])),
-    statusLine: { type: 'command', command: `${recorded} --statusline` },
-  }));
-  const result = integrate(action, 'claude', f.home, f.env);
+  rmSync(join(f.bin, 'claude'));
+  const result = spawnSync('/bin/bash', [installer, '--claude', '--uninstall'], { cwd: f.project, encoding: 'utf8',
+    env: { ...f.env, PATH: f.bin, FLOWCREW_NODE: process.execPath } });
   expect(result.status, result.stderr).toBe(0);
-  const after = JSON.parse(readFileSync(join(f.home, 'settings.json'), 'utf8'));
-  for (const event of ['Stop', 'SessionStart']) {
-    expect(after.hooks[event][0]).toEqual({ matcher: '*', hooks: user });
-    expect(after.hooks[event]).toHaveLength(action === 'install' ? 3 : 1);
-  }
-  if (action === 'remove') expect(after.statusLine).toBeUndefined();
-  else expect(old).not.toContain(after.statusLine.command);
+  expect(result.stdout).toContain('claude plugin uninstall flowcrew@flowcrew --scope user');
+  expect(result.stdout).not.toContain('integration removed');
 });
 
-it.each(['remove', 'install-remove', 'install-user-edit-remove'])('returns the old installer’s saved user status line through %s', sequence => {
-  const f = fixture();
-  const recorded = `'${process.execPath}' '${join(f.home, 'hooks', 'flowcrew-session.mjs')}'`;
-  const original = { type: 'command', command: 'user-status --full', padding: 3, extra: { preserved: true } };
-  const edited = { type: 'command', command: 'new-user-status', padding: 7 };
-  mkdirSync(join(f.home, 'hooks'));
-  writeFileSync(join(f.home, 'hooks', 'flowcrew-session.json'), JSON.stringify({ command: recorded, previousStatusLine: original }));
-  writeFileSync(join(f.home, 'settings.json'), JSON.stringify({ statusLine: { type: 'command', command: `${recorded} --statusline` } }));
-  if (sequence !== 'remove') {
-    for (const action of ['install', 'install', 'check']) {
-      const result = integrate(action, 'claude', f.home, f.env); expect(result.status, result.stderr).toBe(0);
-    }
-  }
-  if (sequence === 'install-user-edit-remove') {
-    const settings = JSON.parse(readFileSync(join(f.home, 'settings.json'), 'utf8'));
-    writeFileSync(join(f.home, 'settings.json'), JSON.stringify({ ...settings, statusLine: edited }));
-  }
-  const result = integrate('remove', 'claude', f.home, f.env);
-  expect(result.status, result.stderr).toBe(0);
-  expect(JSON.parse(readFileSync(join(f.home, 'settings.json'), 'utf8')).statusLine).toEqual(sequence === 'install-user-edit-remove' ? edited : original);
-  expect(existsSync(join(f.home, 'hooks', 'flowcrew-session.json'))).toBe(false);
-  // A consumed receipt must not resurrect the old status on a later fresh installation.
-  writeFileSync(join(f.home, 'settings.json'), '{}');
-  for (const action of ['install', 'remove']) expect(integrate(action, 'claude', f.home, f.env).status).toBe(0);
-  expect(JSON.parse(readFileSync(join(f.home, 'settings.json'), 'utf8')).statusLine).toBeUndefined();
+// A second package folder, holding only what the plugin needs, in a path that needs quoting.
+function packagedCopy(f: ReturnType<typeof fixture>) {
+  const copy = join(f.root, "package with ' quote");
+  for (const path of ['.claude-plugin', 'hooks', 'skills', 'guide', 'dist-rewrite/flowcrew-session.mjs'])
+    cpSync(join(packageRoot, path), join(copy, path), { recursive: true });
+  writeFileSync(join(copy, 'dist-rewrite/cli.js'), 'throw Error("must not run the CLI")');
+  return copy;
+}
+const shell = (command: string, env: NodeJS.ProcessEnv, session: string) => spawnSync('/bin/sh', ['-c', command],
+  { encoding: 'utf8', env: { ...env, PATH: `${env.PATH}${delimiter}/usr/bin${delimiter}/bin` }, input: JSON.stringify({ session_id: session }) });
+
+it('declares one plugin at the package root whose hooks hold no machine path', () => {
+  const marketplace = json(join(packageRoot, '.claude-plugin/marketplace.json'));
+  expect(marketplace.name).toBe('flowcrew');
+  expect(marketplace.plugins.map((plugin: { name: string; source: string }) => [plugin.name, plugin.source])).toEqual([['flowcrew', './']]);
+  expect(json(join(packageRoot, '.claude-plugin/plugin.json')).name).toBe('flowcrew');
+  const { hooks } = json(join(packageRoot, 'hooks/hooks.json'));
+  const run = (event: string) => `nice -n 19 node "\${CLAUDE_PLUGIN_ROOT}/dist-rewrite/flowcrew-session.mjs" ${event}`;
+  expect(Object.keys(hooks)).toEqual(['Stop', 'SessionStart']);
+  for (const event of Object.keys(hooks)) expect(hooks[event].flatMap((group: { hooks: object[] }) => group.hooks)).toEqual([
+    { type: 'command', command: run(event) },
+    { type: 'command', command: run('Wake'), asyncRewake: true, timeout: 86400 },
+  ]);
 });
 
-
-it.each([null, [], {}, { command: 7 }].map(record => [record]))('refuses an invalid installation record without rewriting settings: %j', record => {
-  const f = fixture();
-  mkdirSync(join(f.home, 'hooks'));
-  const settings = JSON.stringify({ statusLine: { type: 'command', command: 'user-status' } });
-  writeFileSync(join(f.home, 'settings.json'), settings);
-  const saved = JSON.stringify(record);
-  writeFileSync(join(f.home, 'hooks', 'flowcrew-session.json'), saved);
-  for (const action of ['install', 'remove', 'check']) {
-    expect(integrate(action, 'claude', f.home, f.env).status).not.toBe(0);
-    expect(readFileSync(join(f.home, 'settings.json'), 'utf8')).toBe(settings);
-    expect(readFileSync(join(f.home, 'hooks', 'flowcrew-session.json'), 'utf8')).toBe(saved);
+it.each(['CLAUDE_CONFIG_DIR', 'HOME'])('runs the plugin hooks from a second package folder with the configuration found through %s', source => {
+  const f = fixture(), copy = packagedCopy(f), runs = hookFixture();
+  const config = source === 'HOME' ? join(f.home, '.claude') : join(f.root, 'claude-config');
+  const env = { ...f.env, CLAUDE_CONFIG_DIR: source === 'HOME' ? undefined : config, FC_HOME: runs.root };
+  const installed = claude({ ...f, env }, [], {}, copy);
+  expect(installed.status, installed.stderr).toBe(0);
+  expect(installed.calls[0]).toBe(`plugin marketplace add ${copy} --scope user`);
+  expect(json(join(config, 'flowcrew-session.json'))).toEqual({ storeRoots: [runs.store], tasksRoot: join(config, 'tasks') });
+  runs.publish(status('RunOne', 'complete', 'claude:PluginSession'));
+  const { hooks } = json(join(copy, 'hooks/hooks.json'));
+  for (const event of ['SessionStart', 'Stop']) {
+    const [report, wake] = hooks[event].flatMap((group: { hooks: { command: string }[] }) => group.hooks);
+    const reported = shell(report.command, { ...env, CLAUDE_PLUGIN_ROOT: copy }, 'PluginSession');
+    expect([reported.status, reported.stderr]).toEqual([0, '']);
+    // The first wake claims the finished run and exits 2; the same transition never wakes twice.
+    const woken = shell(wake.command, { ...env, CLAUDE_PLUGIN_ROOT: copy }, 'PluginSession');
+    expect(woken.status, woken.stderr).toBe(event === 'SessionStart' ? 2 : 0);
   }
+  expect(existsSync(join(config, 'tasks/PluginSession/.flowcrew-state'))).toBe(true);
+});
+
+it('runs the documented status line command', () => {
+  const f = fixture(), copy = packagedCopy(f), runs = hookFixture();
+  const env = { ...f.env, FC_HOME: runs.root };
+  expect(claude({ ...f, env }, [], {}, copy).status).toBe(0);
+  runs.publish(status('RunOne', 'running', 'claude:StatusSession'));
+  const guide = readFileSync(join(packageRoot, 'guide/session-push.md'), 'utf8');
+  const documented = JSON.parse(guide.split('### Status line')[1].split('```json')[1].split('```')[0]).statusLine;
+  // Inside the documented double quotes the apostrophe in this folder name is literal.
+  const result = shell(documented.command.replace('<package-root>', copy), env, 'StatusSession');
+  expect([result.status, result.stderr]).toEqual([0, '']);
+  expect(result.stdout).toContain('FlowCrew: RunOne');
 });

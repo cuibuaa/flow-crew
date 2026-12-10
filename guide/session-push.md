@@ -24,7 +24,7 @@ the id the hook sees. The run is then bound to an id the hook never reports and 
 `--requester claude:<session-id>` explicitly in that case.
 
 The canonical Claude hook associates
-`claude:<session-id>` with that calling session. Its explicit configuration supplies
+`claude:<session-id>` with that calling session. Its [configuration file](#installation-boundary) supplies
 exactly two keys: a nonempty array `storeRoots` of unique absolute paths and an absolute `tasksRoot` path. It reads canonical `runs/<run-id>/status.json`
 views through the canonical decoder, projects its own checklist entries and reports
 attention transitions. New snapshots are v4; v2/v3 snapshots require migration or their original reader and never imply success. Compatibility is described in [runtime pin and restart](operations.md#runtime-pin-and-restart).
@@ -77,28 +77,59 @@ should be approved to run unsandboxed.
 
 ## Installation boundary
 
-The skill installer bundles linked guides into each skill's `references/` directory
-and registers the packaged `dist-rewrite/flowcrew-session.mjs` hook for Claude.
-The selected Claude configuration directory owns `flowcrew-session.json` beside
-`settings.json`. The registration passes that file's absolute path to the hook;
-it declares `storeRoots` and `tasksRoot` and survives builds and npm upgrades.
-Reinstallation preserves operator edits. Removal unregisters the hook and status
-line while retaining that configuration for a later installation. Each Claude
-configuration directory owns its own store/task selection, so separate clients do
-not share mutable configuration inside the installed package.
+The skill installer bundles linked guides into each skill's `references/` directory. For Claude Code it also installs the
+session hooks as a plugin that the FlowCrew package folder declares, through Claude Code's own commands:
 
-Installation and removal retire the exact command formats written by the earlier
-shared-shim and packaged-hook installers. Other hooks and user status lines remain.
-The installer check verifies registration and file presence without starting a CLI
-or provider. Installing skills does not prove live frontend delivery. Use explicit
-`flowcrew status <run-id>` for inspection. Setup checks declarations and effective
-settings; frontend delivery must be verified separately.
+```bash
+claude plugin marketplace add <package-root> --scope user
+claude plugin install flowcrew@flowcrew --scope user
+```
 
-When cutting over from the shared-hook installer, registration removal uses the exact
-command recorded in `hooks/flowcrew-session.json`, including its original Node path.
-That receipt stays through reinstalls so uninstall can restore its saved user status
-line. A status line edited by the user after installation is preserved. Uninstall
-consumes the receipt after publishing settings. Installs without a receipt use only
-the closed historical command list; similar user commands are preserved.
+`<package-root>` is the installed package folder (`echo "$(npm root -g)/flowcrew"` for a global npm install).
+`--project` uses project scope for both commands; Claude Code then records the package folder's path on this machine in
+the project's Claude settings, so review that before committing them. Claude Code owns enabling, updating and removing
+the plugin (`claude plugin list`, `disable`, `enable`). The installer neither reads nor edits your Claude settings.
 
-The Wake command under Stop and SessionStart has an explicit 86,400-second (24-hour) timeout. Re-run the installer to upgrade older registrations. If a run ends after that window while the session stays idle, the session wakes for the result only at its next Stop or SessionStart. Binding is recorded; the [delivery outcome](#delivery-outcome) says what the frontend side observed.
+The plugin registers Stop and SessionStart hooks that run `dist-rewrite/flowcrew-session.mjs` under
+`${CLAUDE_PLUGIN_ROOT}`, which is the package folder itself. A package upgrade in the same folder takes effect at the next
+session start, and running the installer from another folder re-points the plugin there. Claude Code also keeps a copy of
+the folder under its configuration directory. The hooks run `node` from the session's `PATH`.
+
+The hooks read `flowcrew-session.json` in Claude's configuration directory (`CLAUDE_CONFIG_DIR`, otherwise `~/.claude`),
+at either scope. It declares `storeRoots` and `tasksRoot`. The installer writes it only when it is absent, so operator
+edits survive reinstalls, upgrades and removal. Each Claude configuration directory owns its own store and task
+selection.
+
+`install.sh --uninstall` (add `--project` for a project install) uninstalls the plugin at that scope, and removes the
+`flowcrew` marketplace once no installation of the plugin remains. Run it before removing the package: the plugin reads
+its hooks from that folder.
+
+The Wake hook under Stop and SessionStart has an explicit 86,400-second (24-hour) timeout. If a run ends after that window
+while the session stays idle, the session wakes for the result only at its next Stop or SessionStart. Binding is
+recorded; the [delivery outcome](#delivery-outcome) says what the frontend side observed. Installing the plugin does not
+prove live frontend delivery. Use explicit `flowcrew status <run-id>` for inspection.
+
+### Status line
+
+A plugin cannot set a status line. To show running FlowCrew runs there, add this to your Claude `settings.json`, replacing
+`<package-root>`:
+
+```json
+{
+  "statusLine": {
+    "type": "command",
+    "command": "nice -n 19 node \"<package-root>/dist-rewrite/flowcrew-session.mjs\" --statusline \"${CLAUDE_CONFIG_DIR:-$HOME/.claude}/flowcrew-session.json\""
+  }
+}
+```
+
+A status line wrapper of your own can run the same command, passing on the JSON that Claude Code writes to its input.
+
+### Upgrading from the settings-based installer
+
+FlowCrew 0.12.4 and earlier wrote its hooks into your Claude settings. The plugin does not replace those entries: with
+both present, both run. Before upgrading the package, run that version's `install.sh --uninstall` (from the project with
+`--project` for a project install). It recognises only the commands of its own package folder and Node path. Otherwise,
+delete by hand every handler under `hooks.Stop` and `hooks.SessionStart` whose command runs `flowcrew-session.mjs`, in
+each settings file you installed into. A `statusLine` that runs `flowcrew-session.mjs --statusline` is not a hook and can
+stay while the paths in it exist. A project install's `.claude/flowcrew-session.json` is no longer read by the hooks.

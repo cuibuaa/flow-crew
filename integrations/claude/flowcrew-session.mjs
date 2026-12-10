@@ -1,9 +1,11 @@
 import {observeStatus} from '../../rewrite-src/host/identity.mjs';
-// Standalone Claude Code hook. The explicit configuration file argument declares
-// Exactly { storeRoots: [nonempty unique absolute paths], tasksRoot: absolute path to Claude's tasks }.
+// Standalone Claude Code hook. Its configuration file is the optional second argument, otherwise
+// flowcrew-session.json in Claude's configuration directory. It declares
+// exactly { storeRoots: [nonempty unique absolute paths], tasksRoot: absolute path to Claude's tasks }.
 import { createHash, randomUUID } from 'node:crypto';
 import { closeSync, fsyncSync, linkSync, mkdirSync, readFileSync, readdirSync,
   renameSync, unlinkSync, writeFileSync, openSync, realpathSync, statSync } from 'node:fs';
+import { homedir } from 'node:os';
 import { dirname, isAbsolute, join } from 'node:path';
 import { setTimeout as sleep } from 'node:timers/promises';
 import { pathToFileURL } from 'node:url';
@@ -309,8 +311,10 @@ if (process.argv[1] && import.meta.url === pathToFileURL(realpathSync(process.ar
   let input = '';
   for await (const chunk of process.stdin) input += chunk;
   try {
-    if (process.argv.length !== 4) throw new Error('Expected hook event and configuration file');
-    const result = await runHook(JSON.parse(input), read(process.argv[3]), process.argv[2]);
+    if (process.argv.length !== 3 && process.argv.length !== 4) throw new Error('Expected hook event and optional configuration file');
+    // The plugin's hooks pass no path: its folder is shared package code, while Claude's configuration directory belongs to the user.
+    const configPath = process.argv[3] ?? join(process.env.CLAUDE_CONFIG_DIR || join(homedir(), '.claude'), 'flowcrew-session.json');
+    const result = await runHook(JSON.parse(input), read(configPath), process.argv[2]);
     process.stdout.write(result.stdout); process.stderr.write(result.stderr); process.exitCode = result.code;
   } catch (error) {
     process.stderr.write(`FlowCrew hook unavailable: ${(/** @type {Error} */ (error)).message}\n`);

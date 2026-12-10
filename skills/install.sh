@@ -7,7 +7,7 @@ set -e
 usage() {
   printf '%s\n' 'Usage: ./install.sh [--claude] [--codex] [--global|--project] [--uninstall]'
   printf '%s\n' ''
-  printf '%s\n' '  --claude   Install /fc-ship and /fc-status for Claude Code'
+  printf '%s\n' '  --claude   Install /fc-ship, /fc-status and the FlowCrew plugin for Claude Code'
   printf '%s\n' '  --codex    Install fc-ship and fc-status skills for Codex'
   printf '%s\n' '  --global   Install to user-level agent directories'
   printf '%s\n' '  --project  Install to project-level agent directories'
@@ -53,7 +53,7 @@ if ! $INSTALL_CLAUDE && ! $INSTALL_CODEX; then
   INSTALL_CODEX=true
 fi
 
-if $GLOBAL && [ -z "${HOME:-}" ]; then
+if { $GLOBAL || { $INSTALL_CLAUDE && [ -z "${CLAUDE_CONFIG_DIR:-}" ]; }; } && [ -z "${HOME:-}" ]; then
   printf '%s\n' 'Cannot install user-level skills because HOME is not set.' >&2
   exit 1
 fi
@@ -140,6 +140,51 @@ if (legacyRoot) {
 NODE
 }
 
+# Claude Code owns the hooks as a plugin of the marketplace this package folder declares.
+PLUGIN='flowcrew@flowcrew'
+PACKAGE_ROOT="${SCRIPT_DIR%/*}"
+
+install_claude_plugin() {
+  # The per-user file the hooks read. An existing one keeps the operator's edits.
+  "$NODE_BIN" --input-type=module - "${CLAUDE_CONFIG_DIR:-$HOME/.claude}" <<'NODE'
+import { mkdirSync, writeFileSync } from 'node:fs';
+import { join, resolve } from 'node:path';
+
+const root = resolve(process.argv[2]);
+const state = process.env.FC_HOME ?? join(process.env.XDG_STATE_HOME ?? join(process.env.HOME, '.local', 'state'), 'flowcrew');
+const config = { storeRoots: [resolve(process.env.FLOWCREW_STORE_ROOT ?? join(state, 'store'))], tasksRoot: join(root, 'tasks') };
+mkdirSync(root, { recursive: true });
+try { writeFileSync(join(root, 'flowcrew-session.json'), JSON.stringify(config, null, 2) + '\n', { flag: 'wx', mode: 0o600 }); }
+catch (error) { if (error.code !== 'EEXIST') throw error; }
+NODE
+  # Both commands succeed when already done; adding another package folder re-points the marketplace.
+  "$CLAUDE_BIN" plugin marketplace add "$PACKAGE_ROOT" --scope "$SCOPE"
+  "$CLAUDE_BIN" plugin install "$PLUGIN" --scope "$SCOPE"
+}
+
+uninstall_claude_plugin() {
+  local result installed
+  if ! result="$("$CLAUDE_BIN" plugin uninstall "$PLUGIN" --scope "$SCOPE" --json 2>&1)"; then
+    case "$result" in
+      *'"failureCode":"not_installed'*) ;;
+      *) printf '%s\n' "$result" >&2; exit 1 ;;
+    esac
+  fi
+  # Removing a marketplace also uninstalls its plugins, including other projects' installations.
+  installed="$("$CLAUDE_BIN" plugin list --json)"
+  case "$installed" in
+    *"\"$PLUGIN\""*)
+      printf '%s\n' 'Kept the flowcrew marketplace: another installation of the plugin still uses it.'
+      return ;;
+  esac
+  if ! result="$("$CLAUDE_BIN" plugin marketplace remove flowcrew --json 2>&1)"; then
+    case "$result" in
+      *'"failureCode":"not_configured"'*) ;;
+      *) printf '%s\n' "$result" >&2; exit 1 ;;
+    esac
+  fi
+}
+
 verify_codex_enumeration() {
   local codex_bin="$1"
   local ship_path="$2"
@@ -150,12 +195,11 @@ verify_codex_enumeration() {
 CLAUDE_BIN=''
 CODEX_BIN=''
 if $INSTALL_CLAUDE; then
-  if $UNINSTALL; then CLAUDE_BIN=uninstall
-  elif CLAUDE_BIN="$(command -v claude 2>/dev/null)"; then
+  if CLAUDE_BIN="$(command -v claude 2>/dev/null)"; then
     :
   else
     CLAUDE_BIN=''
-    printf '%s\n' '↷ Claude Code CLI not found; skipped. Install: npm i -g @anthropic-ai/claude-code'
+    $UNINSTALL || printf '%s\n' '↷ Claude Code CLI not found; skipped. Install: npm i -g @anthropic-ai/claude-code'
   fi
 fi
 if $INSTALL_CODEX; then
@@ -172,31 +216,40 @@ INSTALLED_CLAUDE=false
 INSTALLED_CODEX=false
 
 NODE_BIN="${FLOWCREW_NODE:-}"
-if [ -n "$CLAUDE_BIN$CODEX_BIN" ] && [ -z "$NODE_BIN" ]; then
+if { [ -n "$CLAUDE_BIN$CODEX_BIN" ] || $UNINSTALL; } && [ -z "$NODE_BIN" ]; then
   if ! NODE_BIN="$(command -v node 2>/dev/null)"; then
     printf '%s\n' 'Skill bundle installation requires Node.js, but node was not found on PATH.' >&2
     exit 1
   fi
 fi
 
-if [ -n "$CLAUDE_BIN" ]; then
+# Uninstall removes skill files even when the CLI that would use them is gone.
+if [ -n "$CLAUDE_BIN" ] || { $UNINSTALL && $INSTALL_CLAUDE; }; then
   if $GLOBAL; then
     CLAUDE_ROOT="${CLAUDE_CONFIG_DIR:-$HOME/.claude}"
+    SCOPE=user
   else
     CLAUDE_ROOT=".claude"
+    SCOPE=project
   fi
   CLAUDE_TARGET="$CLAUDE_ROOT/skills"
+  if ! $UNINSTALL && ! { [ -f "$PACKAGE_ROOT/dist-rewrite/cli.js" ] && [ -f "$PACKAGE_ROOT/dist-rewrite/flowcrew-session.mjs" ]; }; then
+    printf '%s\n' 'Run npm run build before installing the Claude Code plugin.' >&2
+    exit 1
+  fi
   install_bundles "$CLAUDE_TARGET" "$CLAUDE_ROOT/commands"
-  ACTION=install
-  $UNINSTALL && ACTION=remove
-  "$NODE_BIN" "$SCRIPT_DIR/session-integration.mjs" "$ACTION" claude "$CLAUDE_ROOT" "$SCRIPT_DIR/.."
-  if $UNINSTALL; then
+  if ! $UNINSTALL; then
+    printf '✓ Claude Code skills installed and byte-verified at %s/\n' "$CLAUDE_TARGET"
+    install_claude_plugin
+    printf '✓ FlowCrew plugin installed for Claude Code (%s scope).\n' "$SCOPE"
+    printf '%s\n' '  /fc-ship    — write a brief and prepare a FlowCrew run'
+    printf '%s\n' '  /fc-status  — check run progress'
+    INSTALLED_CLAUDE=true
+  elif [ -n "$CLAUDE_BIN" ]; then
+    uninstall_claude_plugin
     printf '%s\n' 'Claude Code FlowCrew integration removed; changed skill files are preserved.'
   else
-  printf '✓ Claude Code skills installed and byte-verified at %s/\n' "$CLAUDE_TARGET"
-  printf '%s\n' '  /fc-ship    — write a brief and prepare a FlowCrew run'
-  printf '%s\n' '  /fc-status  — check run progress'
-  INSTALLED_CLAUDE=true
+    printf '%s\n' "Claude Code CLI not found: skill files removed, but the plugin was not. If it is installed, run: claude plugin uninstall $PLUGIN --scope $SCOPE"
   fi
 fi
 
@@ -235,7 +288,7 @@ fi
 
 printf '\n'
 if $UNINSTALL; then
-  printf '%s\n' 'Done. FlowCrew hooks removed; other user hooks and status line restored.'
+  printf '%s\n' 'Done.'
   exit 0
 fi
 if $INSTALLED_CLAUDE && $INSTALLED_CODEX; then
@@ -249,4 +302,6 @@ else
 fi
 if $INSTALLED_CLAUDE; then
   printf '%s\n' 'Next step: restart Claude Code to load the Stop wake hook (Claude >= 2.1.308).'
+  printf '%s\n' 'Upgrading? Delete FlowCrew hooks an earlier installer added to your Claude settings, or both copies run:'
+  printf '  %s\n' "$PACKAGE_ROOT/guide/session-push.md (Installation boundary)"
 fi

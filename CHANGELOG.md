@@ -10,6 +10,14 @@ retained as reported release history, not current guarantees or benchmark eviden
 
 ## [Unreleased]
 
+- **Migrate Claude Code hooks.** The session hooks are now the `flowcrew@flowcrew` Claude Code plugin, and an old
+  settings entry runs alongside it. Run the previous version's `install.sh --uninstall` before upgrading, or delete the
+  FlowCrew `flowcrew-session.mjs` hook entries from your Claude settings by hand
+  ([details](guide/session-push.md#upgrading-from-the-settings-based-installer)). Then run `install.sh` again.
+- `install.sh` installs and removes the plugin with `claude plugin` and no longer reads or edits Claude settings. It no
+  longer sets a status line; add the [documented command](guide/session-push.md#status-line) yourself if you want it.
+  Hooks run `node` from the session's `PATH` and read `flowcrew-session.json` from Claude's configuration directory,
+  also for project installs.
 - A gate or work answer is no longer refused for the content of what it only reports, such as a finding path like `dir/`, a numeric path or an unusual finding ID. Only the verdict fields the engine acts on are checked. Reported text is kept as sent; anything that is not text is left in the saved answer and shown as `(not sent as text)`.
 - Setup selects role prompts with `--template <name>` and pins the selected bytes. The default is `engineering`.
 - Delete `roles[].prompt` from runtime configuration and move the role text to a [user template](guide/configuration.md#role-templates). Setup refuses runtime files that still set the field.

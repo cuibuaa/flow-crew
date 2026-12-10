@@ -51,6 +51,8 @@ try {
   // One artifact owner checks the manifest, tracked runtime inputs and actual payload bytes.
   const runtimeRequired = [
     { entry: 'skills', mustContain: ['skills/install.sh', 'skills/fc-ship.md'] },
+    { entry: '.claude-plugin', mustContain: ['.claude-plugin/marketplace.json', '.claude-plugin/plugin.json'] },
+    { entry: 'hooks', mustContain: ['hooks/hooks.json'] },
     { entry: 'examples', mustContain: ['examples/research-instrument.brief.md'] },
     { entry: 'guide', mustContain: ['guide/cli.md'] },
     { entry: 'config', mustContain: ['config/runtime.json'] },

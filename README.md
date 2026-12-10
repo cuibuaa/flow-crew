@@ -38,7 +38,7 @@ FlowCrew starts the agent from a written goal, has a separate reviewer judge the
    bash "$(npm root -g)/flowcrew/skills/install.sh"
    ```
 
-   Install globally because the installer writes absolute hook paths into the agent's settings, and those hooks silently break when a temporary `npx` cache path disappears.
+   For Claude Code this also installs the `flowcrew@flowcrew` plugin, which carries the session hooks; the installer does not edit your Claude settings. Install globally because Claude Code loads the plugin from the package folder, and its hooks stop working when a temporary `npx` cache path disappears. Upgrading from 0.12.4 or earlier? [Remove the old hooks](https://github.com/cuibuaa/flow-crew/blob/main/guide/session-push.md#upgrading-from-the-settings-based-installer) first.
 
    [Installation details](https://github.com/cuibuaa/flow-crew/blob/main/guide/getting-started.md).
 2. In Claude Code or Codex, describe where you want to end up and type `/fc-ship` (Claude Code) or `$fc-ship` (Codex). It writes the brief with you, checks it, and asks you to confirm the exact saved brief before anything starts.

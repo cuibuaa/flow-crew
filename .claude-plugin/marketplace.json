@@ -1,0 +1,8 @@
+{
+  "name": "flowcrew",
+  "description": "FlowCrew session integration, installed from the FlowCrew package folder.",
+  "owner": { "name": "cuibuaa" },
+  "plugins": [
+    { "name": "flowcrew", "source": "./", "description": "Wakes a Claude Code session for its FlowCrew runs and keeps their checklist entries." }
+  ]
+}
