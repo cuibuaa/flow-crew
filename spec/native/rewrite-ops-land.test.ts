@@ -91,7 +91,7 @@ it.each(['removed', 'moved'])('repeat land without acceptance finishes interrupt
 
 it('public land records latest gate evidence and human acceptance without changing cancelled status', async () => {
   await f.close();
-  f = await stateFixture({ criteria: ['C1', 'C3', 'C4'].map(id => ({ id, text: 'Frozen ' + id })),
+  f = await stateFixture({ criteria: ['C1', 'C3', 'C4'].map(id => ({ id, text: 'Frozen ' + id })), review: true,
     outputs: [{ path: 'delivery', kind: 'file', existing: 'replace' }] });
   await f.admit();
   const cp = await checkpoint();
@@ -285,7 +285,7 @@ it('A15 complete run reclaims workspace, pin and raw evidence once while keeping
   const { workflowFixture } = await import('../fixtures/rewrite-workflow.js');
   const { ports } = workflowFixture(f);
   expect(get(await runWorkflow({ writer: f.execution, scope: f.scope, ports, abort: new AbortController().signal })).status).toBe('complete');
-  expect((await f.projection()).outputs.at(-1)).toMatchObject({disposition:'reviewed',detail:'Reviewed accepted delivery'});
+  expect((await f.projection()).outputs.at(-1)).toMatchObject({disposition:'reviewed',detail:'Accepted delivery'});
   const captured=get(await readEvents(f.journal,0)).findLast(event=>event.payload.type==='outputs_preserved');
   expect(captured!.payload).not.toHaveProperty('receipt.disposition');
   await f.releaseClaims();
@@ -293,7 +293,7 @@ it('A15 complete run reclaims workspace, pin and raw evidence once while keeping
   expect((await lstat(f.project)).isDirectory()).toBe(true);
   const archived=get(await land(f.location, runServices(f).process, f.unitContext));
   expect(archived.state).toBe('reclaimed');
-  expect(archived.outputs).toMatchObject({disposition:'reviewed',detail:'Reviewed accepted delivery'});
+  expect(archived.outputs).toMatchObject({disposition:'reviewed',detail:'Accepted delivery'});
   for (const path of targets) await expect(lstat(path)).rejects.toMatchObject({code:'ENOENT'});
   const projection = await f.projection();
   expect(projection.cursor).toBeGreaterThan(events);
@@ -459,7 +459,7 @@ it.each(['absent','quarantined'] as const)('land retains current bytes with an %
     runtimeRoot:f.root,environment:{},stdin:new Uint8Array(),abort:new AbortController().signal,
     stdout:async(bytes:Uint8Array)=>{output.push(Buffer.from(bytes).toString());},stderr:async(bytes:Uint8Array)=>{errors.push(Buffer.from(bytes).toString());}};
   expect(await main(['land','Run'],context),errors.join('')).toBe(0);
-  expect(JSON.parse(output.at(-1)!)).toMatchObject({state:'reclaimed',outputs:{disposition:'unreviewed',detail:'Unreviewed retained observation'}});
+  expect(JSON.parse(output.at(-1)!)).toMatchObject({state:'reclaimed',outputs:{disposition:'unreviewed',detail:'Retained observation, not an accepted delivery'}});
   expect(await readFile(join(f.location.storeRoot,'deliveries','Run','project','delivery'),'utf8')).toBe('current unreviewed bytes');
   expect(await main(['land','Run'],context),errors.join('')).toBe(0);
   expect((await f.projection()).status).toBe('cancelled');

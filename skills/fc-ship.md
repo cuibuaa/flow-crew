@@ -22,15 +22,14 @@ Carry useful prior evidence into declared inputs: project files are under the st
 `work/<run-id>/project/` before land, then declared outputs under
 `deliveries/<run-id>/project/`. Explain unknown state.
 
-Write the brief for the [fixed workflow](../guide/brief-contract.md). See [runtime pin and restart](../guide/operations.md#runtime-pin-and-restart) for upgrade compatibility.
+Write the brief for the [round loop](../guide/brief-contract.md#rounds-and-delivery): the required commands alone decide whether the work passes, so at least one must fail before the work and pass only when the goal is met. Add `review: true` only when the user asks for a model review. See [runtime pin and restart](../guide/operations.md#runtime-pin-and-restart) for upgrade compatibility.
 
 Save the brief using the [brief location convention](../guide/getting-started.md#prepare-a-run). Use the user's existing brief location when known; otherwise ask where they keep briefs. See [preparation](../guide/operations.md#preparation-and-command-evidence) for copied bytes and source Git handling.
 Use the [brief contract](../guide/brief-contract.md), including its authoring principles,
 research guidance when applicable, and evidence policy.
-For time-budgeted optimisation, declare `runDurationMs` and `roundDurationMs`. With a scored required
-evaluator, leave room inside the budget for measurement and after it for one final review. Without a
-`score`, mark every result `continue: true` so the time budget governs when work ends. Set `branches`
-to explore several directions per round.
+Declare `runDurationMs` when failed checks should retry by themselves; without it each failed check pauses the run.
+For time-budgeted optimisation also mark every improving result `continue: true`, and make the check fail for a
+candidate that is not better than the one it replaces.
 
 ## Prepare, show and confirm
 
@@ -72,13 +71,13 @@ and [restart](../guide/operations.md#runtime-pin-and-restart) covers recovery. T
 
 ## Human wrap-up
 
-Judge each criterion and limitation against the deliverables, command evidence and rejected
-reviews (`flowcrew status <run-id>`, including `stages[].summary`). A status label, model
-summary or zero CLI exit alone does not establish acceptance.
+Judge each criterion and limitation against the deliverables, command evidence and any review
+findings (`flowcrew status <run-id>`, including `delivery`, `advisoryFindings` and `stages[].summary`). `authorResult`
+is the author's own claim. A status label, model summary or zero CLI exit alone does not establish acceptance.
 
 If the user accepts a criterion as unmet, follow the [human acceptance procedure](../guide/operations.md#preserve-and-reclaim), recording only the criteria and reasons the user approved.
 
 Land deletes raw evidence, including stored brief bytes, so preserve anything still needed
-beyond declared outputs first. Once the result is independently accepted and deletion is
+beyond declared outputs first. Once the user has accepted the result and deletion is
 authorized (terminal status alone does not authorize it), run `flowcrew land <run-id>`.
 For delivery contents, patch selection and applying results, see [preservation](../guide/operations.md#preserve-and-reclaim).

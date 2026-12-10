@@ -14,7 +14,7 @@ vi.mock('../../dist-rewrite/host/process.js', async (original) => ({ ...await or
  observeRun: vi.fn(), startRun: vi.fn(), stopRun: vi.fn() }));
 let f: StateFixture, config = '';
 beforeEach(async () => {
-  f = await stateFixture();
+  f = await stateFixture({ review: true });
   const observed = { unit: f.launch.unit, state: 'inactive' as const, owner: null, evidence: [], detail: 'fixture manager observation' };
   vi.mocked(host.observeRun).mockResolvedValue({ ok: true, value: observed });
   vi.mocked(host.startRun).mockResolvedValue({ ok: true, value: { ...observed, state: 'active' } });

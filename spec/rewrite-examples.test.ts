@@ -2,6 +2,7 @@ import { expect, it } from 'vitest';
 import { cp, mkdtemp, readdir, readFile, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { spawnSync } from 'node:child_process';
 import { parseBrief } from '../dist-rewrite/contract/brief.js';
 import { parseRuntime } from '../dist-rewrite/contract/runtime.js';
 import { admitPreparation } from '../dist-rewrite/ops/setup.js';
@@ -33,4 +34,14 @@ it.each(names)('example %s decodes and passes setup admission', async name => {
     });
     expect(admitted).toMatchObject({ ok: true });
   } finally { await rm(scratch, { recursive: true, force: true }); }
+});
+
+// A check that already passes before the work lets the loop deliver after one round, whatever it did.
+it.each(names)('example %s has a required command that fails on the starting tree', async name => {
+  const parsed = parseBrief(await readFile(join(examples, name + '.brief.md')));
+  if (!parsed.ok) throw new Error(parsed.detail);
+  const exits = parsed.value.commands.filter(command => command.required)
+    .map(command => spawnSync(command.argv[0], command.argv.slice(1), { cwd: join(examples, name), env: { PATH: '/usr/bin:/bin' } }).status);
+  expect(exits.every(status => status !== null)).toBe(true);
+  expect(exits.some(status => status !== 0)).toBe(true);
 });

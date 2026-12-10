@@ -4,7 +4,7 @@ import { appendEvents } from '../records/state.js';
 import { readProjection } from '../records/state.js';
 import { validateRecordRef } from '../records/evidence.js';
 import { type Brief, type Id, type Result } from '../contract/brief.js';
-import { planGraph, parsePlan, type AdmittedPlan, type Plan } from '../contract/plan.js';
+import type { AdmittedPlan, Plan } from '../contract/plan.js';
 import { parseLaunch, type Launch, type Role, type RunProjection, type Writer } from '../contract/runtime.js';
 import type { ContentScope } from '../records/content.js';
 
@@ -25,36 +25,25 @@ export async function admitLaunch(launch: Launch, admitted: AdmittedPlan, writer
   return committed.ok ? readProjection(writer.journal) : committed;
 }
 
-/** Decide the fixed graph before setup creates resources. */
+/** Decide the fixed plan before setup creates resources. */
 export function initialPlan(brief: Brief, roles: readonly Role[]): Result<AdmittedPlan> {
-  if (brief.decompose) return invalid('Unsupported brief workflow: only work, gate and repair are supported');
-  return checkPlan(fixedPlan(brief), newId(), { roleIds: roles.map(role => role.id),
-    commandIds: brief.commands.map(command => command.id) });
+  if (brief.decompose) return invalid('Unsupported brief workflow: only the author and an optional review are supported');
+  const plan = fixedPlan(brief), configured = roles.map(role => role.id);
+  const missing = plan.stages.find(stage => !configured.includes(stage.role));
+  if (missing) return invalid(`Unknown role id ${missing.role}; admissible role ids: ${configured.join(', ') || 'none'}`);
+  return { ok: true, value: { plan, revision: newId(), digest: hash(JSON.stringify(plan)), executed: [] } };
 }
 
 
-/** The fixed graph: one author, one independent gate over the required commands, and one repair stage the gate returns to. The roles are the configured roles whose ids are `work` and `gate`; a missing one is refused by `checkPlan`, which names the id. Nothing here is written by a model. Non-required declared commands stay available to the author and the gate without being run. */
+/** The author, then the check over the required commands, then one review when the brief declares it. The roles are the configured
+ * roles whose ids are `work` and `gate`. Nothing here is written by a model. Non-required declared commands stay available to the
+ * author without being run. */
 export function fixedPlan(brief: Brief): Plan {
+  const required = brief.commands.filter(command => command.required).map(command => command.id);
   return { stages: [
-    { id: 'work', role: 'work', purpose: 'work', after: [], instruction: 'Deliver the whole brief.' },
-    { id: 'gate', role: 'gate', purpose: 'gate', after: ['work'], commands: brief.commands.filter(command => command.required).map(command => command.id),
-      repair: { stage: 'repair', returnsTo: 'gate' } },
-    { id: 'repair', role: 'work', purpose: 'work', after: [],
-      instruction: 'Resolve the blocking findings of the review that rejected the work.' },
+    { id: 'work', role: 'work', purpose: 'work', after: [], commands: required, instruction: 'Deliver the whole brief.' },
+    ...(brief.review ? [{ id: 'gate', role: 'gate', purpose: 'gate' as const, after: ['work'], commands: [] }] : []),
   ] };
-}
-
-function checkPlan(proposal: Plan, revision: Id, ids: { roleIds: readonly Id[]; commandIds: readonly Id[] }): Result<AdmittedPlan> {
-  const parsed = parsePlan(proposal, ids);
-  if (!parsed.ok) return parsed;
-  const {stages, ancestors, gates, last} = planGraph(parsed.value);
-  if (last.length !== 1) return invalid(`Graph requires one unique last delivery gate: last gates [${last.map(gate => gate.id).join(', ')}]; stages [${[...stages.keys()].join(', ')}]`);
-  const normal = ancestors(last[0].id);
-  const accounted = new Set(normal);
-  for (const gate of gates) if (normal.has(gate.id) && gate.purpose === 'gate' && gate.repair)
-    for (const id of ancestors(gate.repair.stage)) accounted.add(id);
-  if ([...stages.keys()].some(id => !accounted.has(id))) return invalid(`Orphan stage outside delivery or repair cone: ${[...stages.keys()].filter(id => !accounted.has(id)).join(', ')}`);
-  return { ok: true, value: { plan: parsed.value, revision, digest: hash(JSON.stringify(parsed.value)), executed: [] } };
 }
 function same(left: unknown, right: unknown): boolean { return isDeepStrictEqual(left, right); }
 function hash(value: string | Uint8Array): string { return createHash('sha256').update(value).digest('hex'); }

@@ -64,7 +64,7 @@ flowcrew status <run-id>
 Monitor opens the read-only dashboard. See [monitor options](cli.md#read-and-steer) and [operations](operations.md#inspect-guide-and-stop) for inspection and action.
 
 Use the [controls](cli.md#read-and-steer) to guide, cancel or resume a run; recovery after
-host restart needs explicit resume. After review, `flowcrew land <run-id>` preserves its
+host restart needs explicit resume. After you have checked the result, `flowcrew land <run-id>` preserves its
 outputs and patch, then deletes its project copy, runtime pin and raw evidence, including
 the stored brief. See [preservation](operations.md#preserve-and-reclaim) for the archive
 layout and applying changes. [Configuration](configuration.md#storage-and-runtime) owns

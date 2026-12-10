@@ -10,22 +10,51 @@ retained as reported release history, not current guarantees or benchmark eviden
 
 ## [Unreleased]
 
+### Upgrade notes
+
+Read these before upgrading. The first two apply to every brief written for 0.12.4 or earlier.
+
+- **Migrate briefs that relied on the review: add `review: true`.** No model review runs unless a brief declares it, so existing briefs lose the automatic review. A declared review runs once, reports findings with the commands that reproduce them and never decides pass or fail. Anything that must hold for a run to pass has to be a required command.
+- **Make sure a required command tests the outcome.** The required commands alone decide. A check that already passes before the work lets the loop deliver after one round, whatever that round did, and a brief with no required command delivers `unverified` as soon as its author stops.
 - **Migrate Claude Code hooks.** The session hooks are now the `flowcrew@flowcrew` Claude Code plugin, and an old
   settings entry runs alongside it. Run the previous version's `install.sh --uninstall` before upgrading, or delete the
   FlowCrew `flowcrew-session.mjs` hook entries from your Claude settings by hand
   ([details](guide/session-push.md#upgrading-from-the-settings-based-installer)). Then run `install.sh` again.
+- Delete `roles[].prompt` from runtime configuration and move the role text to a [user template](guide/configuration.md#role-templates). Setup refuses runtime files that still set the field.
+
+Runs prepared by an earlier version keep their pinned runtime, so they start and resume as before.
+
+### Changed: a run is a sequence of rounds
+
+The fixed work → gate → repair graph is replaced by one loop ([rounds and delivery](guide/brief-contract.md#rounds-and-delivery)).
+
+- Each round is a fresh author session. Its input is the brief, the remaining time when the brief has `runDurationMs`, the current tree and, only when the round before it failed, that check's output or the review's reproducible failure. No session is resumed and no other history is passed on. Operator guidance works as before.
+- The check is every required command, run after every round. It passes only when each exits 0. No model takes part.
+- With `runDurationMs` (new), failed checks start new rounds while time remains; then the last tree that passed is delivered, otherwise the current tree. Without it, a failed check parks the run with the output: `resume` runs another round and `land` delivers the current tree. There is no failure counter.
+- Results can declare `continue: true` (new) to go on improving after a pass; the last tree that passed is delivered. No scores are compared.
+- The author's `result` label is shown as the author's claim.
+- Status names are unchanged. Status and the run record add `delivery` (`passed`, `check_not_passed`, `unverified`, `review_findings`) and `authorResult`; `land` prints the same label as `verification`. Readers that ignore unknown fields keep working.
+
+Why: in measurements made for this change, one extra fresh Codex session beat a single bare Codex session on 11 of 11 AlgoTune tasks, while an unreleased scored loop trailed that by about 0.19 in log-speedup; resuming the old session instead gained nothing at 2.3 times the input tokens; and on 40 SWE-bench Verified patches neither a read-only nor a test-writing model review separated right from wrong, with review plus repair ending 22 of 40 correct, as did the same extra time without review, at 2.3 times the tokens ([details](guide/architecture.md#why-the-check-alone-decides)).
+
+### Still accepted from 0.12.4, with a different effect
+
+- `allowBlocked` is no longer required and has no effect. No new run ends `accepted_blocked`.
+- `commands[].dependsOn` is validated and its paths are recorded in checkpoints, but an earlier passing result is never reused: every check runs every required command.
+- A session that ends without a valid answer is not asked to answer again; the tree it left is checked.
+- `rejected_*` verdicts, the repair stage and the three-rejection or four-failure pauses are gone. Records that hold them stay readable; status `gates` is empty and `backstop` stays zeroed for new runs.
+- `land --accept-unmet` records `not_assessed` for a new run, which has no per-criterion verdict.
+- The retained-output receipt text reads **Accepted delivery** or **Retained observation, not an accepted delivery**.
+- The built-in `engineering` and `research` role texts changed. The review text forbids killing processes by pattern and `git stash`.
+
+### Other changes
+
+- Setup selects role prompts with `--template <name>` and pins the selected bytes. The default is `engineering`.
 - `install.sh` installs and removes the plugin with `claude plugin` and no longer reads or edits Claude settings. It no
   longer sets a status line; add the [documented command](guide/session-push.md#status-line) yourself if you want it.
   Hooks run `node` from the session's `PATH` and read `flowcrew-session.json` from Claude's configuration directory,
   also for project installs.
-- A gate or work answer is no longer refused for the content of what it only reports, such as a finding path like `dir/`, a numeric path or an unusual finding ID. Only the verdict fields the engine acts on are checked. Reported text is kept as sent; anything that is not text is left in the saved answer and shown as `(not sent as text)`.
-- Setup selects role prompts with `--template <name>` and pins the selected bytes. The default is `engineering`.
-- Delete `roles[].prompt` from runtime configuration and move the role text to a [user template](guide/configuration.md#role-templates). Setup refuses runtime files that still set the field.
-- Brief results can declare `continue: true` to start another work round after acceptance.
-- Briefs can time-box authors with `roundDurationMs` and try several candidates in parallel with `branches`.
-- Runs with `runDurationMs` and a scored required command measure the starting tree, reserve time for evaluation,
-  and keep strictly better candidates by score. One final review after the budget checks the best candidate.
-  A rejected candidate or a run without a qualifying round delivers the starting tree.
+- A work or review answer is not refused for the content of what it only reports, such as a path like `dir/` or an unusual ID. Only the fields the engine acts on are checked. Reported text is kept as sent; anything that is not text is left in the saved answer and shown as `(not sent as text)`.
 
 ## [0.12.4] - 2026-12-06
 

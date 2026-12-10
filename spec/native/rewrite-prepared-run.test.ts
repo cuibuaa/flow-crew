@@ -35,7 +35,7 @@ async function invoke(...args: string[]) {
 const route = 'app/[id]/page.tsx';
 const declaration = { criteria: [{ id: 'delivered', text: 'The page is rewritten.' }],
   inputs: [{ id: 'page', path: route, kind: 'file', frozen: false }], outputs: [{ path: route, kind: 'file', existing: 'update' }],
-  commands: [], results: [], allowBlocked: false };
+  commands: [], results: [], allowBlocked: false, review: true };
 const briefBytes = Buffer.concat([Buffer.from([0xef, 0xbb, 0xbf]),
   Buffer.from(('---\n' + JSON.stringify(declaration) + '\n---\n# Rewrite the page\nKeep it short.\n').replaceAll('\n', '\r\n'))]);
 
@@ -50,13 +50,13 @@ beforeEach(async () => {
     backend: 'claude', model: 'synthetic', effort: 'low' })) }));
   await cp(new URL('./fixtures/provider-protocol.mjs', import.meta.url), join(bin, 'provider-protocol.mjs'));
   await writeFile(join(bin, 'package.json'), '{"type":"module"}\n');
-  // Author: rewrite the route file and say so; gate: wait to be cancelled. No model is ever called.
+  // Author: rewrite the route file and say so; review: wait to be cancelled. No model is ever called.
   await writeFile(join(bin, 'claude'), `#!${process.execPath}
 import fs from 'node:fs';
 import { providerProtocol, nativePrompt } from './provider-protocol.mjs';
 await providerProtocol('claude', async message => {
   const prompt = nativePrompt('claude', message);
-  if (prompt.kind === 'gate') { fs.writeFileSync(${JSON.stringify(join(root, 'gate-reached'))}, 'yes'); await new Promise(() => {}); }
+  if (prompt.kind === 'review') { fs.writeFileSync(${JSON.stringify(join(root, 'gate-reached'))}, 'yes'); await new Promise(() => {}); }
   fs.writeFileSync(${JSON.stringify(route)}, 'rewritten page\\n');
   fs.writeFileSync('app/d/page.tsx', 'changed sibling\\n'); // not declared: only a pattern reading of the route path would take it
   const answer = { status: 'delivered', summary: 'Rewrote the page', caveats: [], remainingWork: [], blocks: null };
@@ -163,14 +163,14 @@ it('setup records the run; status shows its digest and project; the brief prints
   expect(await readFile(join(source, route), 'utf8')).toBe('original page\n');
 }, 120_000);
 
-it.each(['complete', 'cancel', 'interrupted cancel', 'backstop'])('runs declared rounds and retains the accepted delivery on %s', async mode => {
+it.each(['complete', 'cancel', 'interrupted cancel'])('keeps improving over fresh author sessions and retains the last passing tree on %s', async mode => {
   const cancel = mode.includes('cancel');
   const outside = join(root, 'exact-output'), entered = join(root, 'later-author');
   const template = join(context.environment.HOME, '.config', 'flowcrew', 'templates', 'research');
   const prompts = { work: Buffer.from('Write the measured result.\r\n'), gate: Buffer.from('Review the measured result.\n') };
   await mkdir(template, { recursive: true });
   for (const [purpose, bytes] of Object.entries(prompts)) await writeFile(join(template, purpose + '.md'), bytes);
-  const metadata = { ...declaration, outputs: [...declaration.outputs, { path: outside, kind: 'file', existing: 'create' }],
+  const metadata = { ...declaration, review: false, outputs: [...declaration.outputs, { path: outside, kind: 'file', existing: 'create' }],
     results: [{ id: 'again', text: 'Another improvement is worthwhile.', continue: true }, { id: 'done', text: 'Finish.' }],
     commands: [{ id: 'Measure', required: true, inputs: [], env: {},
       argv: [process.execPath, '-e', `process.stdout.write(require('node:fs').readFileSync(${JSON.stringify(route)}))`] }] };
@@ -180,39 +180,26 @@ it.each(['complete', 'cancel', 'interrupted cancel', 'backstop'])('runs declared
 import fs from 'node:fs';
 import assert from 'node:assert/strict';
 import { providerProtocol, nativePrompt } from './provider-protocol.mjs';
-const mode = ${JSON.stringify(mode)}, route = ${JSON.stringify(route)}, outside = ${JSON.stringify(outside)};
+const route = ${JSON.stringify(route)}, outside = ${JSON.stringify(outside)};
 await providerProtocol('claude', async message => {
   const prompt = nativePrompt('claude', message);
-  assert.equal(prompt.instruction, prompt.kind === 'work' ? 'Write the measured result.' : 'Review the measured result.');
-  let answer;
-  if (prompt.kind === 'work') {
-    assert(message.includes('Repeat the measured work.'));
-    assert(message.includes('acceptance starts another work round'));
-    let round = 1;
-    for (let prior; (prior = prompt.section('Accepted round ' + round)); round++) {
-      assert(prior.includes('Recorded candidate ' + round));
-      const log = /Measure: exit 0, log (.+)/.exec(prior)[1];
-      assert(fs.readFileSync(log, 'utf8').includes('candidate ' + round + '\\n'));
-    }
-    const prior = round === 1 ? 'original page\\n' : 'candidate ' + (round - 1) + '\\n';
-    if (!prompt.correction) assert.equal(fs.readFileSync(route, 'utf8'), prior);
-    fs.writeFileSync(route, 'candidate ' + round + '\\n');
-    fs.writeFileSync(outside, 'external ' + round);
-    if (round === 2 && mode.includes('cancel')) {
-      fs.writeFileSync('unaccepted.txt', 'later write');
-      fs.writeFileSync(${JSON.stringify(entered)}, 'yes');
-      await new Promise(() => {});
-    }
-    answer = round === 2 && mode === 'backstop' ? {} :
-      {status:'delivered',summary:'Recorded candidate ' + round,caveats:[],remainingWork:[],blocks:null};
-  } else {
-    const candidate = fs.readFileSync(route, 'utf8').trim();
-    const command = prompt.commands[0];
-    assert.equal(command.execution, 'exit 0');
-    assert(fs.readFileSync(command.log, 'utf8').includes(candidate));
-    answer = {outcome:'accepted',reason:'Measured ' + candidate,
-      criteria:{delivered:{status:'pass',evidence:candidate}},findings:[],remainingWork:[],result:candidate === 'candidate 3' ? 'done' : 'again'};
+  assert.equal(prompt.kind, 'work');
+  assert.equal(prompt.instruction, 'Write the measured result.');
+  assert(message.includes('Repeat the measured work.'));
+  assert(message.includes('claiming it asks for another round once the check passes'));
+  // A passing round hands the next session the tree and nothing else.
+  assert(!process.argv.includes('--resume') && !process.argv.includes('--continue'));
+  assert.deepEqual(message.match(/^## .*$/gm), ['## Criteria', '## Results', '## Declared inputs', '## Declared outputs', '## Declared commands', '## Working copy']);
+  const found = fs.readFileSync(route, 'utf8');
+  const round = found === 'original page\\n' ? 1 : Number(/candidate (\\d+)/.exec(found)[1]) + 1;
+  fs.writeFileSync(route, 'candidate ' + round + '\\n');
+  fs.writeFileSync(outside, 'external ' + round);
+  if (round === 2 && ${cancel}) {
+    fs.writeFileSync('unaccepted.txt', 'later write');
+    fs.writeFileSync(${JSON.stringify(entered)}, 'yes');
+    await new Promise(() => {});
   }
+  const answer = {status:'delivered',summary:'Recorded candidate ' + round,caveats:[],remainingWork:[],blocks:null,result:round === 3 ? 'done' : 'again'};
   console.log(JSON.stringify({type:'result',subtype:'success',is_error:false,structured_output:{kind:prompt.kind,answer},
     usage:{input_tokens:1,output_tokens:1},total_cost_usd:0}));
 });`, { mode: 0o755 });
@@ -244,70 +231,48 @@ await providerProtocol('claude', async message => {
       expect(cancelled.json().observation.state).toBe('inactive');
       expect(existsSync(join(project, 'unaccepted.txt'))).toBe(false);
     }
-    const status = mode === 'complete' ? 'complete' : cancel ? 'cancelled' : 'parked';
+    const status = cancel ? 'cancelled' : 'complete';
     await vi.waitFor(async () => {
       expect(get(await readProjection(journal)).status).toBe(status);
       expect(await readFile(join(project, route), 'utf8')).toBe(`candidate ${round}\n`);
       expect(await readFile(outside, 'utf8')).toBe(`external ${round}`);
     }, { timeout: publicTestTimeoutMs, interval: 250 });
     expect((await invoke('status', run)).json()).toMatchObject({ acceptedRound: round, status,
-      ...(mode === 'backstop' ? { stopReason: 'backstop' } : {}) });
+      ...(cancel ? {} : { delivery: 'passed', authorResult: 'done' }) });
     const projection = get(await readProjection(journal));
-    if (mode === 'complete') {
-      expect(projection.attempts.map(attempt => attempt.address.stage)).toEqual(['work', 'gate', 'work', 'gate', 'work', 'gate']);
+    if (!cancel) {
+      expect(projection.attempts.map(attempt => attempt.address.stage)).toEqual(['work', 'work', 'work']);
       expect(projection.commands.map(command => command.execution)).toEqual(Array(3).fill({ state: 'complete', exit: 0 }));
     }
-    expect(projection.outputs.filter(receipt => receipt.continuedFrom)).toHaveLength(mode === 'complete' ? 2 : 1);
   } finally { await reclaimed(run); }
   expect(await readFile(join(context.storeRoot, 'deliveries', run, 'project', route), 'utf8')).toBe(`candidate ${round}\n`);
 }, 2 * publicTestTimeoutMs);
 
 // Wall-clock ends are the real wiring this case owns: the author and its detached descendant are stopped at the deadline, and the tree it
-// left reaches the command and the review. Only the author's own start-up must fit inside the box; nothing before it, and nothing after the
-// stop, races a deadline. That start-up (process launch to the stub's first files and its descendant) took 0.33-0.51 s over 10 runs on
-// Linux; a runner three times slower needs under 1.6 s, and the 16 s box is more than ten times that, on every platform. The order-sensitive run-limit sequences (an earlier accepted round, a rejected stopped tree, an acceptance at the
-// limit) run on the injected clock in spec/native/rewrite-core-delivery.test.ts.
-it.each(['round', 'run'] as const)('research loop stops the author at the %s limit, then measures and reviews the tree it left', async mode => {
-  const limited = mode === 'run', box = 16_000;
+// left reaches the command. Only the author's own start-up must fit inside the box; nothing before it, and nothing after the stop, races a
+// deadline. That start-up (process launch to the stub's first files and its descendant) took 0.33-0.51 s over 10 runs on Linux; a runner
+// three times slower needs under 1.6 s, and the 16 s box is more than ten times that, on every platform. The order-sensitive run-limit
+// sequences run on the injected clock in spec/native/rewrite-core-delivery.test.ts.
+it('stops the author at the run limit, then checks and delivers the tree it left', async () => {
+  const box = 16_000;
   await writeFile(join(root, 'brief.md'), '---\n' + JSON.stringify({
-    ...declaration, ...(limited ? {runDurationMs:box} : {roundDurationMs:box}),
-    results: [{id:'again',text:'Improve further.',continue:true}, {id:'done',text:'Deliver.'}],
+    ...declaration, review: false, runDurationMs: box,
     commands: [{id:'Measure',required:true,inputs:[],env:{},
       argv:[process.execPath,'-e',`console.log(require('node:fs').readFileSync(${JSON.stringify(route)}, 'utf8'))`]}],
   }) + '\n---\nMeasure the candidate.\n');
   await writeFile(join(bin, 'claude'), `#!${process.execPath}
 import fs from 'node:fs';
 import assert from 'node:assert/strict';
-import { spawn, spawnSync } from 'node:child_process';
+import { spawn } from 'node:child_process';
 import { providerProtocol, nativePrompt } from './provider-protocol.mjs';
-const route = ${JSON.stringify(route)}, limited = ${limited};
 await providerProtocol('claude', async message => {
-  const prompt = nativePrompt('claude', message);
-  let answer;
-  if (prompt.kind === 'work') {
-    const budget = prompt.section('Work time budget');
-    assert.match(budget, /Elapsed run time \\d+ ms/);
-    assert.match(budget, limited ? /Remaining run time \\d+ ms/ : /Remaining run time unlimited/);
-    const boxed = Number(/has a (\\d+) ms time box/.exec(budget)[1]);
-    assert(boxed <= ${box} && boxed > 0);
-    fs.writeFileSync(route,'stopped');
-    fs.writeFileSync('partial','retained at the time box');
-    const child = spawn(process.execPath, ['-e','setInterval(() => {}, 50)'], {detached:true,stdio:'ignore'});
-    fs.writeFileSync('descendant', String(child.pid));
-    await new Promise(() => {});
-  } else {
-    const value = fs.readFileSync(route,'utf8');
-    assert.equal(value, 'stopped');
-    assert(fs.readFileSync(prompt.commands[0].log,'utf8').includes(value));
-    assert(prompt.section('Work time box').includes('time box ended'));
-    assert.equal(fs.readFileSync('partial','utf8'), 'retained at the time box');
-    const child = fs.readFileSync('descendant','utf8');
-    const state = spawnSync('ps',['-o','stat=','-p',child],{encoding:'utf8'}).stdout.trim();
-    assert(!state || state.startsWith('Z'), 'the time-boxed descendant is still running');
-    answer = {outcome:'accepted',reason:'The command measured the candidate.',
-      criteria:{delivered:{status:'pass',evidence:value}},findings:[],remainingWork:[],result:limited ? 'again' : 'done'};
-  }
-  console.log(JSON.stringify({type:'result',subtype:'success',is_error:false,structured_output:{kind:prompt.kind,answer}}));
+  const remaining = Number(/^(\\d+) ms of run time remain/.exec(nativePrompt('claude', message).section('Remaining time'))[1]);
+  assert(remaining <= ${box} && remaining > 0);
+  fs.writeFileSync(${JSON.stringify(route)},'stopped');
+  fs.writeFileSync('partial','retained at the time box');
+  const child = spawn(process.execPath, ['-e','setInterval(() => {}, 50)'], {detached:true,stdio:'ignore'});
+  fs.writeFileSync('descendant', String(child.pid));
+  await new Promise(() => {});
 });`, {mode:0o755});
   const prepared = await invoke('setup',join(root,'brief.md'),'--config',join(root,'config.json'));
   expect(prepared.exit, prepared.stderr).toBe(0);
@@ -317,112 +282,24 @@ await providerProtocol('claude', async message => {
     const started = await invoke('start',run);
     expect(started.exit,started.stderr).toBe(0);
     await vi.waitFor(async () => {
-      const status = (await invoke('status',run)).json();
-      expect(status).toMatchObject(limited ? {status:'cancelled',stopReason:'run_limit',acceptedRound:1}
-        : {status:'complete',stopReason:'completed'});
-      expect(await readFile(join(project,route),'utf8')).toBe('stopped');
+      expect((await invoke('status',run)).json()).toMatchObject({status:'complete',stopReason:'completed',delivery:'passed'});
     }, {timeout:publicTestTimeoutMs, interval:200});
     const p = get(await readProjection(journal));
-    expect(p.attempts.map(item=>item.ending)).toEqual(['time_box','delivered']);
-    expect(p.invocations.filter(item=>item.charge !== 'command' && item.address.stage === 'work')).toHaveLength(1);
+    expect(p.conclusion?.detail).toContain('Run time limit reached.');
+    expect(p.attempts.map(item=>item.ending)).toEqual(['time_box']);
     expect(p.commands).toHaveLength(1);
     const stopped = get(await readEvents(journal,0)).filter(event => event.payload.type === 'process'
       && event.payload.receipt.terminationCause === 'duration');
     expect(stopped).toEqual([expect.objectContaining({payload:expect.objectContaining({receipt:expect.objectContaining({
       state:'closed',guarantee:expect.stringMatching(/^(marker|cgroup)$/),
     })})})]);
+    const child = await readFile(join(project,'descendant'),'utf8');
+    const alive = spawnSync('ps',['-o','stat=','-p',child],{encoding:'utf8'}).stdout.trim();
+    expect(!alive || alive.startsWith('Z'), 'the time-boxed descendant is still running').toBe(true);
+    expect(await readFile(join(project,route),'utf8')).toBe('stopped');
     expect(existsSync(join(project,'partial'))).toBe(true);
   } finally { await reclaimed(run); }
   expect(await readFile(join(context.storeRoot,'deliveries',run,'project',route),'utf8')).toBe('stopped');
-}, 2 * publicTestTimeoutMs);
-
-it('research loop measures separate concurrent branches in order and carries both reports through repair and continuation', async () => {
-  await writeFile(join(root,'brief.md'), '---\n' + JSON.stringify({
-    ...declaration, branches:2,
-    results:[{id:'again',text:'Try another round.',continue:true},{id:'done',text:'Deliver.'}],
-    commands:[{id:'Measure',required:true,inputs:[],env:{},score:{direction:'max'},
-      argv:[process.execPath,'-e',`
-const fs = require('node:fs'), assert = require('node:assert/strict');
-const { spawnSync } = require('node:child_process');
-const value = fs.readFileSync(${JSON.stringify(route)}, 'utf8');
-for (const pid of fs.readdirSync(${JSON.stringify(root)}).filter(name => /^author-/.test(name))) {
-  const [identity] = JSON.parse(fs.readFileSync(require('node:path').join(${JSON.stringify(root)},pid),'utf8'));
-  const state = spawnSync('ps',['-o','stat=','-p', String(identity)],{encoding:'utf8'}).stdout.trim();
-  assert(!state || state.startsWith('Z'), 'measurement overlapped a running author');
-}
-console.log(value);
-const failed = value === 'round 2 branch 2';
-console.log(failed ? 33 : value.endsWith('branch 2') ? 3 : 9);
-console.log('');
-if (failed) process.exitCode = 7;
-`]}],
-  }) + '\n---\nTry separate directions.\n');
-  await writeFile(join(bin,'claude'), `#!${process.execPath}
-import fs from 'node:fs';
-import assert from 'node:assert/strict';
-import { join } from 'node:path';
-import { providerProtocol, nativePrompt } from './provider-protocol.mjs';
-const root = ${JSON.stringify(root)}, route = ${JSON.stringify(route)};
-await providerProtocol('claude', async message => {
-  const prompt = nativePrompt('claude', message);
-  let answer;
-  if (prompt.kind === 'work') {
-    const [,branch,round] = /Branch (\\d) of 2 in round (\\d)/.exec(prompt.section('Branch'));
-    if (prompt.section('Findings to address')) {
-      assert.equal(fs.readFileSync(route,'utf8'),'round 1 branch 1');
-      fs.writeFileSync(route,'repaired branch 1');
-      answer = {status:'delivered',summary:'Repaired the selected tree.',caveats:[],remainingWork:[],blocks:null};
-    } else {
-      const own = join(root,'author-'+round+'-'+branch), other = join(root,'author-'+round+'-'+(branch === '1' ? 2 : 1));
-      assert.equal(fs.readFileSync(route,'utf8'), round === '1' ? 'original page\\n' : 'repaired branch 1');
-      if (round === '2') for (const line of ['Report 1-1','Report 1-2','| 1 | 1 | 9 | rejected_repairable |','| 1 | 2 | 3 | not_selected |'])
-        assert(prompt.section('Candidate history').includes(line), line);
-      fs.writeFileSync(own+'.tmp', JSON.stringify([process.pid,prompt.project]));
-      fs.renameSync(own+'.tmp',own);
-      while (!fs.existsSync(other)) await new Promise(resolve => setTimeout(resolve,20));
-      assert.notEqual(JSON.parse(fs.readFileSync(other,'utf8'))[1], prompt.project);
-      if (branch === '2') await new Promise(resolve => setTimeout(resolve,250));
-      fs.writeFileSync(route,'round '+round+' branch '+branch);
-      answer = {status:'delivered',summary:'Report '+round+'-'+branch,caveats:[],remainingWork:[],blocks:null};
-    }
-  } else {
-    const value = fs.readFileSync(route,'utf8');
-    assert(value.endsWith('branch 1'));
-    assert.match(prompt.section('Selected candidate'), /branch 1. Score 9/);
-    assert.equal(prompt.commands[0].execution,'exit 0');
-    assert(fs.readFileSync(prompt.commands[0].log,'utf8').includes(value+'\\n9'));
-    answer = value === 'round 1 branch 1' ? {
-      outcome:'rejected_repairable',reason:'Needs a repair.',
-      criteria:{delivered:{status:'fail',evidence:'Needs a repair.'}},
-      findings:[{id:'repair_needed',paths:[route],reason:'Repair the selected tree.',criterionIds:['delivered'],class:'criterion_unmet'}],
-      remainingWork:['Repair the selected tree.'],
-    } : {
-      outcome:'accepted',reason:'Selected tree is genuine.',criteria:{delivered:{status:'pass',evidence:value}},
-      findings:[],remainingWork:[],result:value.startsWith('repaired') ? 'again' : 'done',
-    };
-  }
-  console.log(JSON.stringify({type:'result',subtype:'success',is_error:false,structured_output:{kind:prompt.kind,answer}}));
-});`, {mode:0o755});
-  const prepared = await invoke('setup',join(root,'brief.md'),'--config',join(root,'config.json'));
-  expect(prepared.exit,prepared.stderr).toBe(0);
-  const {run} = prepared.json();
-  const journal = get(await openJournal({database:join(context.home,'state.sqlite'),storeRoot:context.storeRoot,run},'read'));
-  try {
-    const started = await invoke('start',run);
-    expect(started.exit,started.stderr).toBe(0);
-    await vi.waitFor(async () => {
-      const status = (await invoke('status',run)).json();
-      expect(status).toMatchObject({status:'complete',acceptedRound:2,rounds:[
-        {round:1,branch:1,score:9,outcome:'rejected_repairable'}, {round:1,branch:2,score:3,outcome:'not_selected'},
-        {round:1,branch:1,score:9,outcome:'accepted'}, {round:2,branch:1,score:9,outcome:'accepted'},
-        {round:2,branch:2,score:33,outcome:'not_selected, command_failed'},
-      ]});
-    }, {timeout:publicTestTimeoutMs,interval:200});
-    const p = get(await readProjection(journal));
-    expect(p.commands).toHaveLength(5);
-    expect(p.attempts.filter(item=>item.answer?.kind === 'work')).toHaveLength(5);
-  } finally { await reclaimed(run); }
-  expect(await readFile(join(context.storeRoot,'deliveries',run,'project',route),'utf8')).toBe('round 2 branch 1');
 }, 2 * publicTestTimeoutMs);
 
 // Package acceptance owns the dependency inventory; these cases own controller closure and final writes.
@@ -555,7 +432,7 @@ import {providerProtocol,nativePrompt} from './provider-protocol.mjs';
 await providerProtocol('claude', async message => {
  const {kind}=nativePrompt('claude',message);
  if(kind==='work')fs.writeFileSync(${JSON.stringify(route)},'completed delivery\\n');
- const answer=kind==='gate'?{outcome:'accepted',reason:'Observed',criteria:{delivered:{status:'pass',evidence:'file and command'}},findings:[],remainingWork:[]}
+ const answer=kind==='review'?{summary:'Observed the file and command',findings:[]}
  :{status:'delivered',summary:'Delivered',caveats:[],remainingWork:[],blocks:null};
  console.log(JSON.stringify({type:'result',subtype:'success',is_error:false,structured_output:{kind,answer},
  usage:{input_tokens:1,output_tokens:1,cache_read_input_tokens:0,cache_creation_input_tokens:0},total_cost_usd:0}));

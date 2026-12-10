@@ -12,7 +12,7 @@ do not select configuration.
 |---|---|
 | `roles` | Required nonempty list of `{id, description, backend, model, effort}` |
 
-Role IDs must be unique. Backend is `codex` or `claude`. Model and effort are nonempty strings. New runs require roles with IDs `work` and `gate`. Unknown configuration and role fields are refused.
+Role IDs must be unique. Backend is `codex` or `claude`. Model and effort are nonempty strings. New runs require roles with IDs `work` (the author) and `gate` (the reviewer; invoked only for a brief that declares [`review`](brief-contract.md#review)). Unknown configuration and role fields are refused.
 
 The retired runtime keys `sharedCaches`, `devices` and `providerHomes` are accepted and
 ignored; omit them. Setup prints an advisory on stderr. Retired brief keys are listed in
@@ -22,8 +22,8 @@ the [brief contract](brief-contract.md#inputs-outputs-and-validation).
 
 `flowcrew setup <brief> --template <name>` uses the named directory under `$XDG_CONFIG_HOME/flowcrew/templates/`
 (`~/.config/flowcrew/templates/` by default), or the same name under the installed package's `config/templates/`.
-Copy a built-in directory to the user location, keep or rename it, and edit `work.md` for work and repair and
-`gate.md` for review. Both UTF-8 files are required. An empty file supplies no instruction.
+Copy a built-in directory to the user location, keep or rename it, and edit `work.md` for the author and
+`gate.md` for the review. Both UTF-8 files are required. An empty file supplies no instruction.
 Setup defaults to `engineering`. The built-in `research` template has an empty work prompt.
 Setup shows the selected template's name, source, path and digest and pins the prompt bytes for the run.
 

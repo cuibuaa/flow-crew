@@ -1,7 +1,7 @@
 import { sqlFixture, get, type SqlFixture } from './fixtures/rewrite-sql.js';
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import { DatabaseSync } from 'node:sqlite';
-import { appendEvents, openJournal, openWriter, readEvents, readCommandEvents, readProjection, readExecution, withState, claim, release, reconcileClaims, endPreparation } from '../dist-rewrite/records/state.js';
+import { appendEvents, openJournal, openWriter, readEvents, readProjection, readExecution, withState, claim, release, reconcileClaims, endPreparation } from '../dist-rewrite/records/state.js';
 import { putAuthored } from './fixtures/rewrite-bytes.js';
 import type { Invocation, JournalPayload } from '../dist-rewrite/contract/runtime.js';
 import * as host from '../dist-rewrite/host/process.js';
@@ -20,21 +20,6 @@ it('commits an atomic batch and CAS refuses stale and invalid cursors', async ()
   expect(await appendEvents(f.execution, 0, [raw])).toMatchObject({ ok: false, kind: 'conflict' });
   expect(await readEvents(f.journal, 3)).toMatchObject({ ok: false, kind: 'invalid' });
   expect(get(await readEvents(f.journal, 1)).map(e => e.seq)).toEqual([2]);
-});
-it('reads a committed command episode for a selection beyond the SQL parameter limit', async () => {
-  await f.admit();
-  const ref = putAuthored(Buffer.from('command evidence'));
-  const key = { tree: ref.sha256, declaration: 'b'.repeat(64), inputHashes: [], context: 'c'.repeat(64) };
-  const invocation = { charge: 'command' as const, address: { kind: 'stage' as const, run: 'Run', stage: 'work', attempt: 'Attempt', invocation: 1 } };
-  await f.append(f.execution, [{ type: 'invocation_reserved', invocation },
-    { type: 'command_reserved', reservation: { key, identity: 'Check', invocation, state: 'reserved' } },
-    { type: 'command', receipt: { key, command: 'Check', execution: { state: 'complete', exit: 0 }, stdout: ref, stderr: ref,
-      before: key.tree, after: key.tree, delta: ref, spent: { durationMs: 1 } } }]);
-  const cursor = (await f.projection()).cursor;
-  await f.append(f.execution, [raw]);
-  const selected = [...Array.from({ length: 32764 }, (_, i) => 'Other_' + i), 'Check'];
-  expect(get(await readCommandEvents(f.journal, selected, cursor))).toEqual(
-    get(await readEvents(f.journal, cursor - 1)).filter(event => event.seq <= cursor));
 });
 it('rolls back current rows and events together when a later fact refuses', async () => {
   await f.admit();

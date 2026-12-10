@@ -96,7 +96,7 @@ it('refuses unsupported decomposition at setup before creating a preparation or 
   await writeFile(join(f.root, 'brief.md'), Buffer.from(f.briefBytes).toString().replace('"allowBlocked":false', '"allowBlocked":false,"decompose":true'));
   const exit = await humanMain(['setup','brief.md','--project',f.source,'--config',join(f.configRoot,'runtime.json')], ctx);
   expect(exit).toBe(2);
-  expect(Buffer.concat(vi.mocked(ctx.stderr).mock.calls.map(([bytes]) => Buffer.from(bytes))).toString()).toContain('Unsupported brief workflow: only work, gate and repair are supported');
+  expect(Buffer.concat(vi.mocked(ctx.stderr).mock.calls.map(([bytes]) => Buffer.from(bytes))).toString()).toContain('Unsupported brief workflow: only the author and an optional review are supported');
   expect(createPreparation).not.toHaveBeenCalled();
   expect(pinRuntime).not.toHaveBeenCalled();
   expect(runUnitEntry).not.toHaveBeenCalled();

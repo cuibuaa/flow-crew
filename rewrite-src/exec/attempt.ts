@@ -36,11 +36,8 @@ export async function runAttempt(request: AttemptRequest, context: ExecutionCont
   if (!launch || !currentPlan || !same(currentPlan, request.plan)
     || launch.run !== request.address.run || request.address.run !== scope.layout.location.run
     || !same(launch.brief, request.brief) || !launch.roles.some(value => same(value, request.role))
-    || !same(ids(request.context.roleIds), ids(launch.roles.map(value => value.id)))
-    || !same(ids(request.context.commandIds), ids(request.brief.declaration.commands.map(value => value.id)))
     || !same(ids(request.context.criterionIds), ids(request.brief.declaration.criteria.map(value => value.id)))
     || !same(ids(request.context.resultIds), ids(request.brief.declaration.results.map(value => value.id)))
-    || request.context.allowBlocked !== request.brief.declaration.allowBlocked
     || invocation.charge === 'command' || !same(invocation.address, { kind: 'stage', ...request.address }))
     return { ok: false, kind: 'conflict', detail: 'Unpaid, stale, settled or fenced attempt' };
   if (request.guidance?.length && (request.stage.purpose === 'gate' || request.guidance.some(guide =>
@@ -57,7 +54,7 @@ export async function runAttempt(request: AttemptRequest, context: ExecutionCont
   const backend: BackendRequest = {
     preferences: preferences.settings, attempt: request.address, role: request.role, input: input.value.input, instruction: input.value.instruction,
     schema: schema.json, project: scope.layout.project, scratch,
-    ...(request.timing ? {durationMs: request.timing.timeBoxMs, runDeadline: request.timing.runDeadline} : {}),
+    ...(request.timing ? {durationMs: request.timing.remainingMs, runDeadline: request.timing.runDeadline} : {}),
     abort: context.abort, live: request.live
   };
   const dispatch = readExecution(scope.journal, invocation);
@@ -118,14 +115,12 @@ export async function runAttempt(request: AttemptRequest, context: ExecutionCont
   if (!after.ok) return after;
   const audit = await putEvidence(scope.journal, new TextEncoder().encode(JSON.stringify({
     address: request.address,
-    invocation, before: before.value, after: after.value, input: input.value.input, ...(input.value.review ? { review: input.value.review } : {}), raw: reply.raw,
-    closure: reply.closure, ...(request.evaluation ? {evaluation: request.evaluation} : {}),
+    invocation, before: before.value, after: after.value, input: input.value.input, raw: reply.raw,
+    closure: reply.closure,
   })));
   if (!audit.ok) return audit;
   return {
     ok: true, value: {
-      ...(input.value.reusedCommands.length ? {reusedCommands:input.value.reusedCommands} : {}),
-      ...(request.evaluation ? {evaluation: request.evaluation} : {}),
       address: request.address, ending, answer, answerRef: reply.answerBytes,
       before: before.value, after: after.value, audit: audit.value, closure: reply.closure, usage: reply.usage,
       evidence: [input.value.input, reply.raw, ...refusals], inputChars: input.value.chars,

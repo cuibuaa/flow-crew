@@ -6,7 +6,7 @@ import { openJournal, openWriter } from '../../rewrite-src/records/state.js';
 import type { SetupContext } from '../../rewrite-src/ops/setup.js';
 import type { RunServices } from '../../rewrite-src/ops/run.js';
 import type { WorkflowPorts } from '../../rewrite-src/core/loop.js';
-import type { InvocationRequest } from '../../rewrite-src/core/retry.js';
+import type { InvocationRequest } from '../../rewrite-src/core/reserve.js';
 import type { TransportContext } from '../../rewrite-src/exec/transport.js';
 import type { ContentScope } from '../../rewrite-src/records/content.js';
 async function bindAfterClaim(location: RunLocation, unit: RunRef, factory: ProcessPortsFactory) {

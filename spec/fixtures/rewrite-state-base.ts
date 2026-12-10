@@ -22,8 +22,8 @@ export async function journalFixture(patch: Partial<Brief> = {}, graph?: import(
   const projectClaim = get(await claim(project, null, ownership)), executionClaim = get(await claim(join(journal.root, 'execution'), null,
    ownership)), controlClaim = get(await claim(join(journal.root, 'control'), null, ownership));
   const execution = get(await openWriter(journal, executionClaim, 'execution')), control = get(await openWriter(journal, controlClaim, 'control'));
-  const declaration: Brief = { criteria: [{ id: 'correct', text: 'Deliver reviewed work' }], inputs: [], outputs: [], commands: [],
-   results: [], allowBlocked: false, body: 'Opaque goal', ...patch };
+  const declaration: Brief = { criteria: [{ id: 'correct', text: 'Deliver the work' }], inputs: [], outputs: [], commands: [],
+   results: [], body: 'Opaque goal', ...patch };
   const bytes = Buffer.from('---\n' + JSON.stringify((({ body, ...metadata }) => metadata)(declaration)) + '\n---\n' + declaration.body);
   await initializeEvidence(journal);
   const ref = get(await putEvidence(journal, bytes)), brief = { bytes: ref, digest: ref.sha256, declaration };
@@ -31,10 +31,11 @@ export async function journalFixture(patch: Partial<Brief> = {}, graph?: import(
   const configuration = { roles: [role] };
   const runtime = { path: 'runtime/.pin', sha256: digest('authored immutable runtime') };
   const unit = { run: 'Run', authority: 'synthetic-run', runtime };
-  const plan = graph ?? { stages: [{ id: 'work', role: 'author', purpose: 'work' as const, after: [],
-   instruction: 'Deliver', }, { id: 'gate', role: 'author', purpose: 'gate' as const, after: ['work'],
-    commands: declaration.commands.filter(command=>command.required).map(command=>command.id), repair: { stage: 'repair', returnsTo: 'gate' } }, { id: 'repair',
-   role: 'author', purpose: 'work' as const, after: [], instruction: 'Repair', }] };
+  const required = declaration.commands.filter(command => command.required).map(command => command.id);
+  const plan: import('../../dist-rewrite/contract/plan.js').Plan = graph ?? { stages: [
+    { id: 'work', role: 'author', purpose: 'work', after: [], commands: required, instruction: 'Deliver' },
+    ...(declaration.review ? [{ id: 'gate', role: 'author', purpose: 'gate' as const, after: ['work'], commands: [] }] : []),
+  ] };
   const launch: Launch = { run: 'Run', project, brief, runtime, roles: [role], unit, plan: plan, setup: {
    project: join(root, 'source'), target: project, brief: ref.sha256, inputs: [], outputs: [], commands: [] } };
   const authority = get(interpretAuthority(declaration, {

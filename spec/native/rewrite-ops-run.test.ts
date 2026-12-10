@@ -352,8 +352,8 @@ it.each(['unknown','dead','unchanged'] as const)('pending received input recover
       expect(result).toMatchObject({ok:true,value:{status:'complete'}});
       expect(after.attempts[0]).toEqual(raw);expect(after.received[0]).toEqual(raw);
       expect(after.checkpoints.some(cp=>cp.address.attempt==='Interrupted')).toBe(false);
-      expect(after.stageStates.find(stage=>stage.stage==='work')?.completed).toBe(true);
-      expect(seen.map(request=>request.stage.id)).toEqual(['work','gate']);
+      expect(after.stageStates.find(stage=>stage.stage==='work')?.state).toBe('settled');
+      expect(seen.map(request=>request.stage.id)).toEqual(['work']);
     } else {
       const detail=mode==='dead'?'Quarantined checkpoint cannot execute':'Frozen input identity changed';
       expect(result).toMatchObject({ok:false,kind:'conflict',detail});

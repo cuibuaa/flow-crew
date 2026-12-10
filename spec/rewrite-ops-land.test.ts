@@ -34,8 +34,14 @@ it.each(['', '   '])('refuses blank acceptance reason %j before opening the jour
   expect(records.recordOperation).not.toHaveBeenCalled();
 });
 
+/** A journal written by an engine whose gate judged each criterion; land still reads it. */
+function judged() {
+  const p = coreProjection(true);
+  return { ...p, attempts: p.attempts.map(attempt => ({ ...attempt, answer: { kind: 'gate' as const, answer: { outcome: 'accepted' as const,
+    reason: 'Reviewed', findings: [], remainingWork: [], criteria: { correct: { status: 'pass' as const, evidence: 'Observed' } } } } })) };
+}
 it('validates the gate settled during controller exit before any preservation or deletion', async () => {
-  const reviewed = coreProjection(true);
+  const reviewed = judged();
   const older = { ...reviewed, status: 'cancelled' as const, attempts: reviewed.attempts.map(attempt => ({ ...attempt,
     answer: { kind: 'gate' as const, answer: { outcome: 'rejected_repairable' as const, reason: 'Earlier gap', findings: [], remainingWork: [],
       criteria: { correct: { status: 'fail' as const, evidence: 'Earlier failure' } } } }
@@ -105,7 +111,7 @@ it.each(([
   ['correct', 'Latest gate passed criterion: correct'],
 ] as const).flatMap(([id, detail]) => (['cancelled', 'running'] as const).map(status => [id, detail, status] as const)))(
   'refuses acceptance of %s (%s) on a %s run before reconciliation, preservation or reclaim', async (criterionId, detail, status) => {
-  const reviewed = coreProjection(true), latest = reviewed.attempts[0];
+  const reviewed = judged(), latest = reviewed.attempts[0];
   const projection = { ...reviewed, status, attempts: [
     { ...latest, address: { ...latest.address, attempt: 'Earlier' }, answer: { kind: 'gate' as const, answer: {
       outcome: 'rejected_repairable' as const, reason: 'Earlier gap', findings: [], remainingWork: [],

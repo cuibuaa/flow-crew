@@ -12,7 +12,7 @@ import { stateFixture, get, type StateFixture } from '../fixtures/rewrite-state.
 // The advisory findings of the review that decided the run, in the three places the person accepting the run reads:
 // `flowcrew status`, the monitor, and the end-of-run message to the session that launched it. Real journal, real published file.
 let f: StateFixture, bin: string, calls: string;
-beforeEach(async () => { f = await stateFixture({ outputs: [{ path: 'delivery', kind: 'file', existing: 'replace' }] }); await f.admit(); });
+beforeEach(async () => { f = await stateFixture({ review: true, outputs: [{ path: 'delivery', kind: 'file', existing: 'replace' }] }); await f.admit(); });
 afterEach(async () => { await f.close(); });
 
 type Finding = { id: string; reason: string; criterionIds: string[]; class: 'advisory' | 'criterion_unmet' };

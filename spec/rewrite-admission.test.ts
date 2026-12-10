@@ -30,16 +30,18 @@ async function prepared() {
 }
 const p = coreProjection();
 const roles = ['author','work','gate'].map(id => ({...p.launch.roles[0],id}));
-it('decides the fixed graph with no planner, required commands only, and no gate instruction', () => {
-  const decided = get(initialPlan({...p.brief.declaration,commands},roles));
-  expect(decided.plan.stages).toEqual([
-    {id:'work',role:'work',purpose:'work',after:[],instruction:expect.any(String)},
-    {id:'gate',role:'gate',purpose:'gate',after:['work'],commands:['Verify'],repair:{stage:'repair',returnsTo:'gate'}},
-    {id:'repair',role:'work',purpose:'work',after:[],instruction:expect.any(String)}]);
+it('admits one author stage checking the required commands, and a review stage only when the brief declares one', () => {
+  const author = {id:'work',role:'work',purpose:'work',after:[],commands:['Verify'],instruction:'Deliver the whole brief.'};
+  expect(get(initialPlan({...p.brief.declaration,commands},roles)).plan.stages).toEqual([author]);
+  expect(get(initialPlan({...p.brief.declaration,commands,review:false},roles)).plan.stages).toEqual([author]);
+  expect(get(initialPlan({...p.brief.declaration,commands,review:true},roles)).plan.stages)
+    .toEqual([author,{id:'gate',role:'gate',purpose:'gate',after:['work'],commands:[]}]);
 });
-it('refuses the fixed graph naming the missing role id before admission', () => {
-  for (const missing of ['work','gate']) expect(initialPlan(p.brief.declaration,roles.filter(role=>role.id !== missing)))
+it('refuses a plan naming a missing role id before admission', () => {
+  const declaration = {...p.brief.declaration,review:true};
+  for (const missing of ['work','gate']) expect(initialPlan(declaration,roles.filter(role=>role.id !== missing)))
     .toMatchObject({ok:false,kind:'invalid',detail:expect.stringContaining(`Unknown role id ${missing};`)});
+  expect(initialPlan(p.brief.declaration,roles.filter(role=>role.id !== 'gate'))).toMatchObject({ok:true});
 });
 
 it('records the graph it is given and decides nothing about it: the revision decided before the effect is the one committed', async () => {

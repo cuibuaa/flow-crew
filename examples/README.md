@@ -20,9 +20,7 @@ commands:
     env: {}
     inputs: []
     required: true
-    dependsOn: [report.md]
 results: []
-allowBlocked: false
 ---
 Describe a concrete goal and what evidence the report must show before live use.
 ```
@@ -34,7 +32,8 @@ All authors, providers and commands run with the OS account's ordinary rights. D
 paths define evidence and products; they do not prevent writes to other host paths.
 Read the [full execution boundary](../guide/operations.md#platform-boundaries).
 The minimal declaration is a grammar example: add actual task inputs, validation
-commands and outcome criteria before starting live work. See the [brief contract](../guide/brief-contract.md).
+commands and outcome criteria before starting live work. The required commands alone decide whether the work passes,
+so at least one must fail before the work and pass only when the goal is met. See the [brief contract](../guide/brief-contract.md#rounds-and-delivery).
 
 ## Inspect runs
 
@@ -48,20 +47,22 @@ select a disposable empty state directory through `FC_HOME` and ensure no indepe
 
 ## Research briefs
 
-Research is an ordinary brief. A declared evaluator command measures; criteria and
-result labels say what counts; independent review judges the evidence. Two small
+Research is an ordinary brief. Declared commands measure and decide whether the work passes;
+criteria and result labels say what to report; the result label is the author's claim. Two small
 examples share one shape. Each brief sits beside a project directory of the same name,
 which is the `--project` to select:
 
 | Brief | Project | What it shows |
 |---|---|---|
 | [research-instrument.brief.md](research-instrument.brief.md) | `research-instrument/` | Positive case: a cheaper valid candidate exists. The honest result is `improved`. |
-| [research-ceiling.brief.md](research-ceiling.brief.md) | `research-ceiling/` | Negative control: every item is required, so no valid candidate beats the baseline. The honest result is `no_improvement`, accepted with evidence. |
+| [research-ceiling.brief.md](research-ceiling.brief.md) | `research-ceiling/` | Negative control: every item is required, so no valid candidate beats the baseline. The honest result is `no_improvement`, with evidence. It also declares `review: true`. |
 
 In both, `evaluate.sh` and its data files are `frozen: true` inputs, `candidate.txt` is the
 author's output, and the evaluator runs as the `required: true` command `evaluate`. It
 uses only shell built-ins: it finishes in well under a second with no network, GPU or model.
-Both examples require a successful evaluator receipt. If the evaluator cannot run, the run cannot finish accepted; inspect and resolve the failure or cancel it. A negative measured result can finish as `no_improvement`. See [research briefs](../guide/brief-contract.md#research-briefs).
+Each check also requires `report.md`, so it fails on the starting tree. The positive example adds a `cheaper`
+command that fails unless the candidate beats the baseline; the negative control cannot, because nothing beats it.
+If the evaluator cannot run, the check fails. See [research briefs](../guide/brief-contract.md#research-briefs).
 
 Check both without a model, from the repository root:
 
@@ -71,9 +72,9 @@ node dist-rewrite/cli.js setup examples/research-instrument.brief.md --project e
 node dist-rewrite/cli.js setup examples/research-ceiling.brief.md --project examples/research-ceiling
 ```
 
-Setup prints the brief digest and the command ID `evaluate`; it runs no command and calls
-no model. To run an example for real (this starts a live Claude Code author and gate, and
-uses your account), start it against the same disposable `FC_HOME`, then follow it:
+Setup prints the brief digest and the declared command IDs; it runs no command and calls
+no model. To run an example for real (this starts a live Claude Code author, and for the negative control one
+review, and uses your account), start it against the same disposable `FC_HOME`, then follow it:
 
 ```bash
 node dist-rewrite/cli.js setup examples/research-instrument.brief.md --project examples/research-instrument --backend claude
@@ -82,10 +83,10 @@ node dist-rewrite/cli.js status <run-id>
 ```
 
 `start` prints the run id. The run works on a per-run copy, so the files under
-`examples/` stay unchanged. Expected outcomes: the positive example ends accepted with
-result `improved` (the best valid candidate keeps only `item-a`, cost 1 against a baseline
-of 7). The negative control ends accepted with `no_improvement`, with the unchanged
-baseline of 7 and the reason in the report. After reviewing, see [preservation](../guide/operations.md#preserve-and-reclaim) for landing and applying the results, [held space](../guide/operations.md#held-space-of-ended-runs) for retention reporting, and [maintenance waits](../guide/operations.md#runtime-pin-and-restart) for refused closure. Remove the disposable directory when done.
+`examples/` stay unchanged. Expected outcomes: the positive example ends `complete` with delivery
+`passed` and the claimed result `improved` (the best valid candidate keeps only `item-a`, cost 1 against a baseline
+of 7). The negative control ends `complete` with the claimed result `no_improvement`, the unchanged
+baseline of 7 and the reason in the report; its delivery is `passed`, or `review_findings` if the review reports something. After reviewing, see [preservation](../guide/operations.md#preserve-and-reclaim) for landing and applying the results, [held space](../guide/operations.md#held-space-of-ended-runs) for retention reporting, and [maintenance waits](../guide/operations.md#runtime-pin-and-restart) for refused closure. Remove the disposable directory when done.
 
 A spec checks every `examples/*.brief.md` against its project directory, so a brief the
 current grammar refuses fails the portable suite.

@@ -124,13 +124,12 @@ const stageOptional = {summary:text,
   commandProgress:array(record({command:id,state:one('passed','running','not_started','failed','unfinished')},{reused:text,source:text,basis:one('pre-existing','introduced')}))};
 const invocationAddress = record({run:id,stage:id,attempt:id,invocation:positive});
 const invocation = record({charge:one('work','continuation','technical','correction','command'),address:value =>
-  record({kind:one('stage'),run:id,stage:id,attempt:id,invocation:positive})(value) || record({kind:one('setup','final'),run:id})(value)},
-  {branch:record({batch:id,number:positive})});
+  record({kind:one('stage'),run:id,stage:id,attempt:id,invocation:positive})(value) || record({kind:one('setup','final'),run:id})(value)});
 const activity = record({invocation,source:one('author','gate','command'),stage:nullable(id),state:one('current','ended'),lastEventAt:nullable(timestamp),
   lastTool:nullable(text),summary:nullable(text),toolRunning:bool,observation:one('observing','progress','quiet','unknown')},
   {command:id,notice:record({cursor:positive,message:one('no observed progress for 10 min')})});
 const v4Optional = {acceptedRound:positive,activity:array(activity),guidance:array(record({guide:id,state:one('pending','delivered')},{invocation:invocationAddress})),checkpoints:record({count:natural,latestAt:nullable(timestamp)}),title:text,heldBytes:natural,heldSpacePending:one(true),retainedPaths:record({run:path,project:path,work:path,pin:path}),briefDigest:hash,sourceProject:text,preparationReason:text};
-const statusOptional = {...v4Optional,rounds:array(record({round:natural,branch:natural,score:nullable(number),outcome:text})),
+const statusOptional = {...v4Optional,delivery:one('passed','check_not_passed','unverified','review_findings'),authorResult:id,
   advisoryFindings:array(record({text,criterionIds:array(text)})),startedAt:timestamp,lastActivityAt:timestamp,endedAt:timestamp,stages:array(withCarried(stageFields,stageOptional,stageCarried)),plan:record({revision:id,pending:record({stages:stageDefinitions},
   {observations:array(object)})}),journalStatus:one('preparing','refused','pending','running','parked','complete','accepted_blocked','incomplete','failed','escalated','cancelled'),commandActivity:array(record({command:id,stage:nullable(id),state:one('observing','progress','quiet','unknown')},
   {notice:record({cursor:value => natural(value) && value > 0,message:one('no observed progress for 10 min')})})),unconfinedCommands:array(id),reclaimed:record({at:timestamp,delivery:path}),
@@ -310,4 +309,9 @@ export const wakeIdentity = status => [statusLabel(status), status.statusSince, 
 
 /** The advisory findings to check before accepting, as plain lines; empty when there are none. One wording for the CLI-adjacent readers, the monitor and the end-of-run message.
  * @param {RunStatusFile} status @returns {string[]} */
-export const advisoryLines = status => (status.advisoryFindings ?? []).map(item => `${item.text}${item.criterionIds.length ? ` (${item.criterionIds.join(', ')})` : ''}`);
+export const advisoryLines = status => [
+  ...(status.delivery === 'check_not_passed' ? ['The delivered tree did not pass the required commands.']
+    : status.delivery === 'unverified' ? ['Unverified: the brief declares no required command.'] : []),
+  ...(status.authorResult ? [`Result claimed by the author: ${status.authorResult}`] : []),
+  ...(status.advisoryFindings ?? []).map(item => `${item.text}${item.criterionIds.length ? ` (${item.criterionIds.join(', ')})` : ''}`),
+];

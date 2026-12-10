@@ -6,22 +6,26 @@ For operators preparing, steering, verifying and preserving a run.
 ## Identities and lifecycle
 
 Setup admits a run and returns its `run` id; start launches that record. A run has a pinned
-runtime, admitted brief, graph, attempts, command receipts and independent reviews. Use that id for all controls.
+runtime, admitted brief, rounds, attempts and command receipts. Use that id for all controls.
 
 | Status | Meaning |
 |---|---|
 | `preparing`, `refused` | Setup in progress or setup refused; inspect the preparation reason |
 | `pending`, `running` | Admitted but unstarted, or executing work |
 | `parked` | Retained work waiting for explicit continuation or recovery |
-| `complete` | Completed accepted delivery |
-| `accepted_blocked` | Independent gate accepted a brief-permitted blocked result |
-| `incomplete` | Required commands or output preservation did not establish completion |
-| `failed` | Irreparable gate, or frozen-input isolation failure that could not be restored |
+| `complete` | Delivered a tree that passed the check, or an unverified one when the brief has no required command |
+| `accepted_blocked` | Recorded by earlier releases only |
+| `incomplete` | The delivered tree did not pass the check, or output preservation did not establish completion |
+| `failed` | Frozen-input isolation failure that could not be restored |
 | `cancelled` | Explicit terminal cancellation |
 
 Unresolved recovery ownership shows as `parked` with `stopReason: recovery_unknown`; this engine never writes the status `escalated`, though readers accept it. Public status can also show `interrupted` and `unknown`, which are availability overlays, not journal states.
 
-Inspect `stopReason`, `attention`, gate evidence and deliverables together. A lifecycle
+An ended run also records [`delivery`](brief-contract.md#rounds-and-delivery), which says what is known about the delivered
+tree. A run parked with `stopReason: attempt_failed` failed its check and has no `runDurationMs`: its detail shows the
+failing output; `flowcrew resume` runs another round from that tree and `flowcrew land` delivers it as it is.
+
+Inspect `delivery`, `stopReason`, `attention`, command evidence and deliverables together. A lifecycle
 label does not prove a scientific conclusion or human acceptance. Do not edit an active
 run's workspace concurrently; unrelated edits cannot be attributed to its author.
 
@@ -76,8 +80,8 @@ running under the same account from changing source, records, runtime pins or cr
 Frozen-input hashes and snapshots detect changes at observation boundaries, retain
 evidence, restore eligible in-copy content and quarantine unproven or external changes.
 External frozen inputs are not automatically rolled back. Changes made and restored
-between observations can go undetected. Gate (review) invocations are independent and
-receive no guidance. A gate invocation never delivers bytes: settlement restores the reviewed project and declared exact outputs, retaining its observed writes as evidence. Its tools still have host rights, and out-of-project changes are not comprehensively audited.
+between observations can go undetected. Review invocations are independent and
+receive no guidance. A review invocation never delivers bytes: settlement restores the reviewed project and declared exact outputs, retaining its observed writes as evidence. Its tools still have host rights, and out-of-project changes are not comprehensively audited.
 A same-account journal is not a tamper-proof security boundary.
 
 On Linux with a systemd user manager, author invocations and engine commands use a
@@ -131,7 +135,7 @@ flowcrew resume <run-id>
 
 Session binding and wake limits are documented in [session push](session-push.md).
 
-Accepted text guidance is queued in commit order for the next eligible work, repair or author continuation invocation. Independent reviewers never receive it. Receipt consumption determines pending or delivered; delivery does not prove compliance.
+Accepted text guidance is queued in commit order for the next author invocation; a pending guide starts one more round even after a passing check. Reviewers never receive it. Receipt consumption determines pending or delivered; delivery does not prove compliance.
 
 Both provider adapters emit tool-start, tool-end, message and turn-end activity while
 the provider is running. Summaries are at most 200 characters and omit potentially
@@ -164,15 +168,15 @@ for the wire fields. Old files without these fields remain readable; missing fac
 
 Use the [monitor command](cli.md#read-and-steer) to open the read-only dashboard.
 
-When the review that accepted a run lists advisory findings, status, the dashboard and the end-of-run message show them as one
-"To check before accepting" list, each with the criteria it names. Findings from earlier reviews that the final review did not
-repeat are not shown, and a run with none shows no list.
+When an ended run has something to check before accepting, status, the dashboard and the end-of-run message show one
+"To check before accepting" list: a delivery that did not pass or was not verified, the author's result claim, and what a
+declared review reported. A run with none shows no list.
 
 The header counts **Needs you**, **Running** and **Ended · 24h**. It shows one time track per run, a current-stage
 position, owning-session notification binding and collapsed evidence. An ended run that has
 not been landed also shows the space it holds, and the header adds a **held, not landed**
 total over those runs (see [held space](#held-space-of-ended-runs)). Expand details
-for tries, review results, saved checkpoints and the reason a run stopped. It only serves GET;
+for tries, check and review results, saved checkpoints and the reason a run stopped. It only serves GET;
 act in the Claude Code or Codex session owning the run. Its single existing poll updates
 published facts while retaining details and theme. It shares the hook and publisher's
 read-only controller observation and single run/stage availability derivation; it never
@@ -187,12 +191,12 @@ After a controller dies, use `flowcrew status <run-id>` and then
 captured streams and marks interrupted accounting `closed-unmeasured`. That state
 means the command may have changed the project or external systems; it is never a
 successful command receipt. The interrupted request is spent and is never dispatched
-again. Continuation starts from the retained safe base, lets the author inspect and
-repair, and still requires independent review and current measured verification.
+again. Continuation starts from the retained tree, and a pass still requires a current
+run of every required command.
 
 Inspect the retained streams and actual effects before resuming. Text guidance can
 explain what to repair. To change workflow structure, prepare a new run with retained
-outputs declared as inputs. A later stage can select a deliberate new verification request.
+outputs declared as inputs. A later check runs each required command as a new request.
 Resume consumes the stop it ended;
 it preserves the old uncertain result without immediately re-deciding that ending.
 The old reservation and unknown result remain in history; they do not become
@@ -217,10 +221,10 @@ records dead-activation bookkeeping and is discharged by reconcile.
 Parked work resumes as a continuation segment. Terminal and cancelled work refuse guide
 and resume; use retained evidence in a new brief when another run is needed. Unknown ownership/effects require inspection, never blind retry.
 
-C2 parks after three consecutive gate rejections, counting the one that last set the best
-pass count (so two rejections after the best that fail to beat it), or after four failures
-without an intervening completion, retaining work. Provider context exhaustion is a provider outcome; provider-internal loops need operator
-cancellation. There is no general iteration or stage deadline; a command may declare its own `durationMs`.
+No counter of failures or rejections stops a run. With `runDurationMs`, failed checks start new rounds until the time
+ends; without it, each failed check parks the run for you. A provider failure or an author session that cannot be proven
+closed parks it too. Provider context exhaustion is a provider outcome; provider-internal loops need operator
+cancellation. A command may declare its own `durationMs`.
 
 ## Runtime pin and restart
 
@@ -267,11 +271,13 @@ output-artifact references observed; empty once reclaimed) and `delivery` (prese
 reclaimed), and `acceptedUnmet` (acceptance recorded or recovered during publication;
 empty on a cleanup-only repeat); a refusal prints `kind` and `detail` instead. A run that
 has not ended (`pending`, `running` or `parked`, including one shown as interrupted) is
-refused: run `flowcrew cancel <run-id>` first, then land it. Every ended run can retain its
+refused: run `flowcrew cancel <run-id>` first, then land it. The exception is a run parked on a failed check: land ends it
+as `incomplete` and delivers its current tree with `delivery: check_not_passed`. The printed report names the delivery
+label as `verification`. Every ended run can retain its
 current declared outputs, including cancelled and failed work. No execution pin or safe
-checkpoint is needed. The receipt says **Reviewed accepted delivery** when its
-artifact identities match the accepted delivery, or **Unreviewed retained observation**
-otherwise. Capture records bytes; the accepted delivery record determines that label.
+checkpoint is needed. The receipt says **Accepted delivery** when its
+artifact identities match the delivery of a `complete` run, or **Retained observation, not an accepted delivery**
+otherwise. Capture records bytes; the recorded delivery determines that label.
 Retention never accepts a delivery, resumes a cancelled run, restores frozen inputs or
 overwrites current work with a checkpoint. Output disposition checks remain publication
 obligations; an output the run never produced is recorded as absent (`absent: true` in
@@ -286,12 +292,11 @@ flowcrew land <run-id> --accept-unmet 'C3=Accept plateau at 0.842'
 ```
 
 Repeat `--accept-unmet` for more criteria. Land checks each id against the frozen brief
-and refuses unknown ids or criteria passed by the latest gate as invalid (exit 2), before
-preserving or deleting anything. It copies the latest gate's criterion status and evidence
-verbatim, or records status `not_assessed` and evidence `not assessed` if no gate judged it,
-alongside the human's reason and the recording time. The record belongs to the delivery;
-the run stays cancelled, failed or otherwise ended as before, with its gate verdict intact.
-It does not relabel the output receipt as reviewed.
+and refuses unknown ids as invalid (exit 2), before preserving or deleting anything. It records status
+`not_assessed` and evidence `not assessed`, alongside the human's reason and the recording time. For a run
+of an earlier release that has a gate verdict, it copies that verdict's criterion status and evidence
+verbatim and refuses criteria it passed. The record belongs to the delivery; the run stays cancelled,
+failed or otherwise ended as before. It does not relabel the output receipt.
 
 Land requires invocation owners retired under their recorded closure
 guarantee and settled claim obligations. Cgroup closure proves recursive descendant
@@ -332,11 +337,11 @@ always present; a never-admitted preparation has no workload outputs:
 deliveries/<run-id>/
   project/<path>   # relative declared outputs
   external/<n>    # absolute declared outputs
-  manifest.json   # outputs and acceptedUnmet (human acceptance records)
+  manifest.json   # delivery label, outputs and acceptedUnmet (human acceptance records)
   changes.patch   # Selected Git-representable project changes against the setup base
 ```
 
-In `manifest.json`, `outputs` lists each declared `path`, `archive` slot and retained artifact `ref`.
+In `manifest.json`, `delivery` is the [delivery label](brief-contract.md#rounds-and-delivery) of a run that checked a round, and `outputs` lists each declared `path`, `archive` slot and retained artifact `ref`.
 An entry with `absent: true` had no bytes to archive. Land preserves that fact for both project and absolute outputs.
 `acceptedUnmet` records the criterion, status, evidence, reason and time of each human acceptance.
 The complete manifest is published with the archive before reclaim. Once a delivery

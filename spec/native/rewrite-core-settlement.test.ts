@@ -35,22 +35,25 @@ it.each(['stale address', 'missing invocation', 'wrong answer bytes'])('retains 
   if (fault === 'wrong answer bytes')
     expect(p.attempts[0].ending).toBe('invalid_answer');
 });
-it('refuses a second settlement without changing the committed completion or C2 state', async () => {
+it('refuses a second settlement without changing the committed attempt and checkpoint', async () => {
   const receipt = await returnedReceipt();
   get(await settle(await f.projection(), receipt, f.execution, f.scope));
   const before = await f.projection();
-  expect(before.stageStates.find(s => s.stage === 'work')?.completed).toBe(true);
+  // The author stage is not complete until its check.
+  expect(before.attempts).toHaveLength(1);
+  expect(before.checkpoints).toHaveLength(1);
+  expect(before.stageStates.find(s => s.stage === 'work')?.state).toBe('running');
   expect(await settle(before, receipt, f.execution, f.scope)).toMatchObject({ok:false,kind:'conflict'});
   expect(await f.projection()).toEqual(before);
 });
 it.each(['evidence digest', 'content generation'] as const)('retains the closed raw receipt when %s changes before settlement', async fault => {
-    const projection = await f.projection(), next = get(decideNext(projection));
+    const projection = await f.projection(), next = get(decideNext(projection, null));
     if (next.kind !== 'stage') throw Error('Expected work frontier');
     const address = { run: 'Run', stage: 'work', attempt: 'Changed', invocation: 1 };
     const invocation = { charge: 'work' as const, address: { kind: 'stage' as const, ...address } };
     await f.append(f.execution, [{ type: 'invocation_reserved', invocation }]);
     let receipt = get(await workflowFixture(f).ports.attempt({ address, invocation, stage: next.stage,
-      role: f.configuration.roles[0], brief: f.brief, plan: projection.plan, evidence: [], context: next.context }));
+      role: f.configuration.roles[0], brief: f.brief, plan: projection.plan, context: next.context }));
     if (fault === 'evidence digest') receipt = { ...receipt, evidence: [{ ...f.ref, sha256: '0'.repeat(64) }] };
     else await writeFile(join(f.project, 'delivery'), 'Concurrent replacement after the closed author');
     const result = await settle(await f.projection(), receipt, f.execution, f.scope);
@@ -59,5 +62,5 @@ it.each(['evidence digest', 'content generation'] as const)('retains the closed 
     expect(after.received).toEqual([receipt]);
     expect(after.attempts).toHaveLength(1);
     expect(after.checkpoints).toEqual([]);
-    expect(after.stageStates.find(stage => stage.stage === 'work')?.completed).toBe(false);
+    expect(after.stageStates.find(stage => stage.stage === 'work')?.state).not.toBe('settled');
 });

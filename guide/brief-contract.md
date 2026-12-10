@@ -11,20 +11,74 @@ deletes raw evidence. Keep the saved brief if it must outlive the run.
 ```yaml
 ---
 criteria:
-  - {id: correct, text: Deliver independently reviewed work.}
+  - {id: correct, text: Retries are bounded and the tests cover the bound.}
 inputs: []
 outputs: []
-commands: []
+commands:
+  - {id: test, argv: [npm, test], env: {}, inputs: [], required: true}
 results: []
-allowBlocked: false
 ---
 Describe the goal, evidence, real constraints and what the report must show.
 ```
 
-All six fields are required. An optional `title` string names the run; otherwise the body’s first `# ` heading is used, or no title. Criteria must be nonempty; the other arrays may be empty.
-New runs use a fixed work → gate → repair graph. Before review, the engine establishes passing evidence for required commands. For upgrade compatibility, see [runtime pin and restart](operations.md#runtime-pin-and-restart).
+All five fields are required. An optional `title` string names the run; otherwise the body’s first `# ` heading is used, or no title. Criteria must be nonempty; the other arrays may be empty.
+The optional fields `runDurationMs` and `review` shape [the rounds](#rounds-and-delivery). For upgrade compatibility, see [runtime pin and restart](operations.md#runtime-pin-and-restart).
 Unrelated unknown fields, duplicate YAML keys and duplicate IDs within a collection are refused.
 IDs start with an ASCII letter and then contain letters, digits, `_` or `-`.
+
+## Rounds and delivery
+
+A run is a sequence of rounds. Each round is a fresh author session followed by **the check**: the engine runs every
+required command on the tree that session left. The check passes only when each command exits 0. No model takes part
+in that decision.
+
+An author session receives the brief's text, criteria and declarations; the remaining time when the brief has
+`runDurationMs`; the working copy; and, only when the round before it failed, that check's results as log files or the
+review's reproducible failure. It resumes no earlier session and receives no other history. Queued
+[operator guidance](operations.md#inspect-guide-and-stop) is added to it.
+
+| Brief | When the check passes | When the check fails |
+|---|---|---|
+| `runDurationMs` declared | Deliver, or [keep improving](#keep-improving) | Another round while time remains. At the limit, deliver the last tree that passed, otherwise the current tree |
+| No `runDurationMs` | Deliver | The run parks with the check output. `flowcrew resume` runs another round; `flowcrew land` delivers the current tree |
+| No required command | Delivery happens when the author stops | Not applicable |
+
+There is no failure counter and no tree is discarded. Status and the run record add a `delivery` field to an ended run:
+
+| `delivery` | What is known about the delivered tree |
+|---|---|
+| `passed` | Every required command exited 0 on it |
+| `check_not_passed` | No round passed; it is the current tree |
+| `unverified` | The brief declares no required command |
+| `review_findings` | The declared review left findings on this tree, or ended without a usable answer |
+
+**A check that already passes before the work lets the loop deliver after one round, whatever that round did.** Declare
+a check that tests the outcome: one that fails on the starting tree and passes only when the goal is met.
+
+`runDurationMs` is an optional positive integer. The clock starts with the first author session. An author or review
+session still running at the limit is stopped and the tree it left is used. Commands are not stopped, so the check that
+follows the last round can finish after the limit.
+
+### Keep improving
+
+Set `continue: true` on a result to ask for another round when an author claims it and the check passes. Rounds go on
+while time remains, and the delivery is the last tree that passed the check. The engine compares no scores: a round that
+must not make things worse needs a required command that fails when it does. The next author starts from the current
+tree and receives no earlier report. A failing round is handled as in the table above. Without `runDurationMs`, rounds
+continue for as long as the author keeps claiming such a result.
+
+### Review
+
+`review: true` asks for one model review. It is off by default. The review runs once, when a passing or unverified tree
+is about to be delivered, inside the run's time. It reports findings, each with a reason and, when the reviewer
+reproduced the failure, the command and its output. It never decides pass or fail.
+
+A reproducible failure with time remaining starts one more round with it as input; that round is checked and the review
+does not run again. A tree that round changes and that passes is labelled by its check, with the findings still listed
+and marked as not re-checked; unchanged bytes keep the flag. Otherwise the tree is delivered with the findings attached
+and `delivery: review_findings`. A review
+that times out or gives an invalid answer delivers the tree with the same flag. A run that keeps improving until its time
+limit leaves the review no time, and is flagged too.
 
 ## Inputs outputs and validation
 
@@ -33,9 +87,8 @@ IDs start with an ASCII letter and then contain letters, digits, `_` or `-`.
 | `criteria` | `{id, text}` outcome obligations with nonempty text |
 | `inputs` | `{id, path, kind, frozen, sha256?}`; kind is `file` or `directory`; frozen is a required boolean |
 | `outputs` | `{path, kind, existing}`; existing is `create`, `update`, `append` or `replace` |
-| `commands` | `{id, argv, env, inputs, required, durationMs?, dependsOn?, score?}`; inputs are declared input IDs |
-| `results` | `{id, text, continue?}` finite allowed result labels with nonempty text and an optional Boolean |
-| `allowBlocked` | Whether a gate may accept a blocked outcome |
+| `commands` | `{id, argv, env, inputs, required, durationMs?, dependsOn?}`; inputs are declared input IDs |
+| `results` | `{id, text, continue?}` finite result labels with nonempty text and an optional Boolean |
 
 Input and output paths must each be unique. Paths are literal relative or absolute
 paths, with nonempty components; dot/dot-dot, backslash and control characters are refused.
@@ -66,7 +119,7 @@ a declared `env.PATH` overrides it. No per-brief absolute PATH is needed.
 FlowCrew supplies no HOME by default; the project's `npm test` decides HOME when needed.
 A declared TMPDIR is used unchanged; when absent it defaults to the scratch directory of that execution. What setup
 checks and does not establish: [preparation](operations.md#preparation-and-command-evidence).
-Required command/output obligations constrain delivery even when a model approves it. There
+Required commands are the check; declared outputs must also be preserved for a run to end `complete`. There
 is no separate brief `validation` block.
 
 The retired keys `commands[].unconfined` and `bounds` are accepted and ignored; omit them.
@@ -75,7 +128,9 @@ Setup prints an advisory on stderr. Runtime retired keys are listed in
 rights, with no interactive approval prompt. Run limits are in
 [operations](operations.md#inspect-guide-and-stop).
 
-The engine requires applicable exit-zero evidence for every required command before delivery, reusing eligible passing receipts under the rules below. Commands may produce delivered bytes. See [preservation](operations.md#preserve-and-reclaim) for selection of those bytes.
+The check runs each required command again after every round; an earlier passing result is never carried forward.
+Commands that are not required are shown to the author and not run by the engine. Commands may produce delivered bytes.
+See [preservation](operations.md#preserve-and-reclaim) for selection of those bytes.
 
 An optional `dependsOn: string[]` declares every project path the command result depends
 on, for example `dependsOn: [src/, tests/check.mjs, package.json]`. A file names itself;
@@ -90,79 +145,22 @@ command dependencies, including their directory contents. Ordinary directories a
 of selected entries. Declare an empty directory to retain it. Restore leaves other ignored files and
 the root Git repository in place.
 
-With `dependsOn`, an earlier passing result for the same command may be reused when Git
-finds no change under those paths since it ran. A later failed, unfinished or interrupted
-run, a restore, a changed hash of a declared command input, or an unavailable diff requires
-a rerun. Without `dependsOn`, any author change requires a rerun.
-
-Do not declare `dependsOn` when the result depends on hardware, network, time or
-anything outside the checkpoint tree. Omitting it makes any author change invalidate
-evidence; with no author change since the result it still counts. The engine does not
-observe whether external conditions stayed fixed. An incomplete dependency list can retain a
-result whose real inputs changed; listing every dependency is the brief author's
-responsibility.
+`dependsOn` only widens what checkpoints record. Earlier releases also used it to reuse a passing result while those
+paths were unchanged; the field still parses and is validated, and no result is reused.
 
 A command that creates effects outside the process tree (scheduled tasks, services,
 containers) must clean them up on every exit path, including failure and cancellation.
 
-Result IDs are opaque labels. Set `allowBlocked` explicitly; a missing capability is evidence for review. The [answer protocol](agent-protocol.md#answers-and-gate-verdicts) owns result selection and accepting verdicts.
+Result IDs are opaque labels. The author claims one in its final answer; status and the dashboard show it as the
+author's claim, and the engine verifies nothing about it. See [keep improving](#keep-improving) for `continue`.
 
-With per-round review, set `continue: true` on a result that should start another work round after acceptance.
-The next author starts from the accepted tree and receives the earlier accepted reports and required-command receipts.
-Accepting a result without `continue: true` finishes the run. If a later round is cancelled or stopped, the last
-accepted tree is retained and `flowcrew status` shows its `acceptedRound`.
-
-### Round budgets and branches
-
-`roundDurationMs`, `runDurationMs`, and `branches` are optional positive integers.
-`roundDurationMs` caps each author invocation. At the time box the engine stops the author and measures
-the tree it left. With per-round review, `runDurationMs` starts with the first work round, caps each author's
-remaining time, and retains the last accepted round. Commands and review can finish after that limit.
-
-`branches` defaults to one. With several branches, each author works in a private copy of the accepted
-tree, so declared outputs must be project-relative. The engine runs required commands on each candidate
-in turn after all authors stop. One required command can declare `score: {direction: max}` or
-`score: {direction: min}`. Its last non-empty stdout line must be a finite number.
-
-Passing candidates with scores rank first. Candidates with passing commands and no readable score follow,
-then candidates with failed required commands. Ties go to the lowest branch number.
-With per-round review the gate reviews the first candidate. A repairable rejection sends that tree to the repair author
-and back through commands and review. An irreparable rejection ends the run. Other candidates stay in the
-history, which appears in status and in the next author's input with their reports.
-
-When a brief declares `runDurationMs` and a required `score`, the budget starts with one measurement of the
-required commands on the starting tree. If they all pass, its score is the baseline to beat. Each author gets
-the smaller of `roundDurationMs` and the remaining time after reserving `branches` times the longest evaluation
-wall time so far, including the baseline. A round starts only if that box is positive. A measurement that takes
-longer than the previous maximum can run past `runDurationMs`.
-
-The highest-ranked candidate becomes the next round's starting tree if all required commands pass and its score
-strictly improves on the incumbent in the declared direction. A passing candidate with a readable score can set
-the incumbent when the baseline failed. The budget determines when these rounds end. At the end of `runDurationMs`,
-one gate reviews the best accepted round with the round table and receipts. Budget for this review after
-`runDurationMs`. Acceptance delivers that round as `complete` or `accepted_blocked`. Rejection records the findings
-and delivers the starting tree as `failed`.
-If no round qualified, the run delivers the starting tree with `cancelled` and `run_limit` and skips review.
-The starting tree is also the fallback on cancellation or a terminal failure before publication.
-
-```yaml
-runDurationMs: 3600000
-roundDurationMs: 600000
-branches: 2
-commands:
-  - id: evaluate
-    argv: [node, evaluate.mjs]
-    env: {}
-    inputs: []
-    required: true
-    score: {direction: max}
-```
+`allowBlocked`, required by earlier releases, is still accepted and has no effect: no model verdict accepts or blocks a run.
 
 ### Required commands that already fail on the base
 
-Required commands must pass for reviewed delivery. A non-zero exit blocks publication as `command_nonzero`;
-an unfinished or not-started command also cannot satisfy a required command. There is no
-second run on a base copy and no automatic pre-existing waiver.
+A non-zero exit fails the check, and a run that ends that way is `incomplete` with `command_nonzero`; an unfinished or
+not-started command also fails it. There is no second run on a base copy and no automatic pre-existing waiver, so a
+required command that fails for a reason the author cannot change keeps every round failing.
 
 Historical receipts that carry a base result remain readable and display their recorded
 `pre-existing` or `introduced` basis. That historical classification does not waive a non-zero
@@ -170,7 +168,7 @@ required command in the current runtime.
 
 ## Authoring and verification principles
 
-State the outcome and the evidence that would establish it; let the author choose its approach within the fixed workflow. Keep the brief self-contained: goal, original evidence locations, real constraints, observable criteria, required products and report. Name an
+State the outcome and the evidence that would establish it; let the author choose its approach. Keep the brief self-contained: goal, original evidence locations, real constraints, observable criteria, required products and report. Name an
 exact path or API only when it is a requirement; label every other mechanism as an
 example. Say where the evidence has gaps. A figure, list, conclusion or preferred answer
 the operator supplies is a cross-check, not a premise or a criterion: say what it depends
@@ -180,15 +178,12 @@ report, and say whether the method was adjusted to match an expectation.
 - **Freeze what must not change.** Choose the supplied evaluators and original evidence to
   declare `frozen: true` (field rules: [inputs and validation](#inputs-outputs-and-validation)).
 - **Validate completely.** Declare the project's complete configured validation as
-  `required: true` commands; the [command rules](#inputs-outputs-and-validation) say what to
-  report and when.
-- **Spend expensive checks once, at the end.** Declare an expensive or
-  environment-dependent command `required: true` and let the author use cheap
-  checks. State where it runs and the smallest sample a work stage uses after a change.
-  When its result depends on the environment, say how fresh evidence is obtained if nothing
-  changed (reuse rules: `dependsOn` in [inputs and validation](#inputs-outputs-and-validation)).
-  Run every check at the cheapest fidelity that still tests the claim; add real time,
-  devices or data only where the claim depends on them.
+  `required: true` commands: they alone decide whether the work passes.
+- **Test the outcome.** Include a command that fails before the work and passes only when the
+  goal is met; see [rounds and delivery](#rounds-and-delivery).
+- **Keep the check affordable.** Every required command runs after every round. Say which cheap
+  checks the author uses while working, run each check at the cheapest fidelity that still tests
+  the claim, and add real time, devices or data only where the claim depends on them.
 - **Reuse before replacing.** Adopt an existing approach, evaluator or tool and verify it.
   Compare candidates or build a new instrument only when that choice is the question, and
   then say why the existing one does not serve.
@@ -203,13 +198,14 @@ These checklists are examples for tasks whose acceptance calls for them.
 
 - **Judge a match to a reference by paired evidence.** When acceptance is that the product
   matches an approved reference, freeze the reference as an input, exercise the real
-  product in its real environment with the reference's content, and have a reviewer list
-  every difference rather than relying on a threshold or property check. Each claimed
+  product in its real environment with the reference's content, and have the report (and a
+  declared [review](#review)) list every difference rather than relying on a threshold or
+  property check. Each claimed
   difference needs side-by-side captures of both at the same position and size, quoted; a
   description of the whole artifact only says where to look.
 - **Decide what happens to existing behaviour.** Where the work replaces, removes or could
   break behaviour that users or tests rely on, state what stays and what changes;
-  otherwise the stage that speaks last decides. For a behaviour-preserving rewrite, also
+  otherwise whichever session worked last decides. For a behaviour-preserving rewrite, also
   freeze an inventory of the old contracts and decide each one, and ask for: what
   production runs and what was removed, parity between base and final on identical
   recorded inputs with a check shown to fail on an injected change, size before and after,
@@ -221,10 +217,9 @@ These checklists are examples for tasks whose acceptance calls for them.
 
 ## Research briefs
 
-For time-budgeted optimisation, set `runDurationMs` and `roundDurationMs` so several measured rounds
-can fit the budget. A time-budgeted research brief without a `score` should mark every result `continue: true`
-so the run budget governs when work ends. To explore several directions per round, set `branches`.
-See [round budgets and branches](#round-budgets-and-branches).
+For time-budgeted optimisation, set `runDurationMs` and mark every improving result `continue: true`, so the run budget
+governs when work ends. Delivery is the last tree that passed the check, so the check itself must reject a candidate that
+is not better than the one it replaces; see [keep improving](#keep-improving).
 
 A research brief uses the ordinary fields:
 
@@ -237,7 +232,9 @@ A research brief uses the ordinary fields:
 - **`criteria` say what counts**: the measured baseline, the candidate measurement and the
   evaluator receipt, reproduced at the same scale against an unchanged incumbent or
   constant control, and the evidence that separates a supported ceiling from success.
-- **`results` name every honest ending**, including negative ones such as `no_improvement`, so a run that finds nothing better can finish accepted with evidence. A blocked result must still meet every criterion and all required command and output obligations; `allowBlocked` permits `accepted_blocked` without waiving them. An unavailable required evaluator leaves an incomplete attempt to resolve or cancel.
+- **`results` name every honest ending**, including negative ones such as `no_improvement`. The label is the author's
+  claim, so the check decides what a negative ending delivers: a check that requires a gain leaves it
+  `check_not_passed`, with the report as evidence. An unavailable required evaluator fails the check.
 
 Frozen data the run can read is not sealed: freezing detects changes to the measurement,
 but the run can still tune against it, and the best of many candidates looks good on the

@@ -14,6 +14,8 @@ import { readProjection } from '../records/state.js';
 import { validateRecordLayout } from '../records/content.js';
 import { rawEvidence, reclaimTargets } from '../records/held.js';
 import { retainOutputs, type AcceptedUnmetCriterion } from '../records/content.js';
+import { checkFailure } from '../core/decisions.js';
+import { checkReceipts, type Delivery } from '../contract/delivery.js';
 import type { Ref, Result } from '../contract/brief.js';
 import { type OutputReceipt, type RunLocation } from '../contract/runtime.js';
 import type { ProcessPortsFactory, RunContext } from '../host/process.js';
@@ -26,13 +28,15 @@ export interface LandReport {
   readonly executionBoundary: string;
   readonly evidence: readonly Ref[];
   readonly delivery?: string;
+  /** What the delivered tree is known to be; `delivery` is where it is. */
+  readonly verification?: Delivery;
   readonly acceptedUnmet: readonly AcceptedUnmetCriterion[];
 }
 
 export interface UnmetAcceptance { readonly criterionId: string; readonly reason: string }
 
 /** The only landing operation: preserve declared outputs and every project change, then reclaim the run's bytes. A run must be terminal, closed
- * and held under its epochs; a preservation failure deletes nothing. */
+ * and held under its epochs; a run parked on a failed check is ended here, delivering its current tree. A preservation failure deletes nothing. */
 export async function land(location: RunLocation, processFactory: ProcessPortsFactory,
   unitContext: RunContext, acceptUnmet: readonly UnmetAcceptance[] = []): Promise<Result<LandReport>> {
   if (!idSchema.safeParse(location.run).success) return refuse('invalid', 'Invalid land request');
@@ -51,7 +55,17 @@ export async function land(location: RunLocation, processFactory: ProcessPortsFa
     let projection = refreshed.value;
     for (const entry of requested.value) if (!projection.brief.declaration.criteria.some(criterion => criterion.id === entry.criterionId))
       return refuse('invalid', 'Unknown frozen criterion: ' + entry.criterionId);
-    // A terminal controller can still flush gate receipts. Judge acceptance before reconciliation preserves/deletes bytes.
+    const round = projection.rounds?.at(-1);
+    if (projection.status === 'parked' && projection.conclusion?.reason === 'attempt_failed' && round?.check === 'failed') {
+      const exited = await waitForControllerExit(unit, unitContext); if (!exited.ok) return exited;
+      const failure = await checkFailure(journal, projection, checkReceipts(projection.reservations, round.address), round.detail);
+      const concluded = await appendEvents(writer, projection.cursor, [{ type: 'lifecycle', conclusion: { status: 'incomplete',
+        reason: failure.reason, detail: `Landed after a failed check. Delivery is the current tree.\n${failure.detail}` } }]);
+      if (!concluded.ok) return concluded;
+      const ended = await readProjection(journal); if (!ended.ok) return ended;
+      projection = ended.value;
+    }
+    // A terminal controller can still flush review receipts. Judge acceptance before reconciliation preserves/deletes bytes.
     if (requested.value.length && !projection.delivery && isFinal(projection.status)) {
       const exited = await waitForControllerExit(unit, unitContext); if (!exited.ok) return exited;
       const settled = await readProjection(journal); if (!settled.ok) return settled;
@@ -94,7 +108,7 @@ export async function land(location: RunLocation, processFactory: ProcessPortsFa
     if (projection.delivery) {
       const deleted = await cleanup(); if (!deleted.ok) return deleted;
       return { ok: true, value: { location, state: 'reclaimed', executionBoundary, outputs: projection.outputs.at(-1)!,
-        evidence: [], delivery: projection.delivery.delivery, acceptedUnmet } };
+        evidence: [], delivery: projection.delivery.delivery, ...verification(projection), acceptedUnmet } };
     }
     const layout = await validateRecordLayout({
       location, project: projection.launch.project,
@@ -120,7 +134,8 @@ export async function land(location: RunLocation, processFactory: ProcessPortsFa
       const delivery = join(resolve(location.storeRoot), 'deliveries', location.run);
       // The archive holds declared outputs; the patch carries the whole project against setup's base.
       const archived = await recordOperation<readonly AcceptedUnmetCriterion[]>(journal, 'gc', { module: new URL('../records/content.js', import.meta.url).href,
-        method: 'materializeDelivery', args: [journal, outputs.value.artifacts, delivery, projection.launch.setup.tree, entries] });
+        method: 'materializeDelivery', args: [journal, outputs.value.artifacts, delivery, projection.launch.setup.tree, entries,
+          projection.conclusion?.delivery] });
       if (!archived.ok) return archived;
       acceptedUnmet = archived.value;
       const recorded = await appendEvents(writer, null, [{ type: 'delivery_preserved',
@@ -130,10 +145,12 @@ export async function land(location: RunLocation, processFactory: ProcessPortsFa
       const deleted = await cleanup(); if (!deleted.ok) return deleted;
       state = 'reclaimed'; reclaimed = true;
     }
-    return { ok: true, value: { location, state, executionBoundary, outputs: latest.value.outputs.at(-1)!, acceptedUnmet, evidence: reclaimed ? [] : [...observed.value.evidence, ...outputs.value.artifacts],
+    return { ok: true, value: { location, state, executionBoundary, outputs: latest.value.outputs.at(-1)!, ...verification(latest.value), acceptedUnmet, evidence: reclaimed ? [] : [...observed.value.evidence, ...outputs.value.artifacts],
       ...(reclaimed ? { delivery: join(resolve(location.storeRoot), 'deliveries', location.run) } : {}) } };
   });
 }
+const verification = (run: { readonly conclusion?: { readonly delivery?: Delivery } }) =>
+  run.conclusion?.delivery ? { verification: run.conclusion.delivery } : {};
 function refuse(kind: 'invalid' | 'conflict' | 'unavailable' | 'unknown', detail: string): Result<never> { return { ok: false, kind, detail }; }
 
 export async function reclaimTask(journal: import('../contract/runtime.js').Journal, path: string, pin: string,

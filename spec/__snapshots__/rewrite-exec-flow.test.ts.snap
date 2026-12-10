@@ -1,6 +1,6 @@
 // Vitest Snapshot v1, https://vitest.dev/guide/snapshot.html
 
-exports[`input composition > keeps the main-branch gate message for an ordinary brief 1`] = `
+exports[`input composition > composes the gate message for an ordinary brief 1`] = `
 "Exact body with {placeholders}, Unicode: 中文
 
 
@@ -11,10 +11,6 @@ exports[`input composition > keeps the main-branch gate message for an ordinary 
 ## Declared commands
 
 - check (required): B=2 A=1 explicit-program "literal arg"
-
-## This stage
-
-current stage goal
 
 ## Working copy
 
@@ -40,7 +36,7 @@ git archive BASE | tar -x -C <fixture>/store/work/run/stages/stage/attempt/1/bas
 The copy has file bytes, executable bits and symlinks only; a path component named \`.git\` or starting \`.fcrw-\` appears as \`.fcrw-\` and the hex of its name."
 `;
 
-exports[`input composition > keeps the main-branch work message for an ordinary brief 1`] = `
+exports[`input composition > composes the work message for an ordinary brief 1`] = `
 "Exact body with {placeholders}, Unicode: 中文
 
 
@@ -51,10 +47,6 @@ exports[`input composition > keeps the main-branch work message for an ordinary 
 ## Declared commands
 
 - check (required): B=2 A=1 explicit-program "literal arg"
-
-## This stage
-
-current stage goal
 
 ## Working copy
 

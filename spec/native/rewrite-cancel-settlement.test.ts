@@ -45,7 +45,7 @@ it('cancel settles a closed activation before immediate land', async () => {
       intervals: (await f.projection()).intervals, delivery }) + '\n');
     expect(delivery).toMatchObject({ ok: true, value: { state: 'reclaimed' } });
     expect((await f.projection()).status).toBe('cancelled');
-    expect(delivery).toMatchObject({ok:true,value:{outputs:{detail:'Unreviewed retained observation'}}});
+    expect(delivery).toMatchObject({ok:true,value:{outputs:{detail:'Retained observation, not an accepted delivery'}}});
     if(delivery.ok) expect(get(await land(f.location,services.process,f.unitContext)).outputs.artifacts).toEqual(delivery.value.outputs.artifacts);
     const path=join(f.location.storeRoot,'deliveries','Run');
     expect(await readFile(join(path,'project','delivery','changed'),'utf8')).toBe('current author bytes');

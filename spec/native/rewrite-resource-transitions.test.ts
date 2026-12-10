@@ -80,7 +80,7 @@ it('unknown closure and failed capture hold the extent; closed capture releases 
     await writeFile(join(external,'result'),'B bytes');get(await release(b));
     vi.mocked(host.observeRun).mockResolvedValue({ok:true,value:observation});
     const delivery=get(await land(f.location,runServices(f).process,f.unitContext));
-    expect(delivery.outputs.detail).toBe('Unreviewed retained observation');
+    expect(delivery.outputs.detail).toBe('Retained observation, not an accepted delivery');
     expect(await readFile(join(delivery.delivery!,'external','1','result'),'utf8')).toBe('A bytes');
     expect(await readFile(join(external,'result'),'utf8')).toBe('B bytes');
     expect((await f.projection()).status).toBe('cancelled');

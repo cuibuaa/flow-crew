@@ -196,7 +196,7 @@ describe('approved read-only dashboard', () => {
     const s=dashboard();const {requester:_requester,...rest}=s;
     const value=bound?s:{...rest,notification:{...s.notification,session:'unbound' as const}};
     const d=dom(runCard(s.run,value,Date.now(),'key')),card=d.querySelector('article')!;
-    expect(card.querySelector('.r3 .status')!.textContent).toBe('Paused');
+    expect(card.querySelector('.r3 .status')!.textContent).toBe('Check failed');
     expect(card.querySelector('.goto')!.textContent).toBe(bound?'Claude Code · 3f2a…':'No session');
     expect(card.querySelector('.goto use')!.getAttribute('href')).toBe('#i-arrow');
     expect(card.querySelectorAll('.goto use')[1].getAttribute('href')).toBe(bound?'#i-bell':'#i-belloff');
@@ -236,7 +236,7 @@ describe('approved read-only dashboard', () => {
     const fresh=dom(runCard(base.run,{...base,checkpoints:{count:0,latestAt:null}},Date.now(),'key')).querySelector('.why')!.textContent;
     expect(fresh).toContain('No checkpoint saved yet.');expect(fresh).not.toContain('Work is safe');
     const old=dom(runCard(base.run,base,Date.now(),'key'));
-    expect(old.querySelector('.r3 .status')!.textContent).toBe('Paused');
+    expect(old.querySelector('.r3 .status')!.textContent).toBe('Check failed');
     expect(old.querySelector('.why')!.textContent).not.toContain('checkpoints saved');
     expect(old.querySelector('.meter .note')).toBeNull();
   });
@@ -319,7 +319,17 @@ describe('approved read-only dashboard', () => {
     const d=dom(states.map(state=>runCard(`run_${state}`,status(`run_${state}`,state),Date.now(),state)).join(''));
     expect(d.querySelectorAll('article')).toHaveLength(states.length);
     expect(d.querySelector('.bar,.under,time,.ubar,.ck')).toBeNull();
-    expect(d.querySelectorAll('.pips')).toHaveLength(states.length*2);
+    // No current engine counts tries towards an automatic pause; an earlier engine's counts are still shown.
+    expect(d.querySelectorAll('.pips')).toHaveLength(0);
+    const counted={...status('Counted','parked'),backstop:{...status('Counted','parked').backstop,failureSuffix:2}};
+    expect(dom(runCard('Counted',counted,Date.now(),'key')).querySelectorAll('.pips')).toHaveLength(2);
+  });
+  it('shows the delivery label of an ended run and why a failed check parked one',async()=>{
+    const done=dom(runCard('Done',{...status('Done','complete'),delivery:'review_findings'},Date.now(),'key'));
+    expect(done.querySelector('.why')!.textContent).toContain('Delivery: review_findings');
+    const parked=dom(runCard('Parked',status('Parked','parked'),Date.now(),'key'));
+    expect(parked.querySelector('.why')!.textContent).toContain('The check failed.');
+    expect(parked.querySelector('.why')!.textContent).not.toContain('Delivery:');
   });
   it('sums recorded track time and shows untimed outcomes without inventing duration or live stripes',async()=>{
     const s=dashboard('Partial','running');

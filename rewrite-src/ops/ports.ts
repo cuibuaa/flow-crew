@@ -1,5 +1,4 @@
 import { join, dirname } from 'node:path';
-import { setTimeout as delay } from 'node:timers/promises';
 import type { Journal, Writer, CommandActivity } from '../contract/runtime.js';
 import type { Result } from '../contract/brief.js';
 import { putEvidence, storeEvidence, recordOperation, appendEvents, readProjection,
@@ -12,7 +11,7 @@ import { runDeclaredCommand } from '../exec/command.js';
 import { createCodexAdapter } from '../exec/codex.js';
 import { createClaudeAdapter } from '../exec/claude.js';
 import type { TransportContext } from '../exec/transport.js';
-import { branchScope, type ContentScope } from '../records/content.js';
+import type { ContentScope } from '../records/content.js';
 import type { WorkflowPorts } from '../core/loop.js';
 import { publishRunStatus } from './status.js';
 
@@ -53,20 +52,16 @@ export function workflowPorts(scope: ContentScope, writer: Writer, process: Proc
   return {
   recordActivity: activityRecorder(writer.journal),
   now: () => ({ at: new Date().toISOString(), monotonicMs: performance.now() }),
-  wait: async (ms, signal) => {
-    await delay(Math.min(ms, 2_147_483_647), undefined, {signal}).catch(error => { if (!signal.aborted) throw error; });
-  },
   publishStatus: async (clock, elapsed) => {
     const activity = await observeActivity(Date.parse(clock.at));
     const published = publishRunStatus(scope.layout.location, clock.at, elapsed);
     return published.ok ? { ok: true, value: { ...published.value, commandActivity: activity } } : published;
   },
-  command: (request, candidate = scope) => runDeclaredCommand(request, { scope: candidate, writer, process, abort }),
+  command: request => runDeclaredCommand(request, { scope, writer, process, abort }),
   attempt: request => {
     const transport = { journal: writer.journal, process, privateEnvironment };
     const adapter = request.role.backend === 'codex' ? createCodexAdapter(transport) : createClaudeAdapter(transport);
-    return runAttempt(request, { scope: request.invocation.branch ? branchScope(scope, request.address) : scope,
-      adapter, process, configRoot, privateEnvironment, abort });
+    return runAttempt(request, { scope, adapter, process, configRoot, privateEnvironment, abort });
   },
 };
 }

@@ -1,6 +1,7 @@
 import { putEvidence } from './state.js';
 import type { RunAuthority, RunLocation } from '../contract/runtime.js';
 import type { AdmittedBrief, Hash, Ref, Result } from '../contract/brief.js';
+import type { Delivery } from '../contract/delivery.js';
 import { type AttemptAddress, type Checkpoint, type CheckpointId, type Journal, type OutputReceipt, type Writer } from '../contract/runtime.js';
 import { inOperation, probeOwner, nativeTool, nativeExec, nativeSpawn, nativeOutput, sourceGit, publishNoReplace, type Claim } from '../host/process.js';
 import { createHash, randomUUID } from 'node:crypto';
@@ -27,17 +28,6 @@ export interface ContentScope {
   readonly outputBaseline: readonly Ref[];
   readonly projectClaim: Claim;
   readonly authority: RunAuthority;
-  readonly branch?: AttemptAddress;
-}
-
-const branchProject = (scope: ContentScope, address: AttemptAddress) =>
-  join(scope.layout.location.storeRoot, 'work', scope.layout.location.run, 'branches', address.attempt);
-
-export function branchScope(scope: ContentScope, address: AttemptAddress): ContentScope {
-  const project = branchProject(scope, address);
-  return {...scope, branch: address, layout: {...scope.layout, project}, authority: {
-    ...scope.authority, outputs: scope.authority.outputs.map(output => ({...output, absolute: resolve(project, output.path)})),
-  }};
 }
 
 /** The baseline manifest authenticates the declaration path as part of its content identity. */
@@ -114,10 +104,7 @@ async function canonical(path: string, missing = false): Promise<void> {
 }
 async function safeScope(scope: ContentScope): Promise<void> {
   known(await validateRecordLayout(scope.layout));
-  const claimed = resolve(scope.projectClaim.resource);
-  if (scope.branch
-    ? claimed !== scope.authority.project || scope.layout.project !== branchProject(scope, scope.branch)
-    : claimed !== scope.layout.project) fail('conflict', 'Project claim names another resource');
+  if (resolve(scope.projectClaim.resource) !== scope.layout.project) fail('conflict', 'Project claim names another resource');
   const owner = await probeOwner(scope.projectClaim.owner);
   if (owner === 'unknown') fail('unknown', 'Project owner is unknown');
   if (owner !== 'live') fail('conflict', 'Project claim owner is not live');
@@ -499,14 +486,12 @@ const shellWord = (value: string) => "'" + value.replaceAll("'", "'\\''") + "'";
 
 /** Write the `base` → `current` project change to `patchPath` (always, even when empty). A snapshot also records what Git cannot hold (see
  * `recordedDifferences`): those differences, in every root, follow the patch as a list of `path: what base → now`.
- * `from` (default `base`) is the tree the change starts at; product selection stays keyed on `base`.
  * The base stays in the object store; `baseCommand` materializes its Git tree under `baseDirectory` only when the reviewer runs it, so cost
  * follows use rather than tree size. That tree has file bytes, the executable bit and symlinks; it has no other mode, empty directory or
  * special file, and a component named `.git` or starting `.fcrw-` appears as `.fcrw-` plus the hex of its name. */
-export function changeSince(journal: Journal, base: Hash, current: Hash, patchPath: string, baseDirectory: string,
-  from: Hash = base): Promise<Result<ChangeView>> {
+export function changeSince(journal: Journal, base: Hash, current: Hash, patchPath: string, baseDirectory: string): Promise<Result<ChangeView>> {
   return result(async () => {
-    const prior = await recordedTree(journal, from), next = await recordedTree(journal, current);
+    const prior = await recordedTree(journal, base), next = await recordedTree(journal, current);
     const { pairs, gone } = pairedRoots(prior, next), project = { root: projectRoot(prior), following: projectRoot(next) };
     const others = pairs.filter(({ root }) => root.path !== PROJECT);
     const diff = ['-c', 'core.quotepath=off', 'diff', '--no-color', '--no-ext-diff'];
@@ -540,40 +525,10 @@ export function captureCheckpoint(scope: ContentScope, address: AttemptAddress, 
     const manifest = known(await putEvidence(scope.journal, bytes(await tree(scope))));
     return {
       id: 'checkpoint_' + randomUUID().replaceAll('-', ''), address, parent, state, manifest,
-      ...(scope.branch ? {copyIdentity: await directoryIdentity(scope.layout.project)} : {}),
       tree: manifest.sha256, brief: scope.brief.digest, inputHashes: audited, evidence
     };
   });
 }
-
-async function directoryIdentity(path: string): Promise<string> {
-  const stat = await lstat(path, {bigint: true});
-  if (!stat.isDirectory()) fail('conflict', 'Candidate project must be a directory');
-  return `${stat.dev}:${stat.ino}`;
-}
-
-/** Place the complete measured copy, including Git and ignored files. The committed checkpoint makes replay idempotent. */
-export function placeCandidate(scope: ContentScope, checkpoint: Checkpoint): Promise<Result<true>> {
-  return result<true>(async () => {
-    if (!checkpoint.copyIdentity || await directoryIdentity(scope.layout.project) === checkpoint.copyIdentity) return true;
-    await quiescent(scope);
-    const copy = branchScope(scope, checkpoint.address);
-    if (await directoryIdentity(copy.layout.project) !== checkpoint.copyIdentity || known(await captureTree(copy)) !== checkpoint.tree)
-      fail('conflict', 'Selected candidate copy differs from its checkpoint');
-    known(await recordOperation(scope.journal, 'restore', {module: import.meta.url, method: 'exchangeProjects',
-      args: [copy.layout.project, scope.layout.project]}));
-    return true;
-  });
-}
-
-export async function exchangeProjects(source: string, target: string): Promise<Result<true>> {
-  return result<true>(async () => {
-    await publishNoReplace(source, target, true);
-    await syncPath(dirname(source)); await syncPath(dirname(target));
-    return true;
-  });
-}
-
 
 export function readCheckpoint(journal: Journal, id: CheckpointId): Promise<Result<Checkpoint>> {
   return result(async () => (await selectedCheckpoint(journal, id)).checkpoint);
@@ -733,8 +688,8 @@ async function outputProduct(journal: Journal, base: Hash | undefined, project: 
       relative(project, observed.kind === 'directory' ? absolute : dirname(absolute)), current))[0]
     : known(await selectProducts(journal, undefined, [observed], ['']))[0];
 }
-/** The caller authenticates the gated checkpoint/tree; this owner checks declared delivery obligations. */
-export async function preserveOutputs(scope: ContentScope, _checkpoint: Checkpoint): Promise<Result<OutputReceipt>> {
+/** The caller puts the delivered tree in place; this owner checks declared delivery obligations. */
+export async function preserveOutputs(scope: ContentScope): Promise<Result<OutputReceipt>> {
   return result(async () => {
     const receipt = known(await retainOutputs(scope)), problems: string[] = [];
     for (const artifact of receipt.artifacts) {
@@ -784,6 +739,8 @@ export interface AcceptedUnmetCriterion {
   readonly at: string;
 }
 export interface DeliveryManifest {
+  /** What the delivered tree is known to be; absent for a run that checked nothing. */
+  readonly delivery?: Delivery;
   readonly outputs: readonly { path: string; archive: string; ref: Ref; absent?: true }[];
   readonly acceptedUnmet: readonly AcceptedUnmetCriterion[];
 }
@@ -791,7 +748,7 @@ export interface DeliveryManifest {
 /** Build privately, then publish the complete archive without replacing a delivery.
  * A retry authenticates an already published archive against the same artifacts. */
 export function materializeDelivery(journal: Journal, artifacts: readonly Ref[], destination: string,
-  base?: Hash, acceptedUnmet: readonly AcceptedUnmetCriterion[] = []): Promise<Result<readonly AcceptedUnmetCriterion[]>> {
+  base?: Hash, acceptedUnmet: readonly AcceptedUnmetCriterion[] = [], delivery?: Delivery): Promise<Result<readonly AcceptedUnmetCriterion[]>> {
   return result(async () => {
     const fs = await import('node:fs/promises');
     let existing: DeliveryManifest | undefined;
@@ -822,7 +779,8 @@ export function materializeDelivery(journal: Journal, artifacts: readonly Ref[],
       await fs.mkdir(dirname(target), { recursive: true });
       known(await restoreTask(journal, target, checkedSnapshot(captured)));
     }
-    await fs.writeFile(join(staging, 'manifest.json'), bytes({ outputs: manifest, acceptedUnmet }), {flag: 'wx', flush: true});
+    await fs.writeFile(join(staging, 'manifest.json'), bytes({ outputs: manifest, acceptedUnmet, ...(delivery ? { delivery } : {}) }),
+      {flag: 'wx', flush: true});
     const patch = join(staging, 'changes.patch');
     if (selected) {
       const trees = JSON.parse((await nativeContent(journal, 'decoded', journal.root, selected.map(snapshot => snapshot.tree))).toString()) as string[];

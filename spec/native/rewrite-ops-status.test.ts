@@ -112,7 +112,7 @@ it('a dead controller is read as interrupted for both run and stage without a cu
   expect(snapshot).toMatchObject({status:'interrupted',currentStage:null,step:{label:null,startedAt:null}});
   expect(snapshot.stages!.find(s=>s.id==='work')!.state).toBe('interrupted');
   expect(snapshot.stages!.some(s=>s.state==='running')).toBe(false);
-  expect(get(readStatusFile(f.location))).toMatchObject({status:'running',currentStage:'work',focus:'work',stages:[expect.objectContaining({id:'work',state:'running'}),expect.anything(),expect.anything()]});
+  expect(get(readStatusFile(f.location))).toMatchObject({status:'running',currentStage:'work',focus:'work',stages:[expect.objectContaining({id:'work',state:'running'})]});
 });
 
 

@@ -35,7 +35,7 @@ interface Scenario {
 async function sequence<T>(scenario: Scenario, inspect: (ctx: { f: Awaited<ReturnType<typeof stateFixture>>; result: unknown }) => Promise<T>): Promise<T> {
   const command = { id: 'visible-1', argv: [process.execPath, '-e', "require('node:fs').writeFileSync('command.txt','ran')"], env: {}, inputs: [], required: true };
   const declared = [command];
-  const f = await stateFixture({ commands: declared, inputs: scenario.inputs ?? [] });
+  const f = await stateFixture({ commands: declared, inputs: scenario.inputs ?? [], review: true });
   try {
     await writeFile(join(f.project, 'source.txt'), 'original\n');
     await f.admit();
@@ -50,7 +50,7 @@ async function sequence<T>(scenario: Scenario, inspect: (ctx: { f: Awaited<Retur
       if (stage === 'work') await (scenario.author ?? (async project => { await appendFile(join(project, 'source.txt'), 'edited\n'); }))(f.project, invocation);
       if (stage === 'gate') await scenario.reviewer?.(f.project);
       const answer = stage === 'work' ? { kind: 'work', answer: { status: 'delivered', summary: 'ok', caveats: [], remainingWork: [], blocks: null } }
-        : { kind: 'gate', answer: { outcome: 'accepted', reason: 'ok', criteria: { correct: { status: 'pass', evidence: 'x' } }, findings: [], remainingWork: [] } };
+        : { kind: 'review', answer: { summary: 'ok', findings: [] } };
       const answerBytes = get(await state.putEvidence(f.journal, Buffer.from(JSON.stringify(answer))));
       const schema = get(await state.putEvidence(f.journal, Buffer.from(JSON.stringify(backend.schema))));
       const raw = get(await state.putEvidence(f.journal, Buffer.from(JSON.stringify({ attempt: backend.attempt, role: backend.role, input: backend.input, schema, answerBytes }))));
@@ -128,7 +128,7 @@ it('a frozen input the author changed is restored, and the checkpoint binds the 
   });
 });
 
-it('what a reviewing gate leaves in the project is not delivered: the checkpoint binds the tree it reviewed and the accepted run completes', async () => {
+it('what a reviewing gate leaves in the project is not delivered: the checkpoint binds the tree it reviewed and the run completes', async () => {
   let reviewed = false;
   await sequence({ reviewer: async project => {
     if (reviewed) return;

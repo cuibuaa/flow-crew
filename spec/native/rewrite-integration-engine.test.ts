@@ -14,93 +14,48 @@ const hash = (bytes: Uint8Array | string) => createHash('sha256').update(bytes).
 
 import { stateFixture, get, digest } from "../fixtures/rewrite-state.js";
 import { runWorkflow } from "../../dist-rewrite/core/loop.js";
-import { workflowFixture, attemptAudit } from "../fixtures/rewrite-workflow.js";
+import { workflowFixture } from "../fixtures/rewrite-workflow.js";
 import { runDeclaredCommand } from "../../dist-rewrite/exec/command.js";
 import { appendEvents, putEvidence, recordOperation, storeEvidence } from "../../dist-rewrite/records/state.js";
 import type { StageAnswer } from "../../dist-rewrite/contract/answers.js";
-import type { AttemptReceipt } from "../../dist-rewrite/contract/runtime.js";
-it.each(['valid', 'candidate-edit'] as const)('P6 fresh final receipts and independent report review after author changes: %s',
- async (fault) => {
-  const evaluate = ("const fs=require('node:fs'),crypto=require('node:crypto');const " +
-    "result={label:'delivered'," +
-    "candidate_sha256:crypto.createHash('sha256').update(fs.readFileSync('candidate.txt'))" +
-    ".digest('hex')};" +
-    "fs.writeFileSync('final.json',JSON.stringify(result));" +
-    "console.log(JSON.stringify(result));process.exit(" +
-    '0' +
-    ");");
+import type { AttemptReceipt, AttemptRequest } from "../../dist-rewrite/contract/runtime.js";
+it('checks again the tree the round after a review failure leaves, with fresh command receipts', async () => {
+  const evaluate = "const fs=require('node:fs'),crypto=require('node:crypto');" +
+    "const result={candidate_sha256:crypto.createHash('sha256').update(fs.readFileSync('candidate.txt')).digest('hex')};" +
+    "fs.writeFileSync('final.json',JSON.stringify(result));console.log(JSON.stringify(result));";
   const commands = [{ id: 'Evaluate', argv: [process.execPath, '-e', evaluate], env: {}, inputs: [], required: true }, { id: 'Unit',
    argv: [process.execPath, '-e', "require('node:fs').writeFileSync('unit.json','verified')"], env: {}, inputs: [], required: true }];
-  const f = await stateFixture({ commands, results: [{ id: 'delivered', text: 'Delivered' }, { id: 'alternate', text: 'Alternate' }] });
+  const f = await stateFixture({ commands, review: true });
   await f.admit();
   const { ports, seen } = workflowFixture(f);
   const factory = runProcessFactory(f);
   ports.command = request => runDeclaredCommand(request, { scope: f.scope, writer: f.execution, process: factory,
    abort: new AbortController().signal });
-  const reportSnapshots: string[] = [];
-  const receipt = async (request: any, before: string, answer: StageAnswer): Promise<AttemptReceipt> => ({ address: request.address,
-   ending: 'delivered', before, after: await f.tree(), ...await attemptAudit(f, request), closure: 'dead', usage: { state: 'unknown', raw: [] }, evidence: [],
+  const receipt = async (request: AttemptRequest, before: string, answer: StageAnswer): Promise<AttemptReceipt> => ({ address: request.address,
+   ending: 'delivered', before, after: await f.tree(), audit: f.ref, closure: 'dead', usage: { state: 'unknown', raw: [] }, evidence: [],
    inputChars: 1, answer, answerRef: get(await putEvidence(f.journal, Buffer.from(JSON.stringify(answer)))) });
-  const author: StageAnswer = { kind: 'work', answer: { status: 'delivered', summary: 'Finite authored result', caveats: [],
-   remainingWork: [], blocks: null } };
+  let rounds = 0;
   ports.attempt = async (request) => {
     seen.push(request);
     const before = await f.tree();
-    if (request.stage.id === 'work') {
-      await writeFile(join(f.project, 'candidate.txt'), 'Chosen candidate');
-      await writeFile(join(f.project, 'dependency.txt'), 'Measured prerequisite');
-      await writeFile(join(f.project, 'tests.txt'), 'Meaningful assertions');
-      return { ok: true, value: await receipt(request, before, author) };
-    }
-    if (request.stage.id === 'repair') {
-      const p = await f.projection();
-      const measured = JSON.parse(await readFile(join(f.project, 'final.json'), 'utf8'));
-      const executions = p.commands.map(c => ({ command: c.command, context: c.key.context, stdout: c.stdout, execution: c.execution }));
-      const report = { measured, executions: executions };
-      await writeFile(join(f.project, 'REPORT.md'), JSON.stringify(report));
-      reportSnapshots.push(JSON.stringify(report));
-      if (fault === 'candidate-edit')
-        await writeFile(join(f.project, 'candidate.txt'), 'Changed after evaluation');
-      return { ok: true, value: await receipt(request, before, author) };
-    }
-    if (!reportSnapshots.length) {
-      const answer: StageAnswer = { kind: 'gate', answer: { outcome: 'rejected_repairable', reason: 'Report missing',
-        criteria: { correct: { status: 'fail', evidence: 'REPORT.md is absent' } },
-        findings: [{ id: 'report', paths: ['REPORT.md'], reason: 'Write a report from the measured receipts',
-          criterionIds: ['correct'], class: 'criterion_unmet' }], remainingWork: ['Write report'] } };
-      return { ok: true, value: await receipt(request, before, answer) };
-    }
-    // The doubled independent reviewer owns semantic meaning, using actual stdout/product/report and source bytes.
-    const p = await f.projection(), last = p.commands.findLast(c => c.command === 'Evaluate')!;
-    const measured = JSON.parse(await readFile(join(f.project, 'final.json'), 'utf8')),
-     report = JSON.parse(await readFile(join(f.project, 'REPORT.md'), 'utf8'));
-    const stdout = JSON.parse(Buffer.from(get(await readEvidence(f.journal, last.stdout))).toString());
-    const candidate = digest(await readFile(join(f.project, 'candidate.txt')));
-    const truthful = JSON.stringify(stdout) === JSON.stringify(measured) && measured.candidate_sha256 === candidate &&
-     JSON.stringify(report.executions) === JSON.stringify(p.commands.slice(0,2).map(c => ({ command: c.command, context: c.key.context, stdout: c.stdout,
-     execution: c.execution }))) && JSON.stringify(report.measured) === JSON.stringify(measured);
-    // Publication owns fresh direct receipts; semantic report validity belongs to independent review.
-    const accepted = truthful;
-    const answer: StageAnswer = { kind: 'gate', answer: { outcome: accepted ? 'accepted' : 'rejected_irreparable',
-     reason: truthful ? 'Full source/result/report relation verified' : 'Actual evidence mismatch', criteria: { correct: {
-     status: accepted ? 'pass' : 'fail', evidence: 'Actual native result, every execution, report and source bytes',
-     } }, findings: [],
-     remainingWork: [], result: measured.label } };
-    return { ok: true, value: await receipt(request, before, answer) };
+    if (request.stage.purpose === 'gate') return { ok: true, value: await receipt(request, before, { kind: 'review', answer: {
+      summary: 'No report', findings: [{ reason: 'REPORT.md is absent', command: 'cat REPORT.md', output: 'No such file' }] } }) };
+    await writeFile(join(f.project, 'candidate.txt'), `Candidate ${++rounds}`);
+    return { ok: true, value: await receipt(request, before, { kind: 'work', answer: { status: 'delivered', summary: 'Written',
+      caveats: [], remainingWork: [], blocks: null } }) };
   };
   try {
-    const result = get(await runWorkflow({ writer: f.execution, scope: f.scope, ports, abort: new AbortController().signal }));
-    expect(result.status === 'complete').toBe(fault === 'valid');
+    expect(get(await runWorkflow({ writer: f.execution, scope: f.scope, ports, abort: new AbortController().signal })))
+      .toMatchObject({ status: 'complete', delivery: 'passed' });
     const p = await f.projection();
-    expect(p.commands.filter(c => c.command === 'Evaluate')).toHaveLength(2);
+    expect(seen.map(r => r.stage.id)).toEqual(['work', 'gate', 'work']);
+    expect(p.rounds?.map(round => round.check)).toEqual(['passed', 'passed']);
+    expect(p.commands.map(c => c.command)).toEqual(['Evaluate', 'Unit', 'Evaluate', 'Unit']);
     expect(p.commands.slice(0,2).every(c => c.before !== c.after)).toBe(true);
     expect(p.commands.every(c => c.delta && c.key.generation)).toBe(true);
-    expect(reportSnapshots).toHaveLength(1);
+    const final = JSON.parse(await readFile(join(f.project, 'final.json'), 'utf8'));
+    expect(final.candidate_sha256).toBe(digest(Buffer.from('Candidate 2')));
     expect(p.intervals.every(i => i.spentMs !== null)).toBe(true);
-    if (fault === 'valid')
-      expect(seen.map(r => r.stage.id)).toEqual(['work', 'gate', 'repair', 'gate']);
-    if (fault === 'candidate-edit')
-      expect(result).toMatchObject({status:'failed',reason:'gate_irreparable'});
   }
   finally {
     await f.close();

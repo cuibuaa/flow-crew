@@ -14,15 +14,15 @@ beforeEach(async () => {
 });
 afterEach(async () => { await f.close(); });
 export async function returnedReceipt(invocation = true) {
-  const p = await f.projection(), next = get(decideNext(p));
+  const p = await f.projection(), next = get(decideNext(p, null));
   if (next.kind !== 'stage')
-    throw new Error('Expected work frontier');
+    throw new Error('Expected a session to run next');
   const address = { run: 'Run', stage: 'work', attempt: 'Attempt', invocation: 1 }, paid = { charge: 'work' as const, address: {
    kind: 'stage' as const, ...address } };
   if (invocation)
     await f.append(f.execution, [{ type: 'invocation_reserved', invocation: paid }]);
   const request: AttemptRequest = { address, invocation: paid, stage: next.stage, role: f.configuration.roles[0], brief: f.brief,
-   plan: p.plan, evidence: [], context: next.context };
+   plan: p.plan, context: next.context };
   return get(await workflowFixture(f).ports.attempt(request));
 }
 export async function answerReceipt(receipt: AttemptReceipt, answer: StageAnswer) { return { ...receipt, answer,

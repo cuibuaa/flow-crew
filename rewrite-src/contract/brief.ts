@@ -52,9 +52,7 @@ const commandSchema = z.strictObject({
   inputs: z.array(idSchema), required: z.boolean(),
   dependsOn: z.array(z.string().transform(path => path.endsWith('/') ? path.slice(0, -1) : path).pipe(pathSchema)).min(1).optional(),
   durationMs: z.number().int().positive().max(Number.MAX_SAFE_INTEGER).optional(),
-  score: z.strictObject({ direction: z.enum(['max', 'min']) }).optional(),
-}).refine((v) => v.argv[0].length > 0, 'Command executable must not be empty')
-  .refine(v => !v.score || v.required, {path: ['score'], message: 'Only a required command can declare score'});
+}).refine((v) => v.argv[0].length > 0, 'Command executable must not be empty');
 const resultSchema = z.strictObject({ id: idSchema, text: z.string().min(1), continue: z.boolean().optional() });
 /** Declare input path, kind and optional frozen identity; content measures bytes. */
 export type Input = Immutable<z.infer<typeof inputSchema>>;
@@ -62,16 +60,18 @@ export type Input = Immutable<z.infer<typeof inputSchema>>;
 export type Output = Immutable<z.infer<typeof outputSchema>>;
 /** Carry exact operator argv/env, input IDs and required flag; planners cannot redefine commands or their exit meaning. */
 export type DeclaredCommand = Immutable<z.infer<typeof commandSchema>>;
-/** Declare a finite result label and whether accepting it starts another round. */
+/** Declare a finite result label and whether an author claiming it asks for another round. */
 export type DeclaredResult = Immutable<z.infer<typeof resultSchema>>;
 const metadataSchema = z.strictObject({
   title: z.string().optional(),
   criteria: z.array(z.strictObject({ id: idSchema, text: z.string().min(1) })).min(1),
   inputs: z.array(inputSchema), outputs: z.array(outputSchema),
   commands: z.array(commandSchema), results: z.array(resultSchema),
-  allowBlocked: z.boolean(),
+  /** Parsed for briefs written for the former gate verdict; nothing reads it. */
+  allowBlocked: z.boolean().optional(),
   decompose: z.boolean().optional(),
-  roundDurationMs: positiveInteger.optional(), runDurationMs: positiveInteger.optional(), branches: positiveInteger.optional(),
+  review: z.boolean().optional(),
+  runDurationMs: positiveInteger.optional(),
 }).superRefine((brief, ctx) => {
   const unique = (values: string[], label: string) => {
     if (new Set(values).size !== values.length)
@@ -81,8 +81,6 @@ const metadataSchema = z.strictObject({
     unique(brief[key].map((v) => v.id), `${key} id`);
   unique(brief.inputs.map((v) => v.path), 'input path');
   unique(brief.outputs.map((v) => v.path), 'output path');
-  if (brief.commands.filter(command => command.score).length > 1)
-    ctx.addIssue({ code: 'custom', message: 'Only one command can declare score' });
   const inputs = new Set(brief.inputs.map((v) => v.id));
   for (const command of brief.commands) {
     unique(command.inputs, 'command input');

@@ -19,11 +19,19 @@ commands:
     env: {}
     inputs: [evaluator, prices, baseline]
     required: true
-    dependsOn: [evaluate.sh, items.txt, baseline.txt, candidate.txt]
+  - id: cheaper
+    argv: [/bin/sh, -c, 'case "$(/bin/sh evaluate.sh)" in *improved=true*) exit 0 ;; esac; exit 1']
+    env: {}
+    inputs: [evaluator, prices, baseline]
+    required: true
+  - id: report
+    argv: [/bin/sh, -c, '[ -s report.md ]']
+    env: {}
+    inputs: []
+    required: true
 results:
   - {id: improved, text: "A valid candidate costs less than the baseline, shown by the evaluator receipt."}
   - {id: no_improvement, text: "No valid candidate costs less than the baseline; the evidence shows why and the candidate is unchanged or no better."}
-allowBlocked: false
 ---
 # Lower the synthetic cost under a frozen evaluator
 
@@ -43,6 +51,13 @@ measured.
 - `candidate.txt`: the candidate the author may change; it starts as a copy of the baseline.
 - `report.md`: create the report with the measured baseline and candidate costs, evaluator receipt lines and exit code, and the chosen result. Keep the frozen files unchanged.
 
-The operator expects some saving to be possible, but that is an expectation, not an
-acceptance rule. Report what the evaluator measures. If no valid candidate is
-cheaper, say so and choose `no_improvement`.
+## What passes
+
+The engine runs three required commands after each round: `evaluate` (the candidate is
+valid), `cheaper` (the evaluator reports `improved=true`) and `report` (the report exists).
+`cheaper` and `report` fail on the starting tree, so the check tests the outcome.
+
+The operator expects some saving to be possible, but that is an expectation, not a fact.
+Report what the evaluator measures. If no valid candidate is cheaper, say so and choose
+`no_improvement`: `cheaper` then fails, the run parks with that output, and landing it
+delivers the report flagged `check_not_passed`.

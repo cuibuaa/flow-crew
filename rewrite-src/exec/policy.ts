@@ -31,8 +31,6 @@ export function interpretAuthority(brief: Brief,
       return { ok: false, kind: 'invalid',
         detail: `Output ${output.path}: ${output.existing} ${output.kind} requires ${admission}; observed ${original}` };
     const write = within(runtime.project, absolute) ? 'project' : 'exact';
-    if (isAbsolute(output.path) && (brief.branches ?? 1) > 1)
-      return { ok: false, kind: 'invalid', detail: 'Parallel branches require project-relative outputs so each copy can write independently' };
     if (runtime.protectedRoots.some(root => within(root, absolute) || within(absolute, root)))
       return { ok: false, kind: 'invalid', detail: `Output ${output.path}: overlaps a protected root` };
     outputs.push({
@@ -58,11 +56,9 @@ export function interpretAuthority(brief: Brief,
       ...command.env } };
   });
   const interpretation = [
-    (brief.runDurationMs || brief.roundDurationMs
-      ? `Author time limits: round ${brief.roundDurationMs ?? 'unlimited'} ms, run ${brief.runDurationMs ?? 'unlimited'} ms. `
-      : 'No operational action, run-duration or input-size budget. ') + ("C2 parks at gate suffix 3 or" +
-    " failure suffix 4. Provider-internal loops re" +
-    "quire manual cancellation."),
+    (brief.runDurationMs === undefined ? 'No run duration: a failed check parks the run for the operator. '
+      : `Run duration ${brief.runDurationMs} ms: rounds repeat while the check fails and time remains. `)
+      + 'No input-size budget. Provider-internal loops require manual cancellation.',
     ...brief.commands.map(command => `Command ${command.id}: deferred; required=${command.required}; criteria remain applicable`),
   ];
   return {

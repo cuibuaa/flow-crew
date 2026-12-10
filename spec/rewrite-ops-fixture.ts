@@ -45,7 +45,7 @@ export async function fixture() {
     throw new Error(interpreted.detail);
   const projection: RunProjection = { invocations: [], lineage: [],
     backstop: { gateSuffix: 0, failureSuffix: 0, bestPassCount: null, segment: 0, settlement: null, obligation: null },
-     authority: interpreted.value, run: location.run, cursor: 0, statusSince: 0, launch, currentStage: null, stageStates: [], transitions: [],
+     authority: interpreted.value, run: location.run, cursor: 0, statusSince: 0, launch, currentStage: null, stageStates: [],
      revisions: [plan], reservations: [], intervals: [], intents: [], operations: [], brief, plan,
     status: 'pending', attempts: [], received: [], obligations: [], closedInvocations: [], closedOwners: [], commands: [],
     owners: [], restoring: null, checkpoints: [], outputs: [] };

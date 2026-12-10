@@ -8,7 +8,7 @@ import { sqlFixture, get, type SqlFixture } from './fixtures/rewrite-sql.js';
 import { afterEach, beforeEach, expect, it, describe, vi } from 'vitest';
 import { appendEvents, readEvents, listProjections, openJournal, readProjection, statusView, withState } from '../dist-rewrite/records/state.js';
 let f: SqlFixture;
-beforeEach(async () => { f = await sqlFixture(); });
+beforeEach(async () => { f = await sqlFixture({ review: true }); });
 afterEach(async () => { await f.close(); });
 it.each([
   ['parked','attempt_failed',false],['failed','attempt_failed',true],['cancelled','cancelled',true],
@@ -77,9 +77,15 @@ it('pre-admission state is unavailable and discovered as an explicit failure', a
 it('reads admitted current rows with independent initial stage states', async () => {
   await f.admit();
   expect(await f.projection()).toMatchObject({ status: 'pending', statusSince: 5, currentStage: null, cursor: 5, restoring: null });
-  expect((await f.projection()).stageStates.slice().sort((a, b) => a.stage.localeCompare(b.stage))).toEqual([{ stage: 'gate',
-   state: 'pending', obligation: 'Revision:1', completed: false }, { stage: 'repair', state: 'dormant', obligation: 'Revision:2',
-   completed: false }, { stage: 'work', state: 'pending', obligation: 'Revision:0', completed: false }]);
+  expect((await f.projection()).stageStates.slice().sort((a, b) => a.stage.localeCompare(b.stage)))
+    .toEqual([{ stage: 'gate', state: 'pending' }, { stage: 'work', state: 'pending' }]);
+});
+it('keeps the unrouted repair stage of an earlier engine plan dormant', async () => {
+  await f.close();
+  f = await sqlFixture({}, { stages: [{ id: 'work', role: 'author', purpose: 'work', after: [], instruction: 'Work' },
+    { id: 'gate', role: 'author', purpose: 'gate', after: ['work'], commands: [], repair: { stage: 'repair', returnsTo: 'gate' } },
+    { id: 'repair', role: 'author', purpose: 'work', after: [], instruction: 'Repair' }] });
+  await f.admit();
   const snapshot = get(withState(f.database,false,db=>statusView(db,f.journal,'2031-01-01T00:00:00.000Z',null)));
   expect(snapshot.stages!.find(stage=>stage.id==='repair')).toMatchObject({state:'dormant',attempts:0,startedAt:null,settledAt:null,segments:[]});
 });
@@ -291,7 +297,7 @@ describe('committed status fields', () => {
   let f: StateFixture;
   const at = '2030-01-01T00:00:00.000Z';
   const publish = (time = at, elapsed: number | null = 0) => view(f, time, elapsed);
-  beforeEach(async () => { f = await stateFixture(); await f.admit(); });
+  beforeEach(async () => { f = await stateFixture({ review: true }); await f.admit(); });
   afterEach(async () => { await f.close(); });
 it.each([
   ['parked','backstop',3,0],['parked','backstop',1,4],['parked','attempt_failed',0,0],['parked','recovery_unknown',0,0],
@@ -301,15 +307,12 @@ it.each([
   ['failed','contract_refused',0,0],['failed','isolation_refused',0,0],['escalated','recovery_unknown',0,0],['cancelled','cancelled',0,0]
 ] as const)('emits notification-ready %s/%s without interpreting the detail prose',async(status,reason,gateSuffix,failureSuffix)=>{
   const {initialBackstop}=await import('../dist-rewrite/contract/runtime.js');
-  // Reconstruct is deliberately not used to invent an outcome: canonical suffixes enter through the real settlement batch.
-  if(reason==='backstop') {
-    const tree=await f.tree();
-    const receipt:any={address:{run:'Run',stage:'gate',attempt:'Attempt',invocation:1},ending:'technical_failure',
-      before:tree,after:tree,audit:f.ref,closure:'dead',usage:{state:'unknown',raw:[]},evidence:[],inputChars:0};
-    await f.append(f.execution,[{type:'invocation_reserved',invocation:{charge:'technical',address:{kind:'stage',...receipt.address}}},
-      {type:'attempt_settled',receipt},{type:'outcome_settled',address:receipt.address,obligation:'Revision:1',completed:false,
-        backstop:{...initialBackstop(),gateSuffix,failureSuffix}}]);
-  }
+  // Suffix counts exist only in journals of earlier engines, so they enter as the stored row an earlier engine wrote.
+  if(reason==='backstop') get(withState(f.database,true,db=>{
+    db.prepare("UPDATE runs SET current=json_set(current,'$.backstop',json(?)) WHERE root=?")
+      .run(JSON.stringify({...initialBackstop(),gateSuffix,failureSuffix}),f.journal.root);
+    return {ok:true,value:true};
+  }));
   await f.append(f.execution,[{type:'lifecycle',conclusion:{status,reason,detail:'Opaque raw provider/context diagnostic'}}]);
   const recordedAt=(await f.projection()).timeline!.lastActivityAt;
   const emitted=get(publish());expect(validStatus(emitted)).toBe(true);
@@ -320,19 +323,6 @@ it.each([
 
 });
 
-it.each(['accepted','accepted_blocked','rejected_repairable','rejected_irreparable'] as const)('emits authenticated delivery %s, with no declared result labels, from current settlement rows',async outcome=>{
-  const tree=await f.tree();
-  for(const stage of ['gate']) {
-    const address={run:'Run',stage,attempt:'Attempt',invocation:1};
-    const receipt:any={address,ending:'delivered',answer:{kind:'gate',answer:{outcome,reason:'opaque',criteria:{correct:{status:'pass',evidence:'bytes'}},
-      findings:[],remainingWork:[]}},answerRef:f.ref,before:tree,after:tree,
-      audit:f.ref,closure:'dead',usage:{state:'known',raw:[],input:1,costUsd:0.1},evidence:[],inputChars:10};
-    await f.append(f.execution,[{type:'invocation_reserved',invocation:{charge:'work',address:{kind:'stage',...address}}},{type:'attempt_settled',receipt}]);
-  }
-  const emitted=get(publish());expect(emitted.gates).toMatchObject([{stage:'gate',scope:'delivery',outcome}]);expect(emitted.usage).toMatchObject({state:'known',input:1,costUsd:0.1});
-  expect(validStatus(emitted)).toBe(true);
-});
-
 it('reads a stored rejection whose failing criterion and blocking finding carry the retired brief quote',async()=>{
   const tree=await f.tree(), address={run:'Run',stage:'gate',attempt:'Attempt',invocation:1};
   const receipt:any={address,ending:'delivered',answer:{kind:'gate',answer:{outcome:'rejected_repairable',reason:'opaque',
@@ -340,7 +330,7 @@ it('reads a stored rejection whose failing criterion and blocking finding carry 
     findings:[{id:'unmet',class:'criterion_unmet',paths:[],reason:'bytes',criterionIds:['correct'],briefQuote:'Deliver reviewed work'}],remainingWork:[]}},
     answerRef:f.ref,before:tree,after:tree,audit:f.ref,closure:'dead',usage:{state:'known',raw:[],input:1},evidence:[],inputChars:10};
   await f.append(f.execution,[{type:'invocation_reserved',invocation:{charge:'work',address:{kind:'stage',...address}}},{type:'attempt_settled',receipt}]);
-  expect(get(publish()).gates).toMatchObject([{stage:'gate',outcome:'rejected_repairable'}]);
+  expect(get(publish()).stages!.find(stage=>stage.id==='gate')).toMatchObject({verdict:'rejected_repairable',summary:'opaque'});
 });
 
 it.each(['claim-unreleased','closure-unconfirmed'] as const)('keeps the %s park reason while status lists every current obligation in recording order', async firstKind => {
@@ -367,7 +357,7 @@ it.each(['claim-unreleased','closure-unconfirmed'] as const)('keeps the %s park 
 
 it('decodes additive stage/plan metadata and historical files without it at the canonical boundary',()=>{
   const emitted=get(publish());
-  expect(emitted.stages?.length).toBe(3);
+  expect(emitted.stages?.length).toBe(2);
   expect(validStatus({...emitted,stages:[{...emitted.stages![0],state:'unrecognized'}]})).toBe(false);
   expect(validStatus({...emitted,stages:[{...emitted.stages![0],state:'dormant'}]})).toBe(true);
   const segment={kind:'attempt' as const,attempt:'A',invocation:1,startedAt:null,endedAt:null};
@@ -415,7 +405,7 @@ it('publishes definition-local segments, refused continuations, pause, guide/res
   expect(emitted.stages![0].segments![1]).toMatchObject({kind:'pause',endedAt:expect.any(String)});
   expect(emitted.usage).toMatchObject({input:200,cached:160,output:14});
   expect(emitted).toMatchObject({startedAt:expect.any(String),lastActivityAt:expect.any(String)});
-  expect((await f.projection()).timeline?.stages).toHaveLength(3);
+  expect((await f.projection()).timeline?.stages).toHaveLength(2);
   const {parseRunStatusFile}=await import('../dist-rewrite/contract/runtime.js');
   const {valid}=await import('../dist-rewrite/flowcrew-session.mjs');
   const {startedAt,lastActivityAt,endedAt,stages,...legacy}=emitted;
@@ -460,51 +450,32 @@ it('publishes old projection outcomes and measured pauses without replay or fabr
   expect(get(publish()).stages!.find(s=>s.id==='work')!.segments).toEqual(emitted.stages!.find(s=>s.id==='work')!.segments);
 });
 
-it('publishes a running gate command ledger from its addressed reservations and receipts',async()=>{
+it('publishes the running check command and the progress of each from the author round\'s reservations and receipts',async()=>{
   await f.close();
   f=await stateFixture({commands:['Pass','Now','Later'].map(id=>({id,argv:['inert'],env:{},inputs:[],required:true}))});
   await f.admit();
-  const address={kind:'stage' as const,run:'Run',stage:'gate',attempt:'GateAttempt',invocation:1};
+  const address={kind:'stage' as const,run:'Run',stage:'work',attempt:'WorkAttempt',invocation:1};
   const pass={tree:'a'.repeat(64),declaration:'b'.repeat(64),inputHashes:[],context:'c'.repeat(64)};
   const now={...pass,context:'d'.repeat(64)};
   const invocation={charge:'command' as const,address};
   await f.append(f.execution,[{type:'invocation_reserved',invocation:{charge:'work',address}},
+    {type:'stage_settled',stage:'work',state:'running',evidence:[]},
     {type:'run_observed',observation:{unit:f.launch.unit,state:'active',owner:f.execution.owner,evidence:[],detail:'Live fixture controller'}},
     {type:'invocation_reserved',invocation},{type:'command_reserved',reservation:{key:pass,identity:'Pass',invocation,state:'reserved'}},
     {type:'command',receipt:{key:pass,command:'Pass',execution:{state:'complete',exit:0},stdout:f.ref,stderr:f.ref,
       before:pass.tree,after:pass.tree,observed:{before:[],after:[]},delta:f.ref,spent:{durationMs:1}}},
     {type:'invocation_reserved',invocation},{type:'command_reserved',reservation:{key:now,identity:'Now',invocation,state:'reserved'}}]);
-  expect(get(publish()).stages!.find(stage=>stage.id==='gate')).toMatchObject({state:'running',attempts:1,commandProgress:[
-    {command:'Pass',state:'passed'},{command:'Now',state:'running'},{command:'Later',state:'not_started'}]});
-});
-
-it('shows the running gate command and the gate\'s own command progress while the gate has no invocation of its own yet',async()=>{
-  await f.close();
-  f=await stateFixture({commands:['Pass','Now','Later'].map(id=>({id,argv:['inert'],env:{},inputs:[],required:true}))});
-  await f.admit();
-  const authored={kind:'stage' as const,run:'Run',stage:'work',attempt:'WorkAttempt',invocation:1};
-  const address={kind:'stage' as const,run:'Run',stage:'gate',attempt:'GateAttempt',invocation:1};
-  const pass={tree:'a'.repeat(64),declaration:'b'.repeat(64),inputHashes:[],context:'c'.repeat(64)};
-  const now={...pass,context:'d'.repeat(64)};
-  const invocation={charge:'command' as const,address};
-  await f.append(f.execution,[{type:'invocation_reserved',invocation:{charge:'work',address:authored}},
-    {type:'run_observed',observation:{unit:f.launch.unit,state:'active',owner:f.execution.owner,evidence:[],detail:'Live fixture controller'}},
-    {type:'stage_settled',stage:'gate',state:'running',evidence:[]},
-    {type:'invocation_reserved',invocation},{type:'command_reserved',reservation:{key:pass,identity:'Pass',invocation,state:'reserved'}},
-    {type:'command',receipt:{key:pass,command:'Pass',execution:{state:'complete',exit:0},stdout:f.ref,stderr:f.ref,
-      before:pass.tree,after:pass.tree,delta:f.ref,spent:{durationMs:1}}},
-    {type:'invocation_reserved',invocation},{type:'command_reserved',reservation:{key:now,identity:'Now',invocation,state:'reserved'}}]);
   const published=get(publish());
   expect(published.step.label).toBe('Command Now');
-  expect(published.stages!.find(stage=>stage.id==='gate')!.commandProgress).toEqual([
-    {command:'Pass',state:'passed'},{command:'Now',state:'running'},{command:'Later',state:'not_started'}]);
+  expect(published.stages!.find(stage=>stage.id==='work')).toMatchObject({state:'running',attempts:1,commandProgress:[
+    {command:'Pass',state:'passed'},{command:'Now',state:'running'},{command:'Later',state:'not_started'}]});
 });
 
 it('publishes how each failed required command stands against the base tree',async()=>{
   await f.close();
   f=await stateFixture({commands:['Old','New','Quiet','Failed'].map(id=>({id,argv:['inert'],env:{},inputs:[],required:true}))});
   await f.admit();
-  const address={kind:'stage' as const,run:'Run',stage:'gate',attempt:'GateAttempt',invocation:1};
+  const address={kind:'stage' as const,run:'Run',stage:'work',attempt:'WorkAttempt',invocation:1};
   const invocation={charge:'command' as const,address};
   const key=(context:string)=>({tree:'a'.repeat(64),declaration:'b'.repeat(64),inputHashes:[],context:context.repeat(64)});
   const receipt=(command:string,context:string,exit:number,base?:number|{kind:string;detail:string})=>({key:key(context),command,execution:{state:'complete' as const,exit},
@@ -527,7 +498,7 @@ it('publishes how each failed required command stands against the base tree',asy
   }));
   const published=get(publish());
   expect(validStatus(published)).toBe(true);
-  expect(published.stages!.find(stage=>stage.id==='gate')!.commandProgress).toEqual([
+  expect(published.stages!.find(stage=>stage.id==='work')!.commandProgress).toEqual([
     {command:'Old',state:'failed',basis:'pre-existing'},{command:'New',state:'failed',basis:'introduced'},{command:'Quiet',state:'failed'},{command:'Failed',state:'failed',basis:'introduced'}]);
 });
 

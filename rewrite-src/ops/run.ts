@@ -9,7 +9,7 @@ import { observeRun, startRun, isUnconfirmedClosure, type Claim } from '../host/
 import { openJournal, openWriter, appendEvents } from '../records/state.js';
 import { readProjection } from '../records/state.js';
 import { validateRecordRef } from '../records/evidence.js';
-import { settleFrozenInputs, readCheckpoint, materializeCheckpoint, captureTree, placeCandidate } from '../records/content.js';
+import { settleFrozenInputs, readCheckpoint, materializeCheckpoint, captureTree } from '../records/content.js';
 import { type AdmittedPlan } from '../contract/plan.js';
 import { admitLaunch } from '../core/admission.js';
 import { runWorkflow } from '../core/loop.js';
@@ -241,15 +241,11 @@ export async function runUnitEntry(location: RunLocation, unit: RunRef, services
       let recovery = refreshed.value;
       let verifiedInputs = false;
       const restore = async (): Promise<Result<true>> => {
-        const last = recovery.checkpoints.at(-1), evaluation = recovery.evaluations?.at(-1);
-        const declined = evaluation?.measurement?.accepted === false && evaluation.checkpoint === last?.id;
-        const selected = recovery.restoring ?? recovery.materialized?.checkpoint
-          ?? (declined ? recovery.accepted?.checkpoint ?? recovery.baseline?.checkpoint : undefined);
-        const checkpoint = selected ? recovery.checkpoints.find(item => item.id === selected) : last;
+        const selected = recovery.restoring ?? recovery.materialized?.checkpoint;
+        const checkpoint = selected ? recovery.checkpoints.find(item => item.id === selected) : recovery.checkpoints.at(-1);
         if (!checkpoint) return { ok: true, value: true };
         if (checkpoint.state !== 'safe') return refusal('conflict', 'Quarantined checkpoint cannot execute');
         const stored = await readCheckpoint(journal.value, checkpoint.id); if (!stored.ok) return stored;
-        const placed = await placeCandidate(scope.value, stored.value); if (!placed.ok) return placed;
         const tree = await captureTree(scope.value); if (!tree.ok) return tree;
         if (recovery.restoring || tree.value !== stored.value.tree) {
           const materialized = await materializeCheckpoint(scope.value, writer, stored.value); if (!materialized.ok) return materialized;

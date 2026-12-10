@@ -5,7 +5,6 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, expect, it } from 'vitest';
 import { parseLaunch } from '../dist-rewrite/contract/runtime.js';
-import { parsePlan } from '../dist-rewrite/contract/plan.js';
 import { ignoreRetired } from '../dist-rewrite/contract/retirement.mjs';
 import { runWorkflow } from '../dist-rewrite/core/loop.js';
 import { appendEvents, openJournal, readEvents, readProjection, statusView, withState } from '../dist-rewrite/records/state.js';
@@ -45,7 +44,7 @@ function writeOldBytes(observations?: unknown) {
 }
 
 it('loads old admitted and plan_committed payloads and projection rows with the gate instruction retired', async () => {
-  f = await stateFixture(); await f.admit();
+  f = await stateFixture({ review: true }); await f.admit();
   writeOldBytes();
   const events = get(await readEvents(f.journal, 0)).map(event => event.payload);
   const admitted = events.find(payload => payload.type === 'admitted')!, plan = events.find(payload => payload.type === 'plan_committed')!;
@@ -65,7 +64,7 @@ it('loads old admitted and plan_committed payloads and projection rows with the 
 });
 
 it('never hands an old gate instruction to model input: the stage and plan given to the attempt port carry none', async () => {
-  f = await stateFixture(); await f.admit();
+  f = await stateFixture({ review: true }); await f.admit();
   writeOldBytes();
   const { ports, seen } = workflowFixture(f);
   get(await runWorkflow({ writer: f.execution, scope: f.scope, ports, abort: new AbortController().signal }));
@@ -107,19 +106,18 @@ it('status refuses the decomposed graph in the immutable old journal', async () 
   expect(publishRunStatus(location, '2030-01-01T00:00:00.000Z', 0).ok).toBe(false);
 });
 
-it('retires the key only from recorded plans: new input still refuses it and the writer refuses it', async () => {
-  f = await stateFixture();
+it('retires the key only from recorded plans: the writer refuses it', async () => {
+  f = await stateFixture({ review: true });
   const old = { stages: [{ id: 'g', role: 'author', purpose: 'gate', after: [], commands: [], instruction: OLD }] };
-  expect(parsePlan(old, { roleIds: ['author'], commandIds: [], checkpointIds: [] }).ok).toBe(false);
   expect(ignoreRetired({ plan: old }, 'launch').plan.stages[0]).not.toHaveProperty('instruction');
   expect(ignoreRetired({ ...old, stages: [{ ...old.stages[0], purpose: 'work', instruction: OLD }] }, 'recordedPlan').stages[0].instruction).toBe(OLD);
   await f.admit();
   const refused = await appendEvents(f.control, (await f.projection()).cursor, [{ type: 'plan_committed', plan: { revision: 'New', digest: 'e'.repeat(64),
-    executed: [], plan: { stages: [f.plan.stages[0], { ...f.plan.stages[1], instruction: OLD }, f.plan.stages[2]] } } } as never]);
+    executed: [], plan: { stages: [f.plan.stages[0], { ...f.plan.stages[1], instruction: OLD }] } } } as never]);
   expect(refused.ok).toBe(false);
 });
 
-it.each(['purpose', 'answer', 'charge', 'ending', 'segment', 'baseCheckpoint', 'replacement', 'replacedBy', 'graph', 'scope', 'criterion'])('the existing record decoder refuses unsupported %s', async element => {
+it.each(['purpose', 'answer', 'charge', 'ending', 'segment', 'baseCheckpoint', 'replacement', 'replacedBy', 'graph', 'criterion'])('the existing record decoder refuses unsupported %s', async element => {
   f = await stateFixture(); await f.admit();
   const raw = new DatabaseSync(f.database);
   let original = '';
@@ -128,7 +126,6 @@ it.each(['purpose', 'answer', 'charge', 'ending', 'segment', 'baseCheckpoint', '
     original = String(row.current);
     const current = JSON.parse(original);
     const extra: Record<string, unknown> = {
-      scope: {type:'gate_transition',stage:'gate',attempt:'Old',scope:'progress',outcome:'accepted',next:null,evidence:[]},
       criterion: {kind:'gate',answer:{outcome:'accepted',reason:'Old review',criteria:{correct:{status:'not_assessed',evidence:'Old evidence'}},findings:[],remainingWork:[]}},
       purpose: { ...f.plan.stages[0], purpose: 'plan' }, answer: { kind: 'plan', answer: {} }, charge: { charge: 'plan', address: {} }, ending: { ending: 'invalid_plan', address: {} },
       segment: { kind: 'attempt', invocation: 1, ending: 'invalid_plan' },
@@ -144,7 +141,7 @@ it.each(['purpose', 'answer', 'charge', 'ending', 'segment', 'baseCheckpoint', '
     }
 
     const kind = ['answer', 'criterion', 'ending'].includes(element) ? 'attempt' : element === 'charge' ? 'invocation'
-      : element === 'replacement' ? 'intent' : element === 'scope' ? 'transition' : null;
+      : element === 'replacement' ? 'intent' : null;
     if (kind) raw.prepare('INSERT INTO current_rows VALUES(?,?,?,?,?)').run(f.journal.root, kind, 'Unsupported',
       JSON.stringify(kind === 'attempt' && element !== 'ending' ? { answer: value }
         : kind === 'intent' ? { kind: 'guide', intervention: value } : value), 6);
@@ -153,6 +150,18 @@ it.each(['purpose', 'answer', 'charge', 'ending', 'segment', 'baseCheckpoint', '
   expect(await readProjection(f.journal)).toMatchObject({ ok: false });
   const cleanup = new DatabaseSync(f.database);
   try { cleanup.prepare('UPDATE runs SET current=? WHERE root=?').run(original, f.journal.root); cleanup.prepare("DELETE FROM current_rows WHERE root=? AND key='Unsupported'").run(f.journal.root); } finally { cleanup.close(); }
+});
+
+it('the journal decoder still refuses a recorded gate transition of a decomposed run', async () => {
+  f = await stateFixture(); await f.admit();
+  const raw = new DatabaseSync(f.database);
+  try {
+    const last = raw.prepare('SELECT * FROM events WHERE root=? ORDER BY seq DESC LIMIT 1').get(f.journal.root)!;
+    const row = { ...last, seq: Number(last.seq) + 1,
+      payload: JSON.stringify({ type: 'gate_transition', stage: 'gate', attempt: 'Old', scope: 'progress', outcome: 'accepted', next: null, evidence: [] }) };
+    raw.prepare(`INSERT INTO events (${Object.keys(row).join(',')}) VALUES (${Object.keys(row).map(() => '?').join(',')})`).run(...Object.values(row) as never[]);
+  } finally { raw.close(); }
+  expect(await readEvents(f.journal, 0)).toMatchObject({ ok: false });
 });
 
 it('refuses additional stored revisions through the row decoder', async () => {
@@ -190,7 +199,7 @@ it.each([
   { stages: [{ purpose: 'plan', after: [] }], answer: { kind: 'plan', answer: {} } },
   { nested: { charge: 'plan', address: {}, replacement: {}, ending: 'invalid_plan' } },
 ])('discards retired opaque metadata before decoding record owners: %j', async observations => {
-  f = await stateFixture(); await f.admit();
+  f = await stateFixture({ review: true }); await f.admit();
   writeOldBytes(observations);
   expect(await readEvents(f.journal, 0)).toMatchObject({ ok: true });
   expect(await readProjection(f.journal)).toMatchObject({ ok: true });

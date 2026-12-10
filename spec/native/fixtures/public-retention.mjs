@@ -36,17 +36,14 @@ import fs from 'node:fs';import {join} from 'node:path';import {providerProtocol
 await providerProtocol('codex',async message=>{
 const p=nativePrompt('codex',message);
 const kind=p.stage.purpose,root=process.env.RETENTION_ROOT,external=process.env.RETENTION_EXTERNAL;
-let answer;
-if(kind==='work'){
-  const label=fs.existsSync(join(root,'run-A-started'))?'B':'A';
-  fs.writeFileSync(join(p.project,'changed'),label+' changed bytes');fs.writeFileSync(join(p.project,'new'),label+' new bytes');fs.writeFileSync(join(external,'result'),label+' external bytes');
-  if(label==='A'){fs.writeFileSync(join(root,'run-A-started'),'yes');await new Promise(()=>setInterval(()=>{},1000));}
-  answer={status:'delivered',summary:'Wrote B bytes',caveats:[],remainingWork:[],blocks:null};
-}else{if(fs.readFileSync(join(external,'result'),'utf8')!=='B external bytes')throw Error('B bytes missing');answer={outcome:'accepted',reason:'Observed B bytes',criteria:{correct:{status:'pass',evidence:'B external bytes'}},findings:[],remainingWork:[]};}
+const label=fs.existsSync(join(root,'run-A-started'))?'B':'A';
+fs.writeFileSync(join(p.project,'changed'),label+' changed bytes');fs.writeFileSync(join(p.project,'new'),label+' new bytes');fs.writeFileSync(join(external,'result'),label+' external bytes');
+if(label==='A'){fs.writeFileSync(join(root,'run-A-started'),'yes');await new Promise(()=>setInterval(()=>{},1000));}
+const answer={status:'delivered',summary:'Wrote B bytes',caveats:[],remainingWork:[],blocks:null};
 console.log(JSON.stringify({type:'item.completed',item:{type:'agent_message',text:JSON.stringify({kind,answer})}}));console.log(JSON.stringify({type:'turn.completed',usage:{input_tokens:12,output_tokens:7,cached_input_tokens:0}}));
 });
 `,{mode:0o755});
-    const declaration={criteria:[{id:'correct',text:'Deliver bytes'}],inputs:[],outputs:[{path:'changed',kind:'file',existing:'replace'},{path:'new',kind:'file',existing:'replace'},{path:external,kind:'directory',existing:'replace'}],commands:[],results:[],allowBlocked:false};
+    const declaration={criteria:[{id:'correct',text:'Deliver bytes'}],inputs:[],outputs:[{path:'changed',kind:'file',existing:'replace'},{path:'new',kind:'file',existing:'replace'},{path:external,kind:'directory',existing:'replace'}],commands:[],results:[]};
     const brief=join(root,'brief.md'),config=join(root,'runtime.json');
     await fs.writeFile(brief,'---\n'+JSON.stringify(declaration)+'\n---\nWrite outputs.\n');
     await fs.writeFile(config,JSON.stringify({roles:['work','gate'].map(id=>({id,description:id,backend:'codex',model:'synthetic',effort:'low'}))}));
@@ -65,7 +62,7 @@ console.log(JSON.stringify({type:'item.completed',item:{type:'agent_message',tex
     await until(async()=>['complete','failed','parked','incomplete'].includes((await projection(runB)).status));
     assert.equal((await projection(runB)).status,'complete',JSON.stringify(await projection(runB)));
     await until(async()=>{const p=await projection(runB);return p.owners.every(row=>row.state==='dead');});
-    const reclaimed=await invoke(['land',runA]);assert.equal(reclaimed.exit,0,reclaimed.stderr);assert.match(JSON.parse(reclaimed.stdout).outputs.detail,/Unreviewed/);
+    const reclaimed=await invoke(['land',runA]);assert.equal(reclaimed.exit,0,reclaimed.stderr);assert.match(JSON.parse(reclaimed.stdout).outputs.detail,/not an accepted delivery/);
     const repeat=await invoke(['land',runA]);assert.equal(repeat.exit,0,repeat.stderr);
     assert.deepEqual(JSON.parse(reclaimed.stdout).outputs.artifacts,JSON.parse(repeat.stdout).outputs.artifacts);
     const delivery=JSON.parse(reclaimed.stdout).delivery;

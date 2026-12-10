@@ -5,7 +5,6 @@ import { describe, expect, it, vi } from 'vitest';
 import { z } from 'zod';
 import { stringify } from 'yaml';
 import { parseBrief, pathSchema, declaredPathSchema } from '../dist-rewrite/contract/brief.js';
-import { parsePlan } from '../dist-rewrite/contract/plan.js';
 import { answerSchema, type AnswerContext } from '../dist-rewrite/contract/answers.js';
 import { parseLaunch, parseSetupRequest, parseSetupEvidence, parseRunRef, parseRunObservation, parseIntervention, parseControlIntent,
  parseOperation, parsePublicRunStatus, parseRunStatusFile, parseRuntime } from '../dist-rewrite/contract/runtime.js';
@@ -22,24 +21,12 @@ function declaration() {
 function brief(value: unknown = declaration(), body = '# Goal\nKeep this exact text.\n') {
   return new TextEncoder().encode(`---\n${JSON.stringify(value)}\n---\n${body}`);
 }
-const planContext = { commandIds: ['check'], checkpointIds: ['safe'], roleIds: ['author', 'reviewer'] };
-function plan() {
-  return { stages: [
-      { id: 'work', role: 'author', purpose: 'work', after: [], instruction: 'Produce the deliverable.', },
-      { id: 'review', role: 'reviewer', purpose: 'gate', after: ['work'], commands: ['check'], repair: { stage: 'work', returnsTo: 'review' } },
-    ] };
-}
-const gateContext: AnswerContext = {
-  ...planContext, purpose: 'gate', criterionIds: ['c1'], resultIds: ['delivered'],
-  allowBlocked: false, final: true, revision: 'revision_a',
-};
-function gate() {
-  return { kind: 'gate', answer: {
-      outcome: 'accepted', reason: 'The evidence satisfies the brief.',
-      criteria: { c1: { status: 'pass', evidence: 'Observed independently.' } },
-      findings: [], remainingWork: [], result: 'delivered',
-    } };
-}
+const authorContext: AnswerContext = { purpose: 'work', criterionIds: ['c1'], resultIds: ['delivered'], revision: 'revision_a' };
+const reviewContext: AnswerContext = { ...authorContext, purpose: 'gate' };
+const work = (patch: object = {}) => ({ kind: 'work', answer: { status: 'delivered', summary: 'Written and run.', caveats: [],
+  remainingWork: [], blocks: null, result: 'delivered', ...patch } });
+const note = { reason: 'The total is wrong.', command: 'node check.js', output: 'expected 2, got 3' };
+const review = (patch: object = {}) => ({ kind: 'review', answer: { summary: 'Ran the checks.', findings: [note], ...patch } });
 it.each([
   [undefined,true], [['src/file.ts','data','tests/'],true],
   [[],false], [[''],false], [['/absolute'],false], [['../escape'],false], [['a/../b'],false],
@@ -82,23 +69,27 @@ it('a BOM or CRLF line endings change nothing about the declaration or the body 
 });
 
 describe('rewrite contract: exact brief declaration', () => {
-  it.each(['branches', 'roundDurationMs', 'runDurationMs'])('refuses invalid %s at brief admission', field => {
+  it('refuses an invalid runDurationMs at brief admission', () => {
     for (const value of [0, -1, 1.5, '2']) {
-      const parsed = parseBrief(brief({...declaration(), [field]:value}));
+      const parsed = parseBrief(brief({...declaration(), runDurationMs:value}));
       expect(parsed).toMatchObject({ok:false, detail:expect.stringContaining('Expected a positive integer')});
-      if (!parsed.ok) expect(parsed.detail).toContain(field);
+      if (!parsed.ok) expect(parsed.detail).toContain('runDurationMs');
     }
   });
-  it('admits one score on a required command and refuses other score declarations', () => {
-    const value = declaration();
-    const scored = {...value.commands[0], score:{direction:'min'}};
-    expect(parseBrief(brief({...value, commands:[scored]}))).toMatchObject({ok:true, value:{commands:[scored]}});
-    expect(parseBrief(brief({...value, commands:[scored, {...scored,id:'second'}]}))).toMatchObject({
-      ok:false, detail:expect.stringContaining('Only one command can declare score'),
-    });
-    expect(parseBrief(brief({...value, commands:[{...scored,required:false}]}))).toMatchObject({
-      ok:false, detail:expect.stringContaining('Only a required command can declare score'),
-    });
+  it('takes the review declaration from one optional boolean and still parses the former allowBlocked field', () => {
+    const { allowBlocked: _allowBlocked, ...without } = declaration();
+    expect(parseBrief(brief(without))).toMatchObject({ ok: true });
+    for (const value of [true, false]) {
+      expect(parseBrief(brief({ ...without, review: value }))).toMatchObject({ ok: true, value: { review: value } });
+      expect(parseBrief(brief({ ...without, allowBlocked: value }))).toMatchObject({ ok: true, value: { allowBlocked: value } });
+    }
+    expect(parseBrief(brief({ ...without, review: 'yes' })).ok).toBe(false);
+  });
+  it.each([
+    ['branches', { branches: 2 }], ['roundDurationMs', { roundDurationMs: 1000 }],
+    ['score', { commands: [{ id: 'check', argv: ['node', 'check.js'], env: {}, inputs: ['data'], required: true, score: { direction: 'min' } }] }],
+  ])('refuses the removed %s declaration by name', (name, patch) => {
+    expect(parseBrief(brief({ ...declaration(), ...patch }))).toMatchObject({ ok: false, detail: expect.stringContaining(name) });
   });
   it('takes the continuation decision from a Boolean on each declared result', () => {
     const authored = declaration();
@@ -173,54 +164,36 @@ describe('rewrite contract: exact brief declaration', () => {
   });
   // Only what the engine acts on is checked; report content is only quoted back, so it cannot void the answer.
   const reported = ['dir/', '../x', 'docs//file', './a', 'a\\b', ''];
-  it('admits an accepting verdict whatever spelling its findings report, verbatim', () => {
-    const value = { ...gate(), answer: { ...gate().answer,
-      findings: [{ id: 'f1', paths: ['data/input.txt'], reason: 'Evidence.', criterionIds: ['c1'], class: 'advisory' },
-        { id: 'f2', paths: reported, reason: 'Scratch left behind.', criterionIds: [], class: 'advisory' }] } };
-    expect(answerSchema(gateContext).parse(value)).toEqual({ ok: true, value });
-    const work = { kind: 'work', answer: { status: 'blocked', summary: 'No device.', caveats: [], remainingWork: [],
-      blocks: { criterionIds: ['c1'], paths: reported } } };
-    expect(answerSchema({ ...gateContext, purpose: 'work' }).parse(work)).toEqual({ ok: true, value: work });
-  });
-  const note = { id: 'f1', paths: ['a'], reason: 'Note.', criterionIds: ['c1'], class: 'advisory' };
   const absent = '(not sent as text)';
   // Deep enough that any recursive read or serialization of it overflows the stack.
   const deep: unknown = JSON.parse('['.repeat(7500) + ']'.repeat(7500));
+  it('admits an author block report whatever spelling its paths use, verbatim', () => {
+    const value = { kind: 'work', answer: { status: 'blocked', summary: 'No device.', caveats: [], remainingWork: [],
+      blocks: { criterionIds: ['c1'], paths: reported }, result: 'delivered' } };
+    expect(answerSchema(authorContext).parse(value)).toEqual({ ok: true, value });
+  });
   it.each([
-    ['a malformed ID', { id: '1: scratch' }, { id: '1: scratch' }],
-    ['an undeclared criterion ID', { criterionIds: ['the report'] }, { criterionIds: ['the report'] }],
-    ['an empty reason', { reason: '' }, { reason: '' }],
-    ['a numeric path element', { paths: ['a', 7] }, { paths: [absent] }],
-    ['paths that are not a list', { paths: 'dir/' }, { paths: [absent] }],
     ['a structured reason', { reason: { line: 3 } }, { reason: absent }],
-    ['deeply nested fields', { id: deep, paths: deep, reason: deep, criterionIds: deep, severity: deep },
-      { id: absent, paths: [absent], reason: absent, criterionIds: [absent] }],
-    ['only a class', { id: undefined, paths: undefined, reason: undefined, criterionIds: undefined },
-      { id: absent, paths: [absent], reason: absent, criterionIds: [absent] }],
-  ])('keeps an accepting verdict whose finding has %s', (_name, sent, kept) => {
-    const parsed = answerSchema(gateContext).parse({ ...gate(), answer: { ...gate().answer, findings: [{ ...note, ...sent }] } });
-    expect(parsed).toEqual({ ok: true, value: { ...gate(), answer: { ...gate().answer, findings: [{ ...note, ...kept }] } } });
+    ['a numeric command', { command: 7 }, { command: '' }],
+    ['no output', { output: undefined }, { output: '' }],
+    ['deeply nested fields', { reason: deep, command: deep, output: deep, severity: deep }, { reason: absent, command: '', output: '' }],
+  ])('keeps a review finding that has %s', (_name, sent, kept) => {
+    const parsed = answerSchema(reviewContext).parse(review({ findings: [{ ...note, ...sent }] }));
+    expect(parsed).toEqual({ ok: true, value: review({ findings: [{ ...note, ...kept }] }) });
   });
-  it('never refuses or converts the other reported content of a gate or work answer', () => {
-    expect(answerSchema(gateContext).parse({ ...gate(), answer: { ...gate().answer, reason: deep, remainingWork: 'Later.',
-      criteria: { c1: { status: 'pass' } } } })).toMatchObject({ ok: true, value: { answer: { reason: absent, remainingWork: [absent],
-      criteria: { c1: { status: 'pass', evidence: absent } } } } });
-    expect(answerSchema({ ...gateContext, purpose: 'work' }).parse({ kind: 'work', answer: { status: 'blocked', summary: 5,
-      caveats: null, remainingWork: [1], blocks: 'no device' } })).toEqual({ ok: true, value: { kind: 'work', answer: { status: 'blocked',
-      summary: absent, caveats: [absent], remainingWork: [absent], blocks: null } } });
+  it('never refuses or converts the other reported content of a review or work answer', () => {
+    expect(answerSchema(reviewContext).parse(review({ summary: deep }))).toEqual({ ok: true, value: review({ summary: absent }) });
+    expect(answerSchema(authorContext).parse(work({ status: 'blocked', summary: 5, caveats: null, remainingWork: [1], blocks: 'no device' })))
+      .toEqual({ ok: true, value: work({ status: 'blocked', summary: absent, caveats: [absent], remainingWork: [absent], blocks: null }) });
   });
   it.each([
-    ['unknown outcome', { outcome: 'approved' }],
-    ['missing criterion verdict', { criteria: {} }],
-    ['criterion without a status', { criteria: { c1: { evidence: 'Ran it.' } } }],
-    ['blocking finding on acceptance', { findings: [{ ...note, class: 'regression' }] }],
-    ['finding without a class', { findings: [{ ...note, class: undefined }] }],
-    ['finding that is not an object', { findings: ['Scratch left behind.'] }],
+    ['a finding that is not an object', { findings: ['Scratch left behind.'] }],
     ['findings that are not a list', { findings: note }],
-    ['undeclared result', { result: 'undeclared' }],
-  ])('still refuses a malformed verdict: %s', (_name, patch) => {
-    expect(answerSchema(gateContext).parse(gate()).ok).toBe(true);
-    expect(answerSchema(gateContext).parse({ ...gate(), answer: { ...gate().answer, ...patch } }).ok).toBe(false);
+    ['no findings list', { findings: undefined }],
+    ['a verdict outcome', { outcome: 'accepted' }],
+  ])('refuses a review answer with %s', (_name, patch) => {
+    expect(answerSchema(reviewContext).parse(review()).ok).toBe(true);
+    expect(answerSchema(reviewContext).parse(review(patch)).ok).toBe(false);
   });
   it('admits explicitly declared external inputs and outputs without granting physical access', () => {
     const value = { ...declaration(),
@@ -231,131 +204,34 @@ describe('rewrite contract: exact brief declaration', () => {
   });
 
 });
-describe('rewrite contract: configured graph identities', () => {
-  it('refuses an id outside the context and names it, listing the admissible ids', () => {
-    const stage = (patch: object) => ({ stages: [{ ...plan().stages[0], ...patch }, plan().stages[1]] });
-    for (const [patch, kind, ids] of [[{ role: 'missing' }, 'role', 'author, reviewer'],
-      [{ commands: ['missing'] }, 'command', 'check']] as const) {
-      const refused = parsePlan(stage(patch), planContext);
-      expect(refused).toMatchObject({ ok: false, detail: expect.stringContaining(`Unknown ${kind} id missing; admissible ${kind} ids: ${ids}`) });
-    }
-    expect(parsePlan(stage({ role: 'missing' }), { ...planContext, roleIds: [] })).toMatchObject({ ok: false, detail: expect.stringContaining('admissible role ids: none') });
-  });
-});
-it('a gate carries no instruction', () => {
-  expect(parsePlan({ stages: [plan().stages[0], { ...plan().stages[1], instruction: 'Invalid gate instruction' }] }, planContext).ok).toBe(false);
-});
 it('declares decomposition with one optional boolean brief field', () => {
   expect(parseBrief(brief()).ok && (parseBrief(brief()) as any).value.decompose).toBeUndefined();
   expect(parseBrief(brief({ ...declaration(), decompose: true }))).toMatchObject({ ok: true, value: { decompose: true } });
   expect(parseBrief(brief({ ...declaration(), decompose: false }))).toMatchObject({ ok: true, value: { decompose: false } });
   expect(parseBrief(brief({ ...declaration(), decompose: 'yes' })).ok).toBe(false);
 });
-describe('rewrite contract: executable graph and repair references', () => {
-  it('admits ordinary work and an independent gate with an explicit repair return', () => {
-    expect(parsePlan(plan(), planContext)).toMatchObject({ ok: true, value: plan() });
-  });
-  const badPlans: [
-    string,
-    unknown
-  ][] = [
-    ['missing work instruction', {stages:[{id:'work',role:'author',purpose:'work',after:[]}]}],
-    ['duplicate stage identity', { stages: [plan().stages[0], plan().stages[0]] }],
-    ['missing dependency', { stages: [{ ...plan().stages[0], after: ['missing'] }] }],
-    ['duplicate dependency', { stages: [plan().stages[0], { ...plan().stages[1], after: ['work', 'work'] }] }],
-    ['dependency cycle', { stages: [{ ...plan().stages[0], after: ['review'] }, plan().stages[1]] }],
-    ['unknown role', { stages: [{ ...plan().stages[0], role: 'undeclared' }] }],
-    ['unknown command', { stages: [plan().stages[0], { ...plan().stages[1], commands: ['undeclared'] }] }],
-    ['duplicate command', { stages: [plan().stages[0], { ...plan().stages[1], commands: ['check', 'check'] }] }],
-    ['unknown checkpoint base', { stages: [{ ...plan().stages[0], baseCheckpoint: 'undeclared' }] }],
-    ['missing repair target', { stages: [plan().stages[0], { ...plan().stages[1], repair: { stage: 'missing', returnsTo: 'review' } }] }],
-    ['gate repair target', { stages: [plan().stages[0], { ...plan().stages[1], repair: { stage: 'review', returnsTo: 'review' } }] }],
-    ['wrong repair return', { stages: [plan().stages[0], { ...plan().stages[1], repair: { stage: 'work', returnsTo: 'work' } }] }],
-    ['repair depends on rejecting gate', { stages: [plan().stages[0], { ...plan().stages[1], repair: { stage: 'repair',
-     returnsTo: 'review' } }, { ...plan().stages[0], id: 'repair', after: ['review'] }] }],
-    ['retired purpose', { stages: [{ ...plan().stages[0], purpose: 'choose' }] }],
-    ['planner artifact grammar', { stages: [{ ...plan().stages[0], products: [] }] }],
-    ['unknown plan field', { ...plan(), products: [] }],
-  ];
-  it.each(badPlans)('refuses %s', (_name, value) => {
-    expect(parsePlan(value, planContext).ok).toBe(false);
-  });
-});
 describe('rewrite contract: one typed answer owner', () => {
-  const pending = { status: 'not_assessed', reason: 'pending_work', evidence: 'The declared later work has not run.' };
-  const blocker = { id: 'f1', class: 'criterion_unmet', paths: [], reason: 'Unmet.', criterionIds: ['c1'] };
-  const failed = { status: 'fail', evidence: 'A declared criterion remains unsatisfied.' };
-  const gateCases: [
-    string,
-    AnswerContext,
-    unknown,
-    boolean
-  ][] = [
-    ['final accepted', gateContext, gate(), true],
-    ['missing criterion', gateContext, { ...gate(), answer: { ...gate().answer, criteria: {} } }, false],
-    ['extra criterion', gateContext, { ...gate(), answer: { ...gate().answer, criteria: { ...gate().answer.criteria,
-     extra: gate().answer.criteria.c1 } } }, false],
-    ['pending intermediate', { ...gateContext, final: false }, { ...gate(), answer: { ...gate().answer, criteria: { c1: pending },
-     result: undefined } }, false],
-    ['pending final', gateContext, { ...gate(), answer: { ...gate().answer, criteria: { c1: pending } } }, false],
-    ['failed full acceptance', gateContext, { ...gate(), answer: { ...gate().answer, criteria: { c1: failed } } }, false],
-    ['unpermitted blocked acceptance', gateContext, { ...gate(), answer: { ...gate().answer, outcome: 'accepted_blocked', criteria: {
-     c1: failed } } }, false],
-    ['permitted blocked acceptance', { ...gateContext, allowBlocked: true }, { ...gate(), answer: { ...gate().answer,
-     outcome: 'accepted_blocked' } }, true],
-    ['unknown result label', gateContext, { ...gate(), answer: { ...gate().answer, result: 'undeclared' } }, false],
-    ['required final result', gateContext, { ...gate(), answer: { ...gate().answer, result: undefined } }, false],
-    ['intermediate result label', { ...gateContext, final: false }, gate(), false],
-    ['rejected result label', gateContext, { ...gate(), answer: { ...gate().answer, outcome: 'rejected_repairable', criteria: {
-     c1: failed }, findings: [blocker] } }, true],
-    ['unknown outcome', gateContext, { ...gate(), answer: { ...gate().answer, outcome: 'maybe' } }, false],
-    ['unknown nested answer field', gateContext, { ...gate(), answer: { ...gate().answer, effectivePass: true } }, false],
-    ['unknown criterion field', gateContext, { ...gate(), answer: { ...gate().answer, criteria: { c1: { ...gate().answer.criteria.c1,
-     score: 1 } } } }, false],
-    ['wrong purpose envelope', { ...gateContext, purpose: 'work' }, gate(), false],
-  ];
-  it('refuses a repairable rejection without a blocking finding on receipt only; the wire schema is unchanged', () => {
-    const value = { ...gate(), answer: { ...gate().answer, outcome: 'rejected_repairable', criteria: { c1: failed } } };
-    const schema = answerSchema(gateContext);
-    expect(schema.parse(value).ok).toBe(false);
-    expect(z.fromJSONSchema(schema.json).safeParse(value).success).toBe(true);
-  });
-  it.each(gateCases)('%s', (_name, context, value, admitted) => {
-    const schema = answerSchema(context);
+  it.each([
+    ['an author answer', authorContext, work(), true],
+    ['an author answer with an unlisted status', authorContext, work({ status: 'accepted' }), false],
+    ['an author answer without a result label', authorContext, work({ result: undefined }), false],
+    ['an author answer with an undeclared result label', authorContext, work({ result: 'undeclared' }), false],
+    ['no result label when the brief declares none', { ...authorContext, resultIds: [] }, work({ result: undefined }), true],
+    ['a result label when the brief declares none', { ...authorContext, resultIds: [] }, work(), false],
+    ['an unknown author field', authorContext, work({ passed: true }), false],
+    ['a review answer', reviewContext, review(), true],
+    ['a review with no findings', reviewContext, review({ findings: [] }), true],
+    ['a review answering the author', authorContext, review(), false],
+    ['an author answer to the review', reviewContext, work(), false],
+  ] as const)('%s', (_name, context, value, admitted) => {
+    const schema = answerSchema(context as AnswerContext);
     expect(schema.parse(value).ok).toBe(admitted);
     expect(z.fromJSONSchema(schema.json).safeParse(value).success).toBe(admitted);
   });
-  const labelCases = [
-    [true, ['delivered'], 'accepted', 'delivered', true],
-    [true, ['delivered'], 'accepted', undefined, false],
-    [true, ['delivered'], 'accepted_blocked', 'delivered', true],
-    [true, ['delivered'], 'accepted_blocked', undefined, false],
-    [true, ['delivered'], 'rejected_repairable', undefined, true],
-    [true, ['delivered'], 'rejected_repairable', 'delivered', true],
-    [true, ['delivered'], 'rejected_irreparable', undefined, true],
-    [true, ['delivered'], 'rejected_irreparable', 'delivered', true],
-    [false, ['delivered'], 'accepted', undefined, true],
-    [false, ['delivered'], 'accepted', 'delivered', false],
-    [true, [], 'accepted', undefined, true],
-    [true, [], 'accepted', 'delivered', false],
-    [true, ['delivered'], 'accepted', 'unknown', false],
-    [true, ['delivered'], 'accepted', ['delivered'], false],
-  ] as const;
-  it.each(labelCases)('result grammar final=%s labels=%j outcome=%s result=%j', (final, resultIds, outcome, result, expected) => {
-    const schema = answerSchema({ ...gateContext, final, resultIds: [...resultIds], allowBlocked: true });
-    const value = { ...gate(), answer: { ...gate().answer, outcome, result, findings: outcome === 'rejected_repairable' ? [blocker] : [] } };
-    expect(schema.parse(value).ok).toBe(expected);
-    expect(z.fromJSONSchema(schema.json).safeParse(value).success).toBe(expected);
-  });
-  it('author evidence is admitted without treating its prose as an engine outcome', () => {
-    const value = { kind: 'work', answer: { status: 'environment_gap', summary: 'accepted', caveats: [],
-     remainingWork: ['Criterion needs another environment.'], blocks: { criterionIds: ['c1'], paths: ['data/input.txt'] } } };
-    expect(answerSchema({ ...gateContext, purpose: 'work' }).parse(value)).toMatchObject({ ok: true, value });
-  });
   it.each([
-    ['duplicate criteria', { ...gateContext, criterionIds: ['c1', 'c1'] }],
-    ['invalid criterion identity', { ...gateContext, criterionIds: ['criterion.with.dot'] }],
-    ['duplicate command context', { ...gateContext, commandIds: ['check', 'check'] }],
+    ['duplicate criteria', { ...reviewContext, criterionIds: ['c1', 'c1'] }],
+    ['invalid criterion identity', { ...reviewContext, criterionIds: ['criterion.with.dot'] }],
+    ['duplicate results', { ...authorContext, resultIds: ['delivered', 'delivered'] }],
   ])('refuses schema generation with %s', (_name, context) => {
     expect(() => answerSchema(context)).toThrow();
   });
@@ -556,9 +432,6 @@ it('retires nested command keys identically in public parsing, admission and rec
     expect(admittedBriefSchema.parse({ bytes: ref, digest: ref.sha256, declaration: recorded }).declaration.commands).toEqual([command]);
   }
   expect(parseBrief(brief({ ...declaration(), commands: [{ ...command, surprise: true }] })).ok).toBe(false);
-  const original = plan();
-  expect(parsePlan(original, planContext).ok).toBe(true);
-  expect(parsePlan({ stages: [original.stages[0], { ...original.stages[1], unconfined: true }] }, planContext).ok).toBe(false);
 });
 it('retires runtime sandbox keys together with one visible advisory and still rejects unrelated keys', () => {
   const roles = [{ id: 'role', backend: 'codex', model: 'fixture', effort: 'low', description: '' }];
@@ -599,25 +472,11 @@ it('decodes historical authority/setup DTOs and omits sandbox fields from new se
 });
 
 it('retires historical relation fields without exposing them to new authors',()=>{
-  const legacy={...plan(),observations:{arbitrary:'retired data'}};
-  expect(parsePlan(legacy,planContext)).toEqual({ok:true,value:plan()});
-  const work={kind:'work',answer:{status:'delivered',summary:'Historical work',caveats:[],remainingWork:[],blocks:null}};
-  const schema=answerSchema({...gateContext,purpose:'work'});
+  const sent = work();
+  const schema=answerSchema(authorContext);
   expect(JSON.stringify(schema.json)).not.toContain('observations');
-  expect(schema.parse({...work,answer:{...work.answer,observations:'ignored'}})).toEqual({ok:true,value:work});
-  expect(schema.parse({...work,answer:{...work.answer,surprise:true}}).ok).toBe(false);
-});
-
-
-
-it('keeps unknown plan and stage object keys as strict-schema refusal Results after retirement', () => {
-  for (const key of ['constructor', 'toString']) {
-    const proposal = plan();
-    for (const value of [{ ...proposal, [key]: { unexpected: true } },
-      { ...proposal, stages: [{ ...proposal.stages[0], [key]: { unexpected: true } }, ...proposal.stages.slice(1)] }]) {
-      expect(parsePlan(value, planContext)).toMatchObject({ ok: false, kind: 'invalid', detail: expect.stringContaining(key) });
-    }
-  }
+  expect(schema.parse({...sent,answer:{...sent.answer,observations:'ignored'}})).toEqual({ok:true,value:sent});
+  expect(schema.parse({...sent,answer:{...sent.answer,surprise:true}}).ok).toBe(false);
 });
 
 // Literal expected rows are independent of the production predicates.
@@ -714,11 +573,10 @@ describe('rewrite contract: answer fields carry their own meaning', () => {
     return found;
   }
   it.each([
-    ['work', { ...gateContext, purpose: 'work' }],
-    ['gate with results and blocking allowed', { ...gateContext, allowBlocked: true }],
-    ['progress gate', { ...gateContext, final: false }],
+    ['work', authorContext],
+    ['review', reviewContext],
   ] as const)('describes every %s field', (_name, context) => {
-    expect(undescribed(answerSchema(context as AnswerContext).json as Node)).toEqual([]);
+    expect(undescribed(answerSchema(context).json as Node)).toEqual([]);
   });
 });
 
@@ -807,5 +665,14 @@ it('decodes fixed status graphs and their pending subsets at both wire boundarie
       const pending = definitions.filter((_,index) => mask & (1 << index));
       expect(decode({...wireStatus('Run','pending'),stages:rows,plan:{revision:'Revision',pending:{stages:pending}}}).ok).toBe(true);
     }
+  }
+});
+
+it.each(['passed', 'check_not_passed', 'unverified', 'review_findings'] as const)(
+  'reads delivery %s and the author claim as optional status fields at both wire boundaries', delivery => {
+  const value = { ...wireStatus('Run', 'complete'), stopReason: 'completed' as const, currentStage: null, delivery, authorResult: 'delivered' };
+  for (const parse of [parseRunStatusFile, parsePublicRunStatus]) {
+    expect(parse(value)).toMatchObject({ ok: true, value: { delivery, authorResult: 'delivered' } });
+    expect(parse({ ...value, delivery: 'accepted' })).toMatchObject({ ok: false });
   }
 });

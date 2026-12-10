@@ -1,7 +1,7 @@
-import {planGraph} from '../contract/plan.js';
+import { deliveryFacts, type RoundCheck } from '../contract/delivery.js';
 import { stageNeedsCorrection } from '../contract/status.mjs';
 import { ignoreRetired } from '../contract/brief.js';
-import { commandEvidenceLabel, commandBasis, commandReceiptSchema, processClosed, workUsable } from '../contract/runtime.js';
+import { commandBasis, commandReceiptSchema, processClosed } from '../contract/runtime.js';
 import { performOperation } from '../host/process.js';
 import { DatabaseSync } from 'node:sqlite';
 import { constants, realpathSync, lstatSync, mkdirSync, openSync, closeSync, fsyncSync, existsSync, rmSync } from 'node:fs';
@@ -20,9 +20,9 @@ import { basename, dirname, join, resolve, isAbsolute } from 'node:path';
 import { isDeepStrictEqual } from 'node:util';
 import { parseIntervention, parseRunStatusFile, parseSetupRequest, parseRunRef, parseSetupEvidence, parseLaunch, parseControlIntent, parseOperation, parseRunObservation }
   from '../contract/runtime.js';
-import type { ActiveInterval, AttemptReceipt, Checkpoint, CommandKey, CommandReceipt, Conclusion, ControlIntent, GateTransition, Journal,
+import type { ActiveInterval, AttemptReceipt, Checkpoint, CommandKey, CommandReceipt, Conclusion, ControlIntent, Journal,
   JournalEvent as BaseJournalEvent, JournalPayload as BaseJournalPayload, Launch, Invocation, Operation, OutputReceipt, Owner, OwnerState, Reservation, RunProjection, RunStatus,
-  StageState, StageSegment, Backstop, RunObligation, RunAuthority, RoundEvaluation, RoundRow } from '../contract/runtime.js';
+  StageState, StageSegment, Backstop, RunObligation, RunAuthority } from '../contract/runtime.js';
 import { type AdmittedPlan } from '../contract/plan.js';
 import { validateRecordRef } from './evidence.js';
 import { reclaimTargets } from './held.js';
@@ -49,25 +49,24 @@ const invocationSiteSchema = z.union([addressSchema.extend({ kind: z.literal('st
 z.strictObject({ kind: z.enum(['setup', 'final']), run: idSchema })]);
 const invocationSchema = z.strictObject({
   charge: z.enum(['work', 'technical', 'correction', 'continuation', 'command']), address: invocationSiteSchema,
-  branch: z.strictObject({ batch: idSchema, number: natural.positive() }).optional(),
-}).refine(invocation => invocation.charge === 'command' ? !invocation.branch : invocation.address.kind === 'stage');
+}).refine(invocation => invocation.charge === 'command' || invocation.address.kind === 'stage');
 const reservationSchema = z.strictObject({
   key: keySchema, identity: idSchema, invocation: invocationSchema,
   state: z.enum(['reserved', 'uncertain', 'committed', 'closed-unmeasured']), receipt: commandSchema.optional(),
 }).refine(reservation => (reservation.state === 'committed') === (reservation.receipt !== undefined));
 const checkpointSchema = z.preprocess(value => ignoreRetired(value, 'checkpoint'), z.strictObject({
-  id: idSchema, address: addressSchema, parent: idSchema.nullable(), copyIdentity: z.string().regex(/^\d+:\d+$/).optional(),
+  id: idSchema, address: addressSchema, parent: idSchema.nullable(),
   state: z.enum(['safe', 'quarantined']), manifest: refSchema, tree: hash, brief: hash,
   inputHashes: z.array(refSchema), evidence: z.array(refSchema)
 }));
 const outputSchema = z.strictObject({ preserved: z.boolean(), artifacts: z.array(refSchema), detail: z.string(),
-  released: z.array(declaredPathSchema).optional(), disposition: z.enum(['reviewed', 'unreviewed']).optional(),
-  continuedFrom: idSchema.optional() });
+  released: z.array(declaredPathSchema).optional(), disposition: z.enum(['reviewed', 'unreviewed']).optional() });
 const conclusionSchema = z.strictObject({
   status: z.enum(['pending', 'running', 'parked', 'complete', 'accepted_blocked', 'incomplete', 'failed', 'escalated', 'cancelled']),
   reason: z.enum(['completed', 'accepted_blocked', 'gate_irreparable', 'command_missing', 'command_nonzero', 'command_unfinished',
     'outputs_unpreserved', 'backstop', 'attempt_failed', 'contract_refused', 'isolation_refused', 'cancelled', 'run_limit', 'recovery_unknown', 'closure_unconfirmed', 'accounting_unsettled', 'claim_unreleased']),
   detail: z.string(), authoredGate: refSchema.optional(), cause: z.literal('resume_refused').optional(),
+  delivery: z.enum(['passed', 'check_not_passed', 'unverified', 'review_findings']).optional(),
 }).refine(conclusion => ({
   pending: [], running: [], parked: ['backstop', 'attempt_failed', 'recovery_unknown', 'closure_unconfirmed', 'accounting_unsettled', 'claim_unreleased', 'command_unfinished'], complete: ['completed'],
   accepted_blocked: ['accepted_blocked'],
@@ -80,12 +79,15 @@ const stageCommon = {
   skills: z.array(idSchema).optional(), // Historical records only.
   commands: z.array(idSchema).optional()
 };
+const workNode = z.strictObject({ ...stageCommon, id: z.literal('work'), instruction: z.string().min(1), purpose: z.literal('work'), after: z.tuple([]) });
+const gateNode = z.strictObject({ ...stageCommon, id: z.literal('gate'), purpose: z.literal('gate'), after: z.tuple([z.literal('work')]), commands: z.array(idSchema) });
+// The author alone, or the author and one review. Earlier engines recorded a gate with a repair stage.
 const planSchema = z.preprocess(value => ignoreRetired(value, 'plan'), z.strictObject({
-  stages: z.tuple([
-    z.strictObject({ ...stageCommon, id: z.literal('work'), instruction: z.string().min(1), purpose: z.literal('work'), after: z.tuple([]) }),
-    z.strictObject({ ...stageCommon, id: z.literal('gate'), purpose: z.literal('gate'), after: z.tuple([z.literal('work')]), commands: z.array(idSchema),
-      repair: z.strictObject({ stage: z.literal('repair'), returnsTo: z.literal('gate') }) }),
-    z.strictObject({ ...stageCommon, id: z.literal('repair'), instruction: z.string().min(1), purpose: z.literal('work'), after: z.tuple([]) }),
+  stages: z.union([
+    z.tuple([workNode]),
+    z.tuple([workNode, gateNode]),
+    z.tuple([workNode, gateNode.extend({ repair: z.strictObject({ stage: z.literal('repair'), returnsTo: z.literal('gate') }) }),
+      z.strictObject({ ...stageCommon, id: z.literal('repair'), instruction: z.string().min(1), purpose: z.literal('work'), after: z.tuple([]) })]),
   ])
 }));
 const admittedPlanSchema = z.strictObject({ revision: idSchema, plan: planSchema, digest: hash, executed: z.array(refSchema) });
@@ -100,6 +102,12 @@ const stageAnswerSchema = z.union([
         status: z.enum(['delivered', 'blocked', 'environment_gap']), summary: z.string(),
         caveats: z.array(z.string()), remainingWork: z.array(z.string()),
         blocks: z.strictObject({ criterionIds: z.array(z.string()), paths: z.array(z.string()) }).nullable(),
+        result: idSchema.optional(),
+      })
+    }),
+    z.strictObject({
+      kind: z.literal('review'), answer: z.strictObject({
+        summary: z.string(), findings: z.array(z.strictObject({ reason: z.string(), command: z.string(), output: z.string() })),
       })
     }),
     z.strictObject({
@@ -127,6 +135,12 @@ const attemptSchema = z.preprocess(value => ignoreRetired(value, 'attempt'), z.s
   reusedCommands: z.array(z.strictObject({receipt:commandSchema, sourceTree:hash, source:z.strictObject({stage:idSchema,attempt:idSchema,invocation:z.number().int().positive().optional()}), dependencyIntersection:z.tuple([]).optional()})).optional(),
   inputChars: natural.nullable(), guidance: z.preprocess(value => typeof value === 'string' ? [value] : value, z.array(idSchema)).optional()
 }));
+/** Read grammar only: earlier engines recorded a transition per gate verdict, and their journals stay readable. */
+const gateTransitionSchema = z.strictObject({
+  type: z.literal('gate_transition'), stage: idSchema, attempt: idSchema,
+  outcome: z.enum(['accepted', 'accepted_blocked', 'rejected_repairable', 'rejected_irreparable']), next: idSchema.nullable(),
+  evidence: z.array(refSchema)
+});
 const baselinesSchema = z.strictObject({ inputs: z.array(refSchema), outputs: z.array(refSchema), tree: hash.optional() });
 const obligationSchema = z.strictObject({
   kind: z.enum(['closure-unconfirmed', 'accounting-unsettled', 'claim-unreleased']), detail: z.string(), owner: ownerSchema.optional(),
@@ -149,8 +163,6 @@ const schemas: Partial<Record<JournalPayload['type'], z.ZodType>> = {
   }),
   invocation_reserved: z.strictObject({ type: z.literal('invocation_reserved'), invocation: invocationSchema }),
   attempt_received: z.strictObject({ type: z.literal('attempt_received'), receipt: attemptSchema }),
-  outcome_settled: z.strictObject({ type: z.literal('outcome_settled'), address: addressSchema, obligation: z.string(), completed: z.boolean(),
-    backstop: backstopSchema }),
   attempt_settled: z.strictObject({ type: z.literal('attempt_settled'), receipt: attemptSchema }),
   command_reserved: z.strictObject({ type: z.literal('command_reserved'), reservation: reservationSchema }),
   command_activity: z.strictObject({ type: z.literal('command_activity'), owner: ownerSchema, key: keySchema, state: z.enum(['observing','progress','quiet','unknown']),
@@ -158,15 +170,8 @@ const schemas: Partial<Record<JournalPayload['type'], z.ZodType>> = {
   command_limit: z.strictObject({ type: z.literal('command_limit'), key: keySchema }),
   command: z.strictObject({ type: z.literal('command'), receipt: commandSchema }),
   checkpoint: z.strictObject({ type: z.literal('checkpoint'), checkpoint: checkpointSchema }),
-  baseline_started: z.strictObject({ type: z.literal('baseline_started'), checkpoint: idSchema, startedAt: z.iso.datetime() }),
-  baseline_measured: z.strictObject({ type: z.literal('baseline_measured'), measurement: z.strictObject({ score: z.number().nullable(), wallMs: natural }) }),
-  round_evaluated: z.strictObject({ type: z.literal('round_evaluated'), evaluation: z.strictObject({
-    round: natural.positive(), checkpoint: idSchema, candidates: z.array(z.strictObject({
-      address: addressSchema, branch: natural.positive(), score: z.number().nullable(),
-      outcome: z.enum(['measured', 'command_failed', 'author_failed']),
-    })).min(1),
-    measurement: z.strictObject({ wallMs: natural, accepted: z.boolean() }).optional(),
-  }) }),
+  round_checked: z.strictObject({ type: z.literal('round_checked'), round: natural.positive(), address: addressSchema, checkpoint: idSchema,
+    check: z.enum(['passed', 'failed', 'none']), detail: z.string().optional() }),
   checkpoint_restore_started: z.strictObject({ type: z.literal('checkpoint_restore_started'), checkpoint: idSchema }),
   checkpoint_materialized: z.strictObject({ type: z.literal('checkpoint_materialized'), checkpoint: idSchema }),
   preparation_ended: z.strictObject({ type: z.literal('preparation_ended'), state: z.enum(['refused', 'cancelled']), detail: z.string() }),
@@ -177,11 +182,6 @@ const schemas: Partial<Record<JournalPayload['type'], z.ZodType>> = {
   outputs_preserved: z.strictObject({ type: z.literal('outputs_preserved'), receipt: outputSchema }),
   stage_settled: z.strictObject({ type: z.literal('stage_settled'), stage: idSchema, state: z.enum(['pending', 'running', 'settled', 'skipped']),
     evidence: z.array(refSchema) }),
-  gate_transition: z.strictObject({
-    type: z.literal('gate_transition'), stage: idSchema, attempt: idSchema,
-    outcome: z.enum(['accepted', 'accepted_blocked', 'rejected_repairable', 'rejected_irreparable']), next: idSchema.nullable(),
-      evidence: z.array(refSchema)
-  }),
   active_time_opened: z.strictObject({
     type: z.literal('active_time_opened'), interval: z.strictObject({
       id: idSchema, owner: ownerSchema,
@@ -231,7 +231,7 @@ export function pendingGuidance(projection: Pick<RunProjection,'intents'|'guideD
   return projection.intents.filter(intent=>pending.has(intent.id));
 }
 const activityKey = (invocation: Invocation, command?: string): string => JSON.stringify([invocation.charge === 'command' ? 'command' : 'invocation',
-  invocation.address.kind === 'stage' ? invocation.address.stage : null,command,...(invocation.branch ? [invocation.branch.number] : [])]);
+  invocation.address.kind === 'stage' ? invocation.address.stage : null,command]);
 const equal = (left: unknown, right: unknown): boolean => isDeepStrictEqual(left, right);
 // SQL reduction and readers share the pure reducer; no reader owns a second state list.
 export { nextLifecycle, lifecycle, isFinal } from '../contract/lifecycle.mjs';
@@ -268,31 +268,21 @@ export const attemptOpen = (projection: Pick<RunProjection, 'closedInvocations'>
 export const pendingReceipts = (projection: Pick<RunProjection, 'received' | 'attempts' | 'stageStates'>): readonly AttemptReceipt[] =>
   projection.received.filter(raw => !projection.attempts.some(receipt => equal(receipt.address, raw.address))
     && !projection.stageStates.some(stage => stage.stage === raw.address.stage && stage.state === 'skipped'));
-/** A reconciled request is spent only for the attempt that reserved it.
- * Corrections share that attempt; any new attempt requests its own commands. */
-export function commandInterrupted(projection: Pick<RunProjection, 'reservations'>,
-  address: AttemptReceipt['address'], command: string): boolean {
-  return projection.reservations.some(reservation => reservation.state === 'closed-unmeasured'
-    && reservation.identity === command && reservation.invocation.address.kind === 'stage'
-    && reservation.invocation.address.run === address.run && reservation.invocation.address.stage === address.stage
-    && reservation.invocation.address.attempt === address.attempt);
-}
 const invalid = (detail: string): Result<never> => ({ ok: false, kind: 'invalid', detail });
 
 const delivered = (status: RunStatus) => status === 'complete' || status === 'accepted_blocked';
-export function acceptedFallback(run: Pick<RunProjection, 'accepted' | 'baseline' | 'status' | 'delivery'>): Id | undefined {
-  if (run.delivery) return;
-  if (run.status === 'parked') return run.accepted?.checkpoint;
-  if (isFinal(run.status) && !delivered(run.status)) return run.baseline?.checkpoint ?? run.accepted?.checkpoint;
+/** A run that ends without delivering by its own decision goes back to the last tree that passed the check. A parked run and a
+ * run ended by a failed check keep the current tree. */
+export function acceptedFallback(run: Pick<RunProjection, 'accepted' | 'status' | 'delivery'>): Id | undefined {
+  if (!run.delivery && ['cancelled', 'failed', 'escalated'].includes(run.status)) return run.accepted?.checkpoint;
 }
 
-// Dormancy is a property of the admitted dependency graph, not a chosen route.
+// A repair stage in a plan recorded by an earlier engine runs only when routed.
 function initialStates(plan: AdmittedPlan): StageState[] {
-  const {ancestors,gates} = planGraph(plan.plan);
-  const ordinary = new Set(gates.flatMap(stage => [...ancestors(stage.id)]));
+  const repairs = new Set(plan.plan.stages.flatMap(stage => stage.purpose === 'gate' && stage.repair ? [stage.repair.stage] : []));
   return plan.plan.stages.map(stage => ({
     stage: stage.id,
-    state: ordinary.has(stage.id) ? 'pending' : 'dormant', obligation: plan.revision + ':' + plan.plan.stages.indexOf(stage), completed: false
+    state: repairs.has(stage.id) ? 'dormant' : 'pending'
   }));
 }
 
@@ -307,7 +297,7 @@ const decode = <T>(value: unknown, scope?: RecordScope): T => {
     if (scope === 'stageAnswer') stageAnswerSchema.parse(value);
     if ((scope === 'attempt' || scope === 'stageSegment') && value.ending !== undefined) endingSchema.parse(value.ending);
     if (scope === 'invocation') invocationSchema.shape.charge.parse(value.charge);
-    if (scope === 'gateTransition' || scope === 'journalPayload' && value.type === 'gate_transition') schemas.gate_transition!.parse(value);
+    if (scope === 'gateTransition' || scope === 'journalPayload' && value.type === 'gate_transition') gateTransitionSchema.parse(value);
     if (scope === 'intervention') {
       const result = parseIntervention(value);
       if (!result.ok) throw Error(result.detail);
@@ -325,7 +315,7 @@ const decode = <T>(value: unknown, scope?: RecordScope): T => {
 const rowScopes: Partial<Record<string, RecordScope>> = {
   revision: 'admittedPlan', received: 'attempt', attempt: 'attempt', command: 'commandReceipt',
   reservation: 'reservation', invocation: 'invocation', closed_invocation: 'invocation', intent: 'intent',
-  operation: 'operation', transition: 'gateTransition', checkpoint: 'checkpoint',
+  operation: 'operation', checkpoint: 'checkpoint',
 };
 const encode = (value: unknown) => JSON.stringify(value);
 const active = new Set<string>();
@@ -433,7 +423,6 @@ interface Current {
   backstop: Backstop; restoring: Id | null; fenced: boolean;
   materialized?: RunProjection['materialized'];
   accepted?: RunProjection['accepted'];
-  baseline?: RunProjection['baseline'];
   workStartedAt?: string;
 }
 const emptyCurrent = (): Current => ({ backstop: initialBackstop(), status: 'pending', statusSince: 0, currentStage: null, restoring: null,
@@ -494,7 +483,8 @@ const afterFence = new Set<JournalPayload['type']>(['control_intent', 'control_s
 function transition(db: DatabaseSync, journal: Journal, events: readonly JournalEvent[]): Result<number> {
   const saved = current(db, journal); if (!saved) return bad('unavailable', 'Run state unavailable');
   const run = basename(journal.root), start = saved.cursor;
-  let { backstop, launch, plan, setup, authority, status, statusSince, conclusion, currentStage, restoring, fenced } = saved.value;
+  const { backstop } = saved.value;
+  let { launch, plan, setup, authority, status, statusSince, conclusion, currentStage, restoring, fenced } = saved.value;
   if (!backstopSchema.safeParse(backstop).success) return bad('unknown', 'Unsupported stored backstop');
   const batchStatus = status;
   let stepStartedAt = saved.value.stepStartedAt ?? null;
@@ -505,8 +495,7 @@ function transition(db: DatabaseSync, journal: Journal, events: readonly Journal
   let timeline = saved.value.timeline;
   let endingAt = timeline?.endedAt;
   let preparationReason = saved.value.preparationReason;
-  let { accepted, baseline, materialized, workStartedAt } = saved.value;
-  const outcomes = new Set<string>();
+  let { accepted, materialized, workStartedAt } = saved.value;
   for (const [index, event] of events.entries()) {
     const cursor = start + index + 1, fact = event.payload;
     if (event.seq !== cursor || event.run !== run || !payloadValid(fact, run)) return invalid('Invalid state payload or address');
@@ -515,10 +504,10 @@ function transition(db: DatabaseSync, journal: Journal, events: readonly Journal
     const stageStates = rows<StageState>(db, journal.root, 'stage', cursor), revisions = rows<AdmittedPlan>(db, journal.root, 'revision', cursor),
       intents = rows<ControlIntent>(db, journal.root, 'intent', cursor),
       invocations = rows<Invocation>(db, journal.root, 'invocation', cursor), attempts = rows<AttemptReceipt>(db, journal.root, 'attempt', cursor),
-      reviews = rows<boolean>(db, journal.root, 'review', cursor), reservations = rows<Reservation>(db, journal.root, 'reservation', cursor),
+      rounds = rows<RoundCheck>(db, journal.root, 'round', cursor), reservations = rows<Reservation>(db, journal.root, 'reservation', cursor),
       owners = rows<{ owner: Owner; state: OwnerState }>(db, journal.root, 'owner', cursor), checkpoints = rows<Checkpoint>(db, journal.root,
         'checkpoint', cursor),
-      transitions = rows<GateTransition>(db, journal.root, 'transition', cursor), intervals = rows<ActiveInterval>(db, journal.root, 'interval',
+      intervals = rows<ActiveInterval>(db, journal.root, 'interval',
         cursor);
     const obligations = rows<RunObligation>(db, journal.root, 'obligation', cursor);
     const append = (kind: string, value: unknown) => rows(db, journal.root, kind, cursor).set(String(cursor), value);
@@ -568,7 +557,6 @@ function transition(db: DatabaseSync, journal: Journal, events: readonly Journal
         if (fact.intent.kind === 'resume') {
           const next = nextLifecycle(status, 'resume');
           if (next === null || fenced || hasBlockingObligations(obligations.values())) return bad('conflict', 'Terminal, fenced or obligated runs cannot resume');
-          if (status === 'parked' && conclusion?.reason === 'backstop') backstop = { ...initialBackstop(), segment: backstop.segment + 1 };
           if (next !== lifecycle(status)) { status = 'pending'; conclusion = undefined; currentStage = null; }
         }
         if (fact.intent.kind === 'cancel') {
@@ -604,8 +592,7 @@ function transition(db: DatabaseSync, journal: Journal, events: readonly Journal
         if (invocation.address.kind === 'stage' && invocation.charge !== 'command') {
           if (invocations.has(addressOf(invocation.address))) return invalid('Invocation already reserved');
           const stage = plan?.plan.stages.find(stage => stage.id === invocation.address.stage);
-          if (stage?.purpose === 'work' && (launch?.brief.declaration.runDurationMs || launch?.brief.declaration.roundDurationMs))
-            workStartedAt ??= event.at;
+          if (stage?.purpose === 'work' && launch?.brief.declaration.runDurationMs) workStartedAt ??= event.at;
           invocations.set(addressOf(invocation.address), invocation);
         }
         if (invocation.address.kind === 'stage' && nextLifecycle(status, 'run') !== null) {
@@ -619,17 +606,6 @@ function transition(db: DatabaseSync, journal: Journal, events: readonly Journal
         raw.set(key, receipt);
         break;
       }
-      case 'outcome_settled': {
-        const stage = stageStates.get(fact.address.stage), key = addressOf(fact.address);
-        if (!stage || stage.obligation !== fact.obligation || outcomes.has(key) || !events.slice(0,
-          index).some(event => event.payload.type === 'attempt_settled' &&
-          addressOf(event.payload.receipt.address) === key)) return invalid('Outcome lacks unique admitted settlement');
-        if (fact.completed && stage.completed) return invalid('Obligation already completed');
-        outcomes.add(key);
-        if (fact.completed) stageStates.set(stage.stage, { ...stage, completed: true });
-        backstop = fact.backstop;
-        break;
-      }
       case 'attempt_settled': {
         const receipt = fact.receipt;
         if (!stageStates.has(receipt.address.stage)
@@ -637,15 +613,6 @@ function transition(db: DatabaseSync, journal: Journal, events: readonly Journal
           || !invocations.has(addressOf(receipt.address)))
           return invalid('Attempt lacks a unique declared reserved invocation');
         attempts.set(addressOf(receipt.address), receipt);
-        if (receipt.answer?.kind === 'gate' && receipt.answerRef && plan) {
-          const gates = rows<{invocation:number;gate:import('../contract/runtime.js').RunStatusFile['gates'][number]}>(db, journal.root, 'status_gate', cursor);
-          const key = JSON.stringify([receipt.address.stage,receipt.address.attempt]);
-          if ((gates.get(key)?.invocation ?? 0) < receipt.address.invocation) gates.set(key, {invocation:receipt.address.invocation,
-            gate:{stage:receipt.address.stage,attempt:receipt.address.attempt,scope:'delivery',outcome:receipt.answer.answer.outcome,answer:receipt.answerRef,
-              ...(receipt.answer.answer.result === undefined ? {} : {result:receipt.answer.answer.result}),cursor}});
-        }
-        if (receipt.ending === 'delivered' && receipt.closure === 'dead' &&
-          receipt.answer?.kind === 'gate') reviews.set(JSON.stringify([receipt.address.stage, receipt.address.attempt, receipt.answer.answer.outcome]), true);
         break;
       }
       case 'command_reserved': {
@@ -708,41 +675,18 @@ function transition(db: DatabaseSync, journal: Journal, events: readonly Journal
         checkpoints.set(fact.checkpoint.id, fact.checkpoint);
         materialized = undefined;
         break;
-      case 'baseline_started': {
-        const checkpoint = checkpoints.get(fact.checkpoint);
-        if (!plan || baseline || workStartedAt || checkpoint?.state !== 'safe' || checkpoint.tree !== launch?.setup.tree)
-          return invalid('Baseline must start from the setup tree before work');
-        baseline = { checkpoint: fact.checkpoint };
-        workStartedAt = fact.startedAt;
-        status = 'running';
-        break;
-      }
-      case 'baseline_measured':
-        if (!baseline || baseline.measurement) return invalid('Baseline measurement requires an open baseline');
-        baseline = { ...baseline, measurement: fact.measurement };
-        break;
-      case 'round_evaluated': {
-        const { evaluation } = fact, checkpoint = checkpoints.get(evaluation.checkpoint);
-        const winner = attempts.get(addressOf(evaluation.candidates[0].address));
-        const rounds = rows<RoundEvaluation>(db, journal.root, 'evaluation', cursor);
-        const previous = baseline ? rounds.values().at(-1)?.round : accepted?.round;
-        if (checkpoint?.state !== 'safe' || evaluation.round !== (previous ?? 0) + 1
-          || !equal(checkpoint.address, evaluation.candidates[0].address)
-          || !winner || !workUsable(winner)
-          || evaluation.candidates.some(candidate => !attempts.has(addressOf(candidate.address)))
-          || new Set(evaluation.candidates.map(candidate => candidate.branch)).size !== evaluation.candidates.length
-          || !!evaluation.measurement !== !!baseline?.measurement)
-          return invalid('Round evaluation requires settled candidates and their selected checkpoint');
-        rounds.set(evaluation.checkpoint, evaluation);
-        if (evaluation.measurement && plan) {
-          if (evaluation.measurement.accepted) accepted = { checkpoint: evaluation.checkpoint, round: evaluation.round };
-          for (const state of initialStates(plan)) stageStates.set(state.stage, state);
-          currentStage = null;
-        }
+      case 'round_checked': {
+        const { type: _type, ...round } = fact, checkpoint = checkpoints.get(round.checkpoint);
+        const previous = rounds.values();
+        if (!attempts.has(addressOf(round.address)) || previous.some(item => equal(item.address, round.address))
+          || round.round !== previous.length + 1 || checkpoint?.state !== 'safe' || !equal(checkpoint.address, round.address))
+          return invalid('A round requires its settled author attempt and the checkpoint of its checked tree');
+        rounds.set(String(round.round), round);
+        if (round.check === 'passed') accepted = { checkpoint: round.checkpoint, round: round.round };
         break;
       }
       case 'checkpoint_restore_started': {
-        const fallback = acceptedFallback({ accepted, baseline, status, delivery }) === fact.checkpoint;
+        const fallback = acceptedFallback({ accepted, status, delivery }) === fact.checkpoint;
         if (fenced && !fallback) return bad('conflict', 'Run execution is fenced');
         if (checkpoints.get(fact.checkpoint)?.state !== 'safe' || (restoring &&
           restoring !== fact.checkpoint && !fallback)) return invalid('Restore requires the same admitted safe checkpoint');
@@ -750,7 +694,7 @@ function transition(db: DatabaseSync, journal: Journal, events: readonly Journal
         break;
       }
       case 'checkpoint_materialized': {
-        const fallback = acceptedFallback({ accepted, baseline, status, delivery }) === fact.checkpoint;
+        const fallback = acceptedFallback({ accepted, status, delivery }) === fact.checkpoint;
         if (fenced && !fallback) return bad('conflict', 'Run execution is fenced');
         if (checkpoints.get(fact.checkpoint)?.state !== 'safe' ||
           restoring !== fact.checkpoint) return invalid('Materialized checkpoint is absent, quarantined or not started');
@@ -786,20 +730,9 @@ function transition(db: DatabaseSync, journal: Journal, events: readonly Journal
             .run(row.id, journal.root, row.epoch, row.owner);
         }
         break;
-      case 'outputs_preserved': {
-        const { continuedFrom, preserved } = fact.receipt;
-        if (continuedFrom) {
-          const checkpoint = checkpoints.get(continuedFrom);
-          if (fenced || !plan || !preserved || checkpoint?.state !== 'safe' || accepted?.checkpoint === continuedFrom
-            || stageStates.get(checkpoint.address.stage)?.state !== 'settled'
-            || !['accepted', 'accepted_blocked'].includes(transitions.get(JSON.stringify([checkpoint.address.stage, checkpoint.address.attempt]))?.outcome ?? ''))
-            return invalid('Continuation requires a newly accepted safe checkpoint and preserved outputs');
-          accepted = { checkpoint: continuedFrom, round: (accepted?.round ?? 0) + 1 };
-          for (const state of initialStates(plan)) stageStates.set(state.stage, state);
-        }
+      case 'outputs_preserved':
         append('output', fact.receipt);
         break;
-      }
       case 'stage_settled': {
         const previous = stageStates.get(fact.stage);
         if (!previous) return invalid('State references an undefined stage');
@@ -808,14 +741,6 @@ function transition(db: DatabaseSync, journal: Journal, events: readonly Journal
           if (fact.state === 'running') { if (currentStage !== fact.stage) stepStartedAt = event.at; currentStage = fact.stage; status = 'running'; conclusion = undefined; }
           else if (currentStage === fact.stage) currentStage = null;
         }
-        break;
-      }
-      case 'gate_transition': {
-        if (transitions.has(JSON.stringify([fact.stage, fact.attempt])))
-          return invalid('Duplicate gate transition');
-        if (!reviews.has(JSON.stringify([fact.stage, fact.attempt, fact.outcome])))
-          return invalid('Gate transition lacks its reviewed attempt');
-        transitions.set(JSON.stringify([fact.stage, fact.attempt]), fact);
         break;
       }
       case 'active_time_opened':
@@ -868,8 +793,13 @@ function transition(db: DatabaseSync, journal: Journal, events: readonly Journal
         .set(guide,{guide,invocation:fact.receipt.address});
     // One projection owner for control closure and cleanup attention. The fence only grows.
     if (ending) {
-      if (terminal(ending.status)) fenced = true;
       status = ending.status; conclusion = ending;
+      if (terminal(ending.status)) {
+        fenced = true;
+        const facts = deliveryFacts({ stages: plan?.plan.stages ?? [], rounds: rounds.values(), attempts: attempts.values(),
+          checkpoints: checkpoints.values() }, ending.reason);
+        if (facts.delivery) conclusion = { ...ending, delivery: facts.delivery };
+      }
       if (!['running', 'parked'].includes(status)) currentStage = null;
     }
     if (!endingAt && (ending && isFinal(status) || fact.type === 'preparation_ended')) {
@@ -893,7 +823,7 @@ function transition(db: DatabaseSync, journal: Journal, events: readonly Journal
   else if (!unsettledAccounting(db, journal)) accounting.delete(obligationKey(obligation));
   const cursor = start + events.length;
   if (status !== batchStatus || (statusSince === 0 && launch && plan)) statusSince = cursor;
-  const value: Current = { preparation: saved.value.preparation, preparationReason, heldSpace, delivery, timeline, reclaimed, hostClosure, stepStartedAt: currentStage === null ? null : stepStartedAt, backstop, launch, plan, setup, authority, status, statusSince, conclusion, currentStage, restoring, fenced, accepted, baseline, materialized, workStartedAt };
+  const value: Current = { preparation: saved.value.preparation, preparationReason, heldSpace, delivery, timeline, reclaimed, hostClosure, stepStartedAt: currentStage === null ? null : stepStartedAt, backstop, launch, plan, setup, authority, status, statusSince, conclusion, currentStage, restoring, fenced, accepted, materialized, workStartedAt };
   endCurrent(value, endingWriter, cursor, endingAt);
   db.prepare('UPDATE runs SET cursor=?,current=? WHERE root=?').run(cursor, encode(value), journal.root);
   return valid(cursor);
@@ -1041,10 +971,9 @@ function appendTransaction(db: DatabaseSync, writer: Writer, expectedCursor: num
   if (!db.prepare('SELECT 1 FROM resources WHERE holder=? AND epoch=? AND owner=?').get(writer.journal.root, writer.epoch,
     encode(writer.owner))) return bad('conflict', 'Writer claim is no longer held');
   if (expectedCursor !== null && saved.cursor !== expectedCursor) return { ok: false, kind: 'conflict', detail: 'Stale expected cursor', staleCursor: true };
-  const executionOnly = new Set(['invocation_reserved', 'command_reserved', 'stage_settled', 'gate_transition', 'outcome_settled',
-    'baseline_started', 'baseline_measured', 'round_evaluated']);
+  const executionOnly = new Set(['invocation_reserved', 'command_reserved', 'stage_settled', 'round_checked']);
   for (const payload of payloads) if (writer.kind === 'execution' && ['control_intent', 'control_settled', 'admitted'].includes(payload.type) ||
-    writer.kind === 'control' && (executionOnly.has(payload.type) || payload.type === 'outputs_preserved' && payload.receipt?.continuedFrom
+    writer.kind === 'control' && (executionOnly.has(payload.type)
       || payload.type === 'checkpoint_materialized' && acceptedFallback(saved.value) !== payload.checkpoint))
     return bad('conflict', 'Wrong writer kind');
   const at = new Date().toISOString();
@@ -1060,28 +989,6 @@ export async function readEvents(journal: Journal, afterCursor: number): Promise
       seq: Number(row.seq), at: String(row.at), run: basename(journal.root), payload: decode<JournalPayload>(row.payload, 'journalPayload') })));
   });
 }
-/** The episode containing the latest receipt of each selected command, bounded by the decision's cursor. */
-export async function readCommandEvents(journal: Journal, commands: readonly string[], cursor: number,
-  contexts?: readonly string[], evaluation?: Id): Promise<Result<readonly JournalEvent[]>> {
-  return withState(journal.database, false, db => {
-    if (!current(db, journal)) return bad('unavailable', 'Run state unavailable');
-    if (!commands.length) return valid([]);
-    if (evaluation) {
-      const measured = db.prepare("SELECT ordinal FROM current_rows WHERE root=? AND kind='evaluation' AND key=?").get(journal.root, evaluation);
-      if (!measured) return bad('unavailable', 'Selected evaluation unavailable');
-      cursor = Math.min(cursor, Number(measured.ordinal));
-    }
-    const start = db.prepare(`SELECT min(ordinal) AS seq FROM (
-      SELECT max(ordinal) AS ordinal FROM current_rows WHERE root=? AND kind='command' AND ordinal<=?
-      AND json_extract(value,'$.command') IN (SELECT value FROM json_each(?))
-      AND (? IS NULL OR json_extract(value,'$.key.context') IN (SELECT value FROM json_each(?))) GROUP BY json_extract(value,'$.command'))`)
-      .get(journal.root, cursor, encode(commands), contexts ? 1 : null, contexts ? encode(contexts) : null)?.seq;
-    return valid(start === null || start === undefined ? [] : db.prepare(
-      'SELECT seq,at,payload FROM events WHERE root=? AND seq>=? AND seq<=? ORDER BY seq').all(journal.root, start, cursor).map(row => ({
-      seq:Number(row.seq),at:String(row.at),run:basename(journal.root),payload:decode<JournalPayload>(row.payload, 'journalPayload') })));
-  });
-}
-
 export function committedCheckpoint(journal: Journal, id: string): Result<Checkpoint> {
   return withState(journal.database, false, db => {
     const checkpoint = rows<Checkpoint>(db, journal.root, 'checkpoint').get(id);
@@ -1100,18 +1007,16 @@ export async function readProjection(journal: Journal): Promise<Result<RunProjec
       "SELECT value FROM current_rows WHERE root=? AND kind='output' AND ordinal<? ORDER BY ordinal DESC LIMIT 1")
       .get(journal.root, state.statusSince) : undefined;
     const outputs = list<OutputReceipt>('output');
-    const evaluations = list<RoundEvaluation>('evaluation');
-    const reviewed = accepted ? decode<OutputReceipt>(accepted.value).artifacts
-      : state.accepted && outputs.findLast(receipt => receipt.continuedFrom === state.accepted?.checkpoint)?.artifacts;
+    const rounds = list<RoundCheck>('round');
+    const reviewed = accepted && decode<OutputReceipt>(accepted.value).artifacts;
     return valid({
       run: basename(journal.root), cursor: saved.cursor, launch, brief: launch.brief, plan,
       ...(state.timeline ? {timeline:state.timeline} : {}),
       backstop: state.backstop, status: state.status, statusSince: state.statusSince,
       currentStage: state.currentStage, restoring: state.restoring,
       ...(state.accepted ? {accepted: state.accepted} : {}),
-      ...(state.baseline ? {baseline: state.baseline} : {}),
+      ...(rounds.length ? {rounds} : {}),
       ...(state.workStartedAt ? {workStartedAt: state.workStartedAt} : {}),
-      ...(evaluations.length ? {evaluations} : {}),
       ...(state.materialized ? {materialized: state.materialized} : {}),
       ...(state.reclaimed ? { reclaimed: state.reclaimed } : {}),
       ...(state.delivery ? { delivery: state.delivery } : {}),
@@ -1119,7 +1024,7 @@ export async function readProjection(journal: Journal): Promise<Result<RunProjec
       ...ignoreRetired({
         guideDeliveries:list<GuideDelivery>('guide_delivery'),
         received: list<AttemptReceipt>('received'),
-        stageStates: list<StageState>('stage'), transitions: list<GateTransition>('transition'), revisions: list<AdmittedPlan>('revision'),
+        stageStates: list<StageState>('stage'), revisions: list<AdmittedPlan>('revision'),
         obligations: list<RunObligation>('obligation'), closedInvocations: list<Invocation>('closed_invocation'),
         closedOwners: list<Owner>('closed_owner'),
         reservations: list<Reservation>('reservation'), intervals: list<ActiveInterval>('interval'), intents: list<ControlIntent>('intent'),
@@ -1130,8 +1035,8 @@ export async function readProjection(journal: Journal): Promise<Result<RunProjec
         invocations: list<Invocation>('invocation'), owners: list<{ owner: Owner; state: OwnerState }>('owner'),
         checkpoints: list<Checkpoint>('checkpoint'), outputs: outputs.map(receipt => {
           const disposition = reviewed ? receipt.disposition ?? (equal(reviewed, receipt.artifacts) ? 'reviewed' : 'unreviewed') : 'unreviewed';
-          return { ...receipt, disposition, detail: [disposition === 'reviewed' ? 'Reviewed accepted delivery'
-            : 'Unreviewed retained observation', receipt.detail].filter(Boolean).join('\n') };
+          return { ...receipt, disposition, detail: [disposition === 'reviewed' ? 'Accepted delivery'
+            : 'Retained observation, not an accepted delivery', receipt.detail].filter(Boolean).join('\n') };
         })
       }, 'projection')
     });
@@ -1156,23 +1061,18 @@ export function readExecution(journal: Journal, invocation: Invocation): Result<
     const saved = current(db, journal), latest = db.prepare(
       "SELECT value,ordinal FROM current_rows WHERE root=? AND kind='invocation' ORDER BY ordinal DESC LIMIT 1").get(journal.root);
     const { launch, plan } = saved?.value ?? {};
-    const last = latest && decode<Invocation>(latest.value);
     const key = invocation.address.kind === 'stage' ? addressOf(invocation.address) : '';
-    const paid = invocation.branch && last?.branch?.batch === invocation.branch.batch
-      ? db.prepare("SELECT value,ordinal FROM current_rows WHERE root=? AND kind='invocation' AND key=?").get(journal.root,key)
-      : latest;
-    if (!saved || !paid || !equal(decode<Invocation>(paid.value), invocation)
+    if (!saved || !latest || !equal(decode<Invocation>(latest.value), invocation)
       || saved.value.fenced
       || invocation.address.kind === 'stage' && invocation.charge !== 'command'
         && (rows(db, journal.root, 'attempt').has(key) || rows(db, journal.root, 'closed_invocation').has(key))
       ) return bad('conflict', 'Unpaid, stale, settled or fenced execution');
-    const reserved = Number(paid.ordinal);
+    const reserved = Number(latest.ordinal);
     const episode = db.prepare("SELECT max(json_extract(payload,'$.type')='lifecycle') AS fenced, "
       + "max(json_extract(payload,'$.type') IN ('ownership','process')) AS owned FROM events WHERE root=? AND seq>?")
       .get(journal.root, reserved)!;
     if (episode.fenced) return bad('conflict', 'Unpaid, stale, settled or fenced execution');
-    // Parallel reservations share a frontier. The exclusive invocation workspace prevents dispatching either author twice.
-    if (episode.owned && !invocation.branch) return bad('unknown', 'Reservation has unresolved process evidence');
+    if (episode.owned) return bad('unknown', 'Reservation has unresolved process evidence');
     const guidance = pendingGuidance({intents:db.prepare("SELECT value FROM current_rows WHERE root=? AND kind='intent' AND ordinal<? ORDER BY ordinal,key")
         .all(journal.root,reserved).map(row=>decode<ControlIntent>(row.value, 'intent')),
       guideDeliveries:rows<GuideDelivery>(db,journal.root,'guide_delivery').values()});
@@ -1547,9 +1447,8 @@ function projectStages(db: DatabaseSync, journal: Journal, state: Current, revis
     }
     const last = receipts.at(-1), raw = states.get(stage.id) ?? row.state;
     const answer = last?.answer;
-    const summary = answer?.kind === 'work' ? answer.answer.summary : answer?.kind === 'gate' ? answer.answer.reason : undefined;
-    const reused = new Map((calls.at(-1)?.attempt === last?.address.attempt ? last?.reusedCommands ?? [] : []).map(item => [item.receipt.command,item]));
-    const progress = stage.purpose === 'gate' ? [...new Set([...(stage.commands ?? []),...reused.keys()])].map(command => {
+    const summary = answer?.kind === 'gate' ? answer.answer.reason : answer?.answer.summary;
+    const progress = stage.commands?.length ? stage.commands.map(command => {
       const reservation = reservations.filter(item => item.identity === command && item.invocation.address.kind === 'stage'
         && item.invocation.address.stage === stage.id && item.invocation.address.attempt === latestAttempt(stage.id)
       ).at(-1);
@@ -1564,10 +1463,9 @@ function projectStages(db: DatabaseSync, journal: Journal, state: Current, revis
       startedAt:row.startedAt,settledAt:row.settledAt,...(summary === undefined ? {} : {summary}),
       segments,
       ...(progress ? {commandProgress:progress.map(({command,reservation}) => {
-        const evidence = reused.get(command);
-        const receipt = evidence?.receipt ?? (reservation?.state === 'committed' ? reservation.receipt : undefined);
+        const receipt = reservation?.state === 'committed' ? reservation.receipt : undefined;
         const execution = receipt?.execution, basis = receipt && commandBasis(receipt);
-        return {command,...(evidence ? commandEvidenceLabel(evidence,last!.address) : {}),...(basis ? {basis} : {}),
+        return {command,...(basis ? {basis} : {}),
           state:execution ? execution.state !== 'complete' ? 'unfinished' : execution.exit === 0 ? 'passed' : 'failed'
             : !reservation ? 'not_started' : reservationOpen(reservation) ? 'running' : 'unfinished'};
       })} : {})
@@ -1581,26 +1479,6 @@ function stageFocus(state: Current, stages: readonly import('../contract/runtime
   const pause = state.status === 'parked' ? stages.find(stage => stage.id === lastInvokedStage && !['settled','skipped'].includes(stage.state)) : undefined;
   return (['running','parked'].includes(state.status) ? state.currentStage ?? pause?.id : null)
     ?? stages.find(stageNeedsCorrection)?.id ?? null;
-}
-
-export function roundRows(evaluations: readonly RoundEvaluation[], attempts: readonly AttemptReceipt[], baseline?: RunProjection['baseline']): RoundRow[] {
-  const endings = new Map(attempts.map(receipt => [addressOf(receipt.address), receipt.ending]));
-  const reviews = new Map(attempts.flatMap(item => item.evaluation && item.ending === 'delivered' && item.closure === 'dead' && item.answer?.kind === 'gate'
-    ? [[item.evaluation, item.answer.answer.outcome] as const] : []));
-  const rows = evaluations.flatMap(({round, checkpoint, candidates, measurement}) => {
-    const review = reviews.get(checkpoint);
-    return candidates.map(({address, branch, score, outcome}, rank) => ({
-      round, branch, score, outcome: [
-        rank > 0 ? 'not_selected' : measurement ? measurement.accepted ? 'accepted by score' : 'not accepted' : review ?? 'selected',
-        rank === 0 && measurement && review ? `final review ${review}` : null,
-        outcome === 'measured' ? null : outcome,
-        endings.get(addressOf(address)) === 'time_box' ? 'time box ended' : null,
-      ].filter(Boolean).join(', '),
-    }));
-  });
-  if (baseline?.measurement) rows.unshift({ round: 0, branch: 0, score: baseline.measurement.score,
-    outcome: baseline.measurement.score === null ? 'baseline unavailable' : 'baseline' });
-  return rows;
 }
 
 /** Current semantic read model on the export owner's private connection. No journal replay, native work or nested transaction. */
@@ -1617,7 +1495,8 @@ export function statusView(db: DatabaseSync, journal: Journal, publishedAt: stri
   // The status view reads the revision rows once and retires them once, the way `readProjection` does for `projection.revisions`.
   const revisions = ignoreRetired({ revisions: rows<AdmittedPlan>(db, journal.root, 'revision').values() }, 'projection').revisions as readonly AdmittedPlan[];
   const attempts = rows<AttemptReceipt>(db, journal.root, 'attempt').values();
-  const history = rows<RoundEvaluation>(db, journal.root, 'evaluation').values();
+  const facts = deliveryFacts({ stages: state.plan?.plan.stages ?? [], rounds: rows<RoundCheck>(db, journal.root, 'round').values(), attempts,
+    checkpoints: rows<Checkpoint>(db, journal.root, 'checkpoint').values() }, isFinal(state.status) ? state.conclusion?.reason : undefined);
   const intervals = rows<ActiveInterval>(db, journal.root, 'interval').values();
   const open = intervals.filter(intervalOpen);
   const duration = intervals.some(i => i.closed === 'unmeasured') || open.length && (open.length !== 1 || activeElapsedMs === null) ? null
@@ -1654,15 +1533,16 @@ export function statusView(db: DatabaseSync, journal: Journal, publishedAt: stri
   const pending = state.plan ? {...state.plan.plan,stages:state.plan.plan.stages.filter(stage =>
     !stages.some(item => item.id === stage.id && ['settled','skipped'].includes(item.state)))} : undefined;
   const held = state.heldSpace?.bytes;
-  // Only the last delivered review decides the outcome; advisories of earlier reviews it did not repeat are not open items.
-  const finalReview = attempts.filter(item => item.ending === 'delivered' && item.answer?.kind === 'gate').at(-1)?.answer;
-  const advisories = finalReview?.kind === 'gate' && finalReview.answer.outcome.startsWith('accepted')
-    ? finalReview.answer.findings.filter(item => item.class === 'advisory').map(item => ({text:item.reason,criterionIds:item.criterionIds})) : [];
+  // A recorded gate verdict lists its advisories; a review lists its findings.
+  const verdict = attempts.filter(item => item.ending === 'delivered' && item.answer?.kind === 'gate').at(-1)?.answer;
+  const advisories = [...facts.notes.map(text => ({text, criterionIds: [] as string[]})),
+    ...(verdict?.kind === 'gate' && verdict.answer.outcome.startsWith('accepted')
+      ? verdict.answer.findings.filter(item => item.class === 'advisory').map(item => ({text:item.reason,criterionIds:item.criterionIds})) : [])];
   const activityOwners = currentActivityOwners(db, journal), executions = currentExecutionActivities(db, journal, activityOwners);
   return parseRunStatusFile({...(state.reclaimed ? { reclaimed: state.reclaimed } : {}),
-    ...(history.length || state.baseline?.measurement ? {rounds:roundRows(history, attempts, state.baseline)} : {}),
-    ...(state.accepted && (!state.baseline || !isFinal(state.status) || delivered(state.status))
-      ? {acceptedRound: state.accepted.round + Number(!state.baseline && delivered(state.status))} : {}),
+    ...(state.accepted ? {acceptedRound: state.accepted.round} : {}),
+    ...(state.conclusion?.delivery ? {delivery: state.conclusion.delivery} : {}),
+    ...(facts.authorResult ? {authorResult: facts.authorResult} : {}),
     ...(state.heldSpace && held === undefined ? { heldSpacePending: true, retainedPaths: { run: journal.root,
       ...reclaimTargets(dirname(dirname(journal.root)), basename(journal.root), state.launch) } } : {}),...(held === undefined ? {} : {heldBytes:held}),version:4,publishedAt,run:basename(journal.root),identity,
     ...(title === undefined ? {} : {title}), briefDigest: brief.digest, sourceProject: setup.project,
