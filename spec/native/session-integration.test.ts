@@ -103,6 +103,7 @@ it.each([['--global', 'user'], ['--project', 'project']])('installs the %s Claud
   const first = claude(f, [flag]);
   expect(first.status, first.stderr).toBe(0);
   expect(first.calls).toEqual(expected);
+  expect(first.stdout).toContain('Next step: start a new session or run /reload-plugins to load the Stop wake hook');
   expect(json(sessionConfig)).toEqual({ storeRoots: [join(f.env.FC_HOME!, 'store')], tasksRoot: join(config, 'tasks') });
   const edited = { storeRoots: [join(f.root, 'custom-store')], tasksRoot: join(f.root, 'custom-tasks') };
   writeFileSync(sessionConfig, JSON.stringify(edited));

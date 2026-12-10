@@ -290,7 +290,7 @@ else
   printf '%s\n' 'Done. No skills were installed because no requested agent CLI was found.'
 fi
 if $INSTALLED_CLAUDE; then
-  printf '%s\n' 'Next step: restart Claude Code to load the Stop wake hook (Claude >= 2.1.308).'
+  printf '%s\n' 'Next step: start a new session or run /reload-plugins to load the Stop wake hook (Claude >= 2.1.308).'
   printf '%s\n' 'Upgrading? Delete FlowCrew hooks an earlier installer added to your Claude settings, or both copies run:'
   printf '  %s\n' "$PACKAGE_ROOT/guide/session-push.md (Installation boundary)"
 fi
