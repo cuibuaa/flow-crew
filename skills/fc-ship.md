@@ -28,6 +28,8 @@ Save the brief using the [brief location convention](../guide/getting-started.md
 Use the [brief contract](../guide/brief-contract.md), including its authoring principles,
 research guidance when applicable, and evidence policy.
 Declare `runDurationMs` when failed checks should retry by themselves; without it each failed check pauses the run.
+It stops author and review sessions, not the check: the last tree is checked to completion, so a run can end later than
+the limit by up to that check's duration.
 A failing round that changes nothing pauses it either way, even after an earlier pass; with no required command, so does
 a session without a final answer. Every delivery, `land` included, takes the last tree that passed, otherwise the current one.
 For time-budgeted optimisation also mark every improving result `continue: true`, and make the check fail for a

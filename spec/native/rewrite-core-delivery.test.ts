@@ -11,6 +11,7 @@ import * as settlement from '../../dist-rewrite/core/settlement.js';
 import { answerSchema, type ReviewFinding, type StageAnswer } from '../../dist-rewrite/contract/answers.js';
 import type { Brief } from '../../dist-rewrite/contract/brief.js';
 import type { AttemptReceipt, AttemptRequest } from '../../dist-rewrite/contract/runtime.js';
+import type { CommandRequest } from '../../dist-rewrite/exec/command.js';
 import { composeInput } from '../../dist-rewrite/exec/input.js';
 
 import * as host from '../../dist-rewrite/host/process.js';
@@ -35,6 +36,10 @@ interface Script {
   readonly turns: readonly Turn[];
   /** Which command exits 1 on which tree. */
   readonly fails?: (tree: string, command: string) => boolean;
+  /** The run time each command uses. */
+  readonly checkMs?: number;
+  /** The first command leaves a tree that cannot be pinned, which parks the run with the round not yet checked. */
+  readonly unpinned?: true;
   /** Every command also writes the frozen input. */
   readonly thaws?: true;
   /** `cancelled` fences the run under the review: before the host launched it, or after. */
@@ -43,7 +48,7 @@ interface Script {
 }
 
 /** The real loop, journal, content capture and input composition; the provider, the commands and the clock are scripted. */
-async function rounds(patch: Partial<Brief>, { turns, fails = () => false, thaws, review }: Script) {
+async function rounds(patch: Partial<Brief>, { turns, fails = () => false, checkMs = 0, unpinned, thaws, review }: Script) {
   await resetFixture({ outputs: [{ path: 'delivery', kind: 'file', existing: 'replace' }], ...patch });
   await mkdir(join(f.configRoot, 'template'));
   for (const purpose of ['work', 'gate']) await writeFile(join(f.configRoot, 'template', `${purpose}.md`),
@@ -51,6 +56,7 @@ async function rounds(patch: Partial<Brief>, { turns, fails = () => false, thaws
   const { ports } = workflowFixture(f);
   let clock = 0, authors = 0, later = 0;
   const events: string[] = [];
+  const checks: CommandRequest[] = [];
   const sent: { request: AttemptRequest; message: string; workspace: string; found: string }[] = [];
   /** The records the host writes when it launches a provider for an attempt. */
   const launch = async (address: AttemptRequest['address']) => {
@@ -67,11 +73,14 @@ async function rounds(patch: Partial<Brief>, { turns, fails = () => false, thaws
   ports.command = async request => {
     const seen = await tree(), exit = fails(seen, request.command.id) ? 1 : 0;
     events.push(`${request.command.id} ${seen} exit ${exit}`);
+    checks.push(request);
+    clock += checkMs;
     if (thaws) await writeFile(join(f.project, 'frozen'), 'changed by a command');
     const stdout = get(await putEvidence(f.journal, Buffer.from(`${request.command.id} saw ${seen}\n`)));
     const stderr = get(await putEvidence(f.journal, Buffer.alloc(0)));
     const receipt = { command: request.command.id, key: request.key, execution: { state: 'complete' as const, exit }, stdout, stderr,
-      before: request.key.tree, after: request.key.tree, delta: f.ref, spent: { durationMs: 1 } };
+      before: request.key.tree, spent: { durationMs: 1 },
+      ...(unpinned && checks.length === 1 ? { unpinned: { detail: 'delivery kept changing' } } : { after: request.key.tree, delta: f.ref }) };
     get(await commitCommand(f.execution, null, request.reservation, receipt));
     return { ok: true, value: receipt };
   };
@@ -111,7 +120,7 @@ async function rounds(patch: Partial<Brief>, { turns, fails = () => false, thaws
       ...(request.guidance ? { guidance: request.guidance.map(item => item.intent) } : {}) };
     return { ok: true, value: ending === 'delivered' ? await answerReceipt(receipt, answer) : receipt };
   };
-  return { events, sent, tree,
+  return { events, checks, sent, tree,
     /** The run clock is read from wall time on every activation: from now on it is a day past the start of the run. */
     expire: () => { later = Date.now() + 86_400_000; },
     run: async () => get(await runWorkflow({ writer: f.execution, scope: f.scope, ports, abort: new AbortController().signal })),
@@ -124,8 +133,7 @@ const authorMessage = (workspace: string, extra: { remaining?: number; failure?:
   '## Criteria\n\n- correct: Deliver the work',
   '## Declared outputs\n\n- delivery (file, replace)',
   '## Declared commands\n\n- Verify (required): check --all',
-  ...(extra.remaining === undefined ? [] : [`## Remaining time\n\n${extra.remaining} ms of run time remain; this session is stopped when they end.`
-    + ' The check runs after it stops and must finish within the same time.']),
+  ...(extra.remaining === undefined ? [] : [`## Remaining time\n\n${extra.remaining} ms of run time remain; this session is stopped when they end.`]),
   `## Working copy\n\n\`${f.project}\`, a copy of the read-only source \`${f.launch.setup.project}\`; a source path in the task means the same`
     + ` path in the copy. Scratch files go in \`${workspace}\`.`,
   ...(extra.failure === undefined ? [] : [extra.failure])].join('\n\n');
@@ -147,17 +155,6 @@ it('gives each round a fresh author session: the brief, the remaining time, the 
   expect(new Set(run.sent.map(item => item.request.address.attempt)).size).toBe(3);
 });
 
-it('tells only an author whose brief has a required command that the check shares the remaining time', async () => {
-  const line = 'The check runs after it stops';
-  const checked = await rounds({ runDurationMs: 100_000, commands: [verify], review: true }, { turns: [{ write: 'one' }] });
-  await checked.run();
-  expect(checked.sent.map(item => [item.request.stage.purpose, item.message.includes(line)])).toEqual([['work', true], ['gate', false]]);
-  const unchecked = await rounds({ runDurationMs: 100_000 }, { turns: [{ write: 'one' }] });
-  await unchecked.run();
-  expect(unchecked.sent[0].message).toContain('## Remaining time');
-  expect(unchecked.sent[0].message).not.toContain(line);
-});
-
 it('runs every required command after every author round and passes only when each exits 0, with no model deciding', async () => {
   const optional = { ...verify, id: 'Extra', required: false };
   const run = await rounds({ runDurationMs: 100_000, commands: [verify, lint, optional] },
@@ -177,6 +174,37 @@ it('with runDurationMs, checks the tree of a session the run limit stopped and t
   expect(run.events).toEqual(['author one', 'Verify one exit 1', 'author two', 'Verify two exit 1']);
   expect(await run.tree()).toBe('two');
   expect(await run.status()).toMatchObject({ status: 'incomplete', delivery: { check: 'not_passed', review: 'none' } });
+});
+
+// A required command is handed no run deadline, so nothing but its own declaration applies to it.
+it('checks the tree of a session the run limit stopped and delivers it as passed when it passes', async () => {
+  const run = await rounds({ runDurationMs: 100, commands: [verify], review: true },
+    { turns: [{ write: 'one', ms: 100, ending: 'time_box' }], checkMs: 50 });
+  expect(await run.run()).toMatchObject({ status: 'complete', delivery: { check: 'passed', review: 'none' },
+    detail: expect.stringContaining('Run time limit reached. Delivery is the tree of round 1, which passed the check.') });
+  expect(run.events).toEqual(['author one', 'Verify one exit 0']);
+  expect(run.checks[0]).not.toHaveProperty('runDeadline');
+  expect(await run.tree()).toBe('one');
+});
+
+it('starts no round after a check that ends past the run limit, although the result asks to continue', async () => {
+  const run = await rounds({ runDurationMs: 100, commands: [verify], results },
+    { turns: [{ write: 'one', ms: 60, result: 'better' }], checkMs: 60 });
+  expect(await run.run()).toMatchObject({ status: 'complete', delivery: { check: 'passed' } });
+  expect(run.events).toEqual(['author one', 'Verify one exit 0']);
+  expect(run.checks[0]).not.toHaveProperty('runDeadline');
+});
+
+it('checks a tree still unchecked when the resume comes after the run limit, then delivers it', async () => {
+  const run = await rounds({ runDurationMs: 100_000, commands: [verify] }, { turns: [{ write: 'one' }], unpinned: true });
+  expect(await run.run()).toMatchObject({ status: 'parked', reason: 'command_unfinished' });
+  expect((await f.projection()).rounds ?? []).toEqual([]);
+  await resume();
+  run.expire();
+  expect(await run.run()).toMatchObject({ status: 'complete', delivery: { check: 'passed', review: 'none' },
+    detail: 'Run time limit reached. Delivery is the tree of round 1, which passed the check.' });
+  expect(run.events).toEqual(['author one', 'Verify one exit 0', 'Verify one exit 0']);
+  expect(run.checks[1]).not.toHaveProperty('runDeadline');
 });
 
 it('without runDurationMs, parks on a failed check with its output; a resume runs another round from that tree', async () => {

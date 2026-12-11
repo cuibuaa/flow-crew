@@ -601,7 +601,7 @@ describe('commands', () => {
     [{ signal: 'SIGTERM', exit: null, durationMs: 90_000 }, 'signalled'],
     [{ terminationCause: 'duration', signal: null, exit: null, durationMs: 1 }, 'duration'],
     [{ state: 'not_started', exit: null }, 'preparation_failed'],
-    // Stopped before it started, as a check after the run limit is: the stop is the reason, not a failed preparation.
+    // Stopped before it started: the stop is the reason, not a failed preparation.
     [{ state: 'not_started', terminationCause: 'cancelled', exit: null }, 'cancelled'],
   ] as const)('records direct unfinished/not-started facts %j', async (change, reason) => {
     processReceipt = { ...processReceipt, ...change };
@@ -633,21 +633,6 @@ describe('commands', () => {
     else vi.mocked(contentDelta).mockImplementationOnce(async () => failure);
     expect(await runDeclaredCommand(req, commandContext())).toEqual(failure);
     expect(commitCommand).not.toHaveBeenCalled();
-  });
-  it('leaves a run deadline further than one timer can wait to the launch timer and cancels nothing itself', async () => {
-    vi.useFakeTimers();
-    try {
-      const req = { ...await reserve(), runDeadline: performance.now() + 2_147_543_647 };
-      let cancelled: boolean | undefined;
-      vi.mocked(launchInvocation).mockImplementationOnce(async (_program, _ports, abort) => {
-        await vi.advanceTimersByTimeAsync(2_147_483_647);
-        cancelled = abort.aborted;
-        return { ok: true, value: processReceipt };
-      });
-      get(await runDeclaredCommand(req, commandContext()));
-      expect(cancelled).toBe(false);
-      expect(vi.mocked(launchInvocation).mock.calls[0][0].deadline).toBe(req.runDeadline);
-    } finally { vi.useRealTimers(); }
   });
   it('records the reservation limit once through the required process recorder', async () => {
     const context = commandContext();

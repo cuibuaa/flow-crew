@@ -64,7 +64,7 @@ export async function runWorkflow(request: WorkflowRequest): Promise<Result<Conc
     return Math.max(0, Math.ceil(now.monotonicMs - workStarted));
   };
   const remaining = () => runDurationMs === undefined ? null : Math.max(0, runDurationMs - workElapsed());
-  /** The run clock starts with the first author reservation, so every invocation made after it carries the same deadline. */
+  /** The run clock starts with the first author reservation, so every session made after it carries the same deadline. */
   const timing = (): AttemptRequest['timing'] => {
     if (runDurationMs === undefined) return undefined;
     const remainingMs = Math.max(1, remaining()!);
@@ -165,7 +165,6 @@ export async function runWorkflow(request: WorkflowRequest): Promise<Result<Conc
     const commands = async (declared: readonly DeclaredCommand[], address: Parameters<typeof reserveInvocation>[0]['address']):
       Promise<Result<readonly CommandReceipt[] | Conclusion>> => {
       const receipts: CommandReceipt[] = [];
-      const runDeadline = timing()?.runDeadline;
       for (const command of declared) {
         if (abort.aborted) return { ok: true, value: cancelled };
         // Each scheduled request gets a new execution identity. Only its reservation may be reused.
@@ -183,8 +182,7 @@ export async function runWorkflow(request: WorkflowRequest): Promise<Result<Conc
         if (!reserved.value.reservation) return { ok: false, kind: 'invalid', detail: 'Command has no reservation' };
         if (abort.aborted || projection.intents.some(intent => intent.kind === 'cancel')) return { ok: true, value: cancelled };
         held = undefined;
-        const measured = await ports.command({ command, key: key.value, reservation: reserved.value.reservation,
-          ...(runDeadline === undefined ? {} : { runDeadline }) });
+        const measured = await ports.command({ command, key: key.value, reservation: reserved.value.reservation });
         if (!measured.ok) {
           const fresh = await refresh();
           if (!fresh.ok) return fresh;

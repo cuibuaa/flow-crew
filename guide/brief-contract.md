@@ -33,7 +33,7 @@ required command on the tree that session left. The check passes only when each 
 in that decision.
 
 An author session receives the brief's text, criteria and declarations; the remaining time when the brief has
-`runDurationMs`, with the note that the check must fit in it too; the working copy; and, only when the round before it failed, that check's results as log files or the
+`runDurationMs`; the working copy; and, only when the round before it failed, that check's results as log files or the
 review's reproducible failure. It resumes no earlier session and receives no other history. Queued
 [operator guidance](operations.md#inspect-guide-and-stop) is added to it.
 
@@ -54,7 +54,8 @@ review's reproducible failure. It resumes no earlier session and receives no oth
 passed the check, otherwise the current tree**. A run that ends by itself with a
 passing tree is `complete`; at the limit without one it is `incomplete` with `delivery.check: not_passed`. With no required
 command it is `complete` when the last session returned a valid final answer and `incomplete` (`delivery.check: none`)
-otherwise. A `resume` after `runDurationMs` is used up follows the same rule: with no passing tree it ends `incomplete`.
+otherwise. A `resume` after `runDurationMs` is used up follows the same rule, after checking a tree not yet checked: with
+no passing tree it ends `incomplete`.
 
 A parked run shows `stopReason: attempt_failed` and the check output. `flowcrew resume` runs another round; `flowcrew land`
 ends it `incomplete` and delivers by the rule above. A round that leaves the tree unchanged under a failing
@@ -90,10 +91,10 @@ tree:
 a check that tests the outcome: one that fails on the starting tree and passes only when the goal is met.
 
 `runDurationMs` is an optional positive integer. The clock starts with the first author session, and the limit bounds
-author sessions, required commands and the review alike. A session still running then is stopped and the tree it left
-is used. A required command still running then is stopped, one whose turn comes later is not run, and that check does
-not pass. **Leave time for the check:** a session that uses all the remaining time leaves a tree the check can no longer
-verify, so the delivery is the last tree that passed, otherwise that tree with `delivery.check: not_passed`.
+author sessions and the review. A session still running then is stopped and the tree it left is used. **The limit does
+not stop the check:** the tree the last session left is checked to completion, so a run can end later than the limit by
+up to that check's duration, and no further round starts. A command's `durationMs` records a notice and stops nothing
+([commands](#inputs-outputs-and-validation)); `flowcrew cancel` stops a check that does not end.
 
 ### Keep improving
 

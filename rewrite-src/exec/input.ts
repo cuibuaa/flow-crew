@@ -89,9 +89,7 @@ export async function composeInput(request: AttemptRequest, schema: AnswerSchema
     if (declared.outputs.length) add('Declared outputs', list(declared.outputs, item => `${item.path} (${item.kind}, ${item.existing})`));
     if (declared.commands.length) add('Declared commands', list(declared.commands, item => `${item.id}${item.required ? ' (required)' : ''}: `
       + [...Object.entries(item.env).map(([key, value]) => `${key}=${word(value)}`), ...item.argv.map(word)].join(' ')));
-    if (request.timing) add('Remaining time', `${request.timing.remainingMs} ms of run time remain; this session is stopped when they end.`
-      + (stage.purpose === 'work' && declared.commands.some(item => item.required)
-        ? ' The check runs after it stops and must finish within the same time.' : ''));
+    if (request.timing) add('Remaining time', `${request.timing.remainingMs} ms of run time remain; this session is stopped when they end.`);
 
     // Where the model works, and how the task's paths map onto it.
     add('Working copy', `\`${scope.layout.project}\`, a copy of the read-only source \`${state.launch.setup.project}\`; a source path in the task`

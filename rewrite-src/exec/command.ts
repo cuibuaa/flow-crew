@@ -15,8 +15,6 @@ export interface CommandRequest {
   readonly command: DeclaredCommand;
   readonly key: CommandKey;
   readonly reservation: Reservation;
-  /** `performance.now()` reading at which the run's time ends; the command is stopped then. Absent when the brief bounds no run. */
-  readonly runDeadline?: number;
 }
 /** Execution resources without retry or publication policy. */
 export interface CommandContext {
@@ -107,7 +105,7 @@ export async function runDeclaredCommand(request: CommandRequest, context: Comma
   const before = request.key.tree;
   const measured = await measure(launchInvocation({
     argv: request.command.argv, cwd: scope.layout.project,
-    env: request.key.execution!.env, durationMs: request.command.durationMs, deadline: request.runDeadline
+    env: request.key.execution!.env, durationMs: request.command.durationMs
   }, context.process, context.abort, io), context);
   if (!measured.ok) return measured;
   const { execution, stdout, stderr, refusal } = measured.value;
