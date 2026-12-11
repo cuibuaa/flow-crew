@@ -84,6 +84,14 @@ it('gives pending guidance a round before delivery; the addressed native deliver
   expect(step({ ...p, intents: [guide], guideDeliveries: [{ guide: 'Guide', invocation: address }] }, 100)).toBe('deliver');
 });
 
+it('still owes the round whose author the provider could not run, even after a pass whose guidance counts as delivered', () => {
+  const p = run({ checks: ['passed'] });
+  const failed = { ...p.attempts[0], address: { ...p.attempts[0].address, attempt: 'Failed' }, ending: 'quota' as const };
+  expect(step({ ...p, attempts: [...p.attempts, failed] }, 100)).toBe('work');
+  expect(step({ ...p, attempts: [...p.attempts, failed] }, null)).toBe('work');
+  expect(step({ ...p, attempts: [...p.attempts, failed] }, 0)).toBe('deliver');
+});
+
 it('refuses to route over an open command reservation and routes again once it is closed', () => {
   const p = run({ unchecked: true });
   const reservation = { key: { tree, declaration: tree, inputHashes: [], context: tree }, identity: 'Check',

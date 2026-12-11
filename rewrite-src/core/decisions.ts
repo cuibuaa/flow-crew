@@ -23,7 +23,8 @@ export function stageContext(projection: RunProjection, stage: Stage): AnswerCon
 }
 
 /** The one owner of round routing. `remainingMs` is what is left of `runDurationMs`, or null when the brief declares none. A failed
- * check without a run duration parks the run when it is recorded, so reaching this with one means the operator asked to go on.
+ * check without a run duration, or an author the provider could not run, parks the run when it is recorded, so reaching this with
+ * one means the operator asked to go on.
  * Keeping on after a pass needs a run duration to bound it; without one, a pass delivers. */
 export function decideNext(projection: RunProjection, remainingMs: number | null): Result<Next> {
   if (projection.status === 'cancelled' || projection.intents.some(intent => intent.kind === 'cancel'))
@@ -41,7 +42,7 @@ export function decideNext(projection: RunProjection, remainingMs: number | null
   const run = (stage: Stage): Result<Next> => ok({ kind: 'stage', stage, context: stageContext(projection, stage) });
   if (remainingMs !== null && remainingMs <= 0) return ok({ kind: 'deliver' });
   const round = rounds.at(-1);
-  if (!round || round.check === 'failed' || pendingGuidance(projection).length
+  if (!round || round.check === 'failed' || latest && !roundEnded(latest) || pendingGuidance(projection).length
     || remainingMs !== null && keepsImproving(projection)) return run(author);
   // The review runs once: one paid invocation, whatever became of it.
   if (review && !projection.invocations.some(invocation => invocation.charge !== 'command' && invocation.address.kind === 'stage'
