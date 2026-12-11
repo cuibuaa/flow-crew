@@ -195,7 +195,7 @@ it('reviews a passing tree once; a reproducible failure becomes the next round\'
   expect(run.events).toEqual(['author one', 'Verify one exit 0', 'review one', 'author two', 'Verify two exit 0']);
   const next = run.sent[2];
   expect(next.message).toBe(authorMessage(next.workspace, { remaining: 100_000 - 2, failure: '## The review reported a reproducible failure\n\n'
-    + 'The check passed, then a reviewer reported this.\n\nEmpty input crashes.\n\nCommand:\n\n```\nsh probe.sh\n```\n\nOutput:\n\n```\nTypeError: empty\n```' }));
+    + 'Empty input crashes.\n\nCommand:\n\n```\nsh probe.sh\n```\n\nOutput:\n\n```\nTypeError: empty\n```' }));
   // The findings stay visible on the delivery, marked as reported on an earlier tree.
   expect((await run.status()).advisoryFindings?.map(item => item.text)).toEqual([
     'Review finding (reported on an earlier tree; not re-checked): Empty input crashes. Command: sh probe.sh Output: TypeError: empty',
@@ -206,8 +206,8 @@ it('reviews a brief with no required command once; a reproducible failure still 
   const run = await rounds({ review: true }, { turns: [{ write: 'one' }, { write: 'two' }], review: { findings: [finding] } });
   expect(await run.run()).toMatchObject({ status: 'complete', delivery: { check: 'none', review: 'findings' } });
   expect(run.events).toEqual(['author one', 'review one', 'author two']);
-  // Nothing was checked, so the next author is not told that a check passed.
-  expect(run.sent[2].message).toContain('## The review reported a reproducible failure\n\nA reviewer reported this.\n\nEmpty input crashes.');
+  // The section holds the reproducible failure and nothing about how it was found.
+  expect(run.sent[2].message).toContain('## The review reported a reproducible failure\n\nEmpty input crashes.\n\nCommand:');
   expect(await run.tree()).toBe('two');
 });
 

@@ -116,8 +116,7 @@ export async function composeInput(request: AttemptRequest, schema: AnswerSchema
       else {
         const failures = reviewFailure(state);
         if (failures.length) add('The review reported a reproducible failure',
-          (round?.check === 'passed' ? 'The check passed, then a reviewer reported this.' : 'A reviewer reported this.') + '\n\n'
-          + failures.map(item => `${item.reason}\n\nCommand:\n\n${fenced(item.command)}\n\nOutput:\n\n${fenced(item.output)}`).join('\n\n'));
+          failures.map(item => `${item.reason}\n\nCommand:\n\n${fenced(item.command)}\n\nOutput:\n\n${fenced(item.output)}`).join('\n\n'));
       }
     } else {
       // The review is shown the check it follows and the change since the base setup recorded.
