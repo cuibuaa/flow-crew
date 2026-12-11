@@ -345,9 +345,10 @@ describe('input composition', () => {
     project({ ...withReview(), rounds: [round(1, 'passed')], attempts: [reviewAttempt([finding, { reason: 'Naming is odd.', command: '', output: '' }])],
       reservations: [await reserved('round-1', 'check', { state: 'complete', exit: 0 }, 'passing output')] });
     const text = await read((await compose()).input);
-    expect(text).toContain('## The review reported a reproducible failure\n\nThe check passed, then a reviewer reported this.\n\n'
+    expect(text).toContain('## The review reported a reproducible failure\n\n'
       + 'Trailing input is dropped.\n\nCommand:\n\n```\nnode parse.js "1 MB x"\n```\n\nOutput:\n\n```\nreturned 1048576\n```');
-    for (const hidden of ['Naming is odd', 'Overall summary', 'passing output', 'The previous check failed']) expect(text).not.toContain(hidden);
+    for (const hidden of ['Naming is odd', 'Overall summary', 'passing output', 'The previous check failed', 'The check passed'])
+      expect(text).not.toContain(hidden);
   });
   it('shows the review the results of the check it follows and nothing from earlier rounds', async () => {
     purpose('gate');
