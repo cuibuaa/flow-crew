@@ -93,8 +93,8 @@ a check that tests the outcome: one that fails on the starting tree and passes o
 `runDurationMs` is an optional positive integer. The clock starts with the first author session, and the limit bounds
 author sessions and the review. A session still running then is stopped and the tree it left is used. **The limit does
 not stop the check:** the tree the last session left is checked to completion, so a run can end later than the limit by
-up to that check's duration, and no further round starts. A command's `durationMs` records a notice and stops nothing
-([commands](#inputs-outputs-and-validation)); `flowcrew cancel` stops a check that does not end.
+up to that check's duration, and no further round starts. A command's `durationMs` records a notice and does not stop it (it is
+stopped only if that notice cannot be recorded; [commands](#inputs-outputs-and-validation)); `flowcrew cancel` stops a check that does not end.
 
 ### Keep improving
 
