@@ -28,6 +28,7 @@ Save the brief using the [brief location convention](../guide/getting-started.md
 Use the [brief contract](../guide/brief-contract.md), including its authoring principles,
 research guidance when applicable, and evidence policy.
 Declare `runDurationMs` when failed checks should retry by themselves; without it each failed check pauses the run.
+A round that changes nothing without passing pauses it either way.
 For time-budgeted optimisation also mark every improving result `continue: true`, and make the check fail for a
 candidate that is not better than the one it replaces.
 

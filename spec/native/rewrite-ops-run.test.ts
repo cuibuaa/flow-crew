@@ -37,6 +37,10 @@ it('commits the real cancel fence before the manager stop and reuses one operati
 
 it('once-only guide binds the parked attempt and preserves exact evidence', async () => {
   const { ports } = workflowFixture(f), native = ports.attempt;
+  // The fixture author always writes the same bytes: with them already there, the session that could not run changes nothing.
+  const { writeFile } = await import('node:fs/promises');
+  const { join } = await import('node:path');
+  await writeFile(join(f.project, 'delivery'), 'work');
   ports.attempt = async (request) => ({ ok: true, value: { ...get(await native(request)), ending: 'quota', answer: undefined,
    answerRef: undefined } });
   await runWorkflow({ writer: f.execution, scope: f.scope, ports, abort: new AbortController().signal });

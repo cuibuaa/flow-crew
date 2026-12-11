@@ -36,7 +36,7 @@ export interface LandReport {
 export interface UnmetAcceptance { readonly criterionId: string; readonly reason: string }
 
 /** The only landing operation: preserve declared outputs and every project change, then reclaim the run's bytes. A run must be terminal, closed
- * and held under its epochs; a run parked on a failed check is ended here, delivering its current tree. A preservation failure deletes nothing. */
+ * and held under its epochs; a run parked on a round is ended here, delivering its current tree. A preservation failure deletes nothing. */
 export async function land(location: RunLocation, processFactory: ProcessPortsFactory,
   unitContext: RunContext, acceptUnmet: readonly UnmetAcceptance[] = []): Promise<Result<LandReport>> {
   if (!idSchema.safeParse(location.run).success) return refuse('invalid', 'Invalid land request');
@@ -56,11 +56,11 @@ export async function land(location: RunLocation, processFactory: ProcessPortsFa
     for (const entry of requested.value) if (!projection.brief.declaration.criteria.some(criterion => criterion.id === entry.criterionId))
       return refuse('invalid', 'Unknown frozen criterion: ' + entry.criterionId);
     const round = projection.rounds?.at(-1);
-    if (projection.status === 'parked' && projection.conclusion?.reason === 'attempt_failed' && round?.check === 'failed') {
+    if (projection.status === 'parked' && projection.conclusion?.reason === 'attempt_failed' && round) {
       const exited = await waitForControllerExit(unit, unitContext); if (!exited.ok) return exited;
       const failure = await checkFailure(journal, projection, checkReceipts(projection.reservations, round.address), round.detail);
       const concluded = await appendEvents(writer, projection.cursor, [{ type: 'lifecycle', conclusion: { status: 'incomplete',
-        reason: failure.reason, detail: `Landed after a failed check. Delivery is the current tree.\n${failure.detail}` } }]);
+        reason: failure.reason, detail: `Landed a parked round. Delivery is the current tree.\n${failure.detail}` } }]);
       if (!concluded.ok) return concluded;
       const ended = await readProjection(journal); if (!ended.ok) return ended;
       projection = ended.value;

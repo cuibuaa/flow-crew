@@ -172,7 +172,7 @@ const schemas: Partial<Record<JournalPayload['type'], z.ZodType>> = {
   command: z.strictObject({ type: z.literal('command'), receipt: commandSchema }),
   checkpoint: z.strictObject({ type: z.literal('checkpoint'), checkpoint: checkpointSchema }),
   round_checked: z.strictObject({ type: z.literal('round_checked'), round: natural.positive(), address: addressSchema, checkpoint: idSchema,
-    check: z.enum(['passed', 'failed', 'none']), detail: z.string().optional() }),
+    check: z.enum(['passed', 'failed', 'none']), unchanged: z.literal(true).optional(), detail: z.string().optional() }),
   checkpoint_restore_started: z.strictObject({ type: z.literal('checkpoint_restore_started'), checkpoint: idSchema }),
   checkpoint_materialized: z.strictObject({ type: z.literal('checkpoint_materialized'), checkpoint: idSchema }),
   preparation_ended: z.strictObject({ type: z.literal('preparation_ended'), state: z.enum(['refused', 'cancelled']), detail: z.string() }),
@@ -798,7 +798,7 @@ function transition(db: DatabaseSync, journal: Journal, events: readonly Journal
       if (terminal(ending.status)) {
         fenced = true;
         const facts = deliveryFacts({ stages: plan?.plan.stages ?? [], rounds: rounds.values(), attempts: attempts.values(),
-          checkpoints: checkpoints.values(), required: !!launch?.brief.declaration.commands.some(command => command.required) },
+          invocations: invocations.values(), checkpoints: checkpoints.values(), required: !!launch?.brief.declaration.commands.some(command => command.required) },
           ending.reason);
         if (facts.delivery) conclusion = { ...ending, delivery: facts.delivery };
       }
@@ -1497,8 +1497,9 @@ export function statusView(db: DatabaseSync, journal: Journal, publishedAt: stri
   // The status view reads the revision rows once and retires them once, the way `readProjection` does for `projection.revisions`.
   const revisions = ignoreRetired({ revisions: rows<AdmittedPlan>(db, journal.root, 'revision').values() }, 'projection').revisions as readonly AdmittedPlan[];
   const attempts = rows<AttemptReceipt>(db, journal.root, 'attempt').values();
+  const invocations = rows<Invocation>(db, journal.root, 'invocation').values();
   const facts = deliveryFacts({ stages: state.plan?.plan.stages ?? [], rounds: rows<RoundCheck>(db, journal.root, 'round').values(), attempts,
-    checkpoints: rows<Checkpoint>(db, journal.root, 'checkpoint').values(),
+    invocations, checkpoints: rows<Checkpoint>(db, journal.root, 'checkpoint').values(),
     required: brief.declaration.commands.some(command => command.required) }, isFinal(state.status) ? state.conclusion?.reason : undefined);
   const intervals = rows<ActiveInterval>(db, journal.root, 'interval').values();
   const open = intervals.filter(intervalOpen);
@@ -1515,7 +1516,6 @@ export function statusView(db: DatabaseSync, journal: Journal, publishedAt: stri
   const reason = state.conclusion?.reason ?? null;
   const condition = reason === 'backstop' ? state.backstop.gateSuffix >= 3 ? 'gate' : state.backstop.failureSuffix >= 4 ? 'failure' : null : null;
   const observed = rows<import('../contract/runtime.js').RunObservation>(db, journal.root, 'run_observation').get('activation');
-  const invocations = rows<Invocation>(db, journal.root, 'invocation').values();
   const {stages,focus} = projectStages(db,journal,state,revisions,invocations,attempts);
   const invocation = invocations.filter(item => item.address.kind === 'stage' && item.address.stage === state.currentStage).at(-1), address = invocation?.address;
   const stage = stages.find(row => row.id === state.currentStage);

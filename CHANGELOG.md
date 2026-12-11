@@ -15,7 +15,7 @@ retained as reported release history, not current guarantees or benchmark eviden
 Read these before upgrading. The first two apply to every brief written for 0.12.4 or earlier.
 
 - **Migrate briefs that relied on the review: add `review: true`.** No model review runs unless a brief declares it, so existing briefs lose the automatic review. A declared review runs once, reports findings with the commands that reproduce them and never decides pass or fail. Anything that must hold for a run to pass has to be a required command.
-- **Make sure a required command tests the outcome.** The required commands alone decide. A check that already passes before the work lets the loop deliver after one round, whatever that round did, and a brief with no required command delivers with `delivery.check: none` as soon as its author stops.
+- **Make sure a required command tests the outcome.** The required commands alone decide. A check that already passes before the work lets the loop deliver after one round, whatever that round did, and a brief with no required command delivers with `delivery.check: none` as soon as its author stops, if it changed the tree.
 - **Revise a custom review role text.** A `gate` template written for accept or reject verdicts should ask for findings instead, each with the command that shows it and what it printed.
 - **Migrate Claude Code hooks.** The session hooks are now the `flowcrew@flowcrew` Claude Code plugin, and an old
   settings entry runs alongside it. Run the previous version's `install.sh --uninstall` before upgrading, or delete the
@@ -33,9 +33,9 @@ The fixed work → gate → repair graph is replaced by one loop ([rounds and de
 - The check is every required command, run after every round. It passes only when each exits 0. No model takes part.
 - With `runDurationMs` (new), failed checks start new rounds while time remains; then the last tree that passed is delivered, otherwise the current tree. Without it, a failed check parks the run with the output: `resume` runs another round and `land` delivers the current tree. There is no failure counter.
 - `runDurationMs` bounds the required commands and the review as well as the author sessions. A command still running at the limit is stopped, and that check does not pass, so leave time for the check.
-- An author session that ran and ended without a final answer, or that the run limit stopped, is a round like any other: its tree is checked. A provider that could not run the author (it reported a failure such as a login or quota error, or ended before any message or tool call) parks the run, as before, and starts no further round.
+- However an author session ends, its tree is checked. A session that leaves the tree it started from, without a passing check (or with no required command), parks the run for the operator: this is where a login or quota failure ends. After an earlier pass, a run with `runDurationMs` delivers that tree instead of going on.
 - Results can declare `continue: true` (new) to go on improving after a pass while `runDurationMs` has time left; the last tree that passed is delivered. Without `runDurationMs` a pass delivers. No scores are compared.
-- The author's `result` label is shown as the author's claim.
+- The author's `result` label is shown as the author's claim, only for a session that ended with a valid final answer.
 - Status names are unchanged. Status and the run record add `delivery`, with `check` (`passed`, `not_passed`, `none`) and `review` (`none`, `clean`, `findings`, `unavailable`), and `authorResult`; `land` prints the same object as `verification`. Readers that ignore unknown fields keep working.
 
 Why: in small trials made for this change, a further fresh session helped more than measuring and ranking scores did, resuming the old session cost more without helping, and model review did not reliably tell right from wrong ([details](guide/architecture.md#why-the-check-alone-decides)).

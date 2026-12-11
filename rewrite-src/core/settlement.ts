@@ -7,7 +7,6 @@ import { validateRecordRef } from '../records/evidence.js';
 import { commitDecision } from './commit.js';
 import type { Result } from '../contract/brief.js';
 import type { Stage } from '../contract/plan.js';
-import { roundEnded } from '../contract/delivery.js';
 import { workUsable, type AttemptReceipt, type Checkpoint, type JournalPayload, type RunProjection, type Writer } from '../contract/runtime.js';
 import { settleFrozenInputs, captureCheckpoint, captureTree, restoreTree, changedTreePaths, type ContentScope, type FrozenSettlement } from '../records/content.js';
 
@@ -145,7 +144,7 @@ export async function settle(projection: RunProjection, receipt: AttemptReceipt,
     || checkpoint.value.tree !== tree.value || checkpoint.value.state !== (safe ? 'safe' : 'quarantined'))
     return raw({ ok: false, kind: 'unknown', detail: 'Checkpoint identity mismatch' });
   // An author round is not over until its check: the stage keeps running and the check settles it.
-  const awaitsCheck = stage.purpose === 'work' && roundEnded(receipt);
+  const awaitsCheck = stage.purpose === 'work' && receipt.ending !== 'cancelled';
   const settled = await record(fresh=> {
     const fenced = nextLifecycle(fresh.status, 'run') === null || fresh.intents.some(intent => intent.kind === 'cancel');
     return [

@@ -94,10 +94,6 @@ export async function invokeBackend(request: BackendRequest, program: OwnedProgr
     usage: usageFromBytes(request.role.backend, [process.value.stdout], [stdout]) } };
 }
 
-/** A stream with no terminal event: an author that had produced a message or tool call ran and left no final answer; otherwise the
- * provider never ran it. */
-export const unterminated = (acted: boolean): Ending => acted ? 'invalid_answer' : 'provider_unknown';
-
 /** Provider grammar has already selected its terminal result; storage and receipt assembly are shared. */
 export async function completeBackend(request: BackendRequest, context: TransportContext, native: NativeReply,
   schema: Ref, generationSchema: Ref, answer: string | undefined, ending: Ending): Promise<Result<BackendReply>> {

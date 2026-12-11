@@ -12,10 +12,12 @@ const failure = { reason: 'command_nonzero' as const, detail: 'Check: exit 1' };
 const finding = (command = 'node check.mjs', output = 'expected 2, got 3'): ReviewFinding => ({ reason: 'Wrong total', command, output });
 
 type Facts = {
-  checks?: ('passed' | 'failed' | 'none')[]; review?: 'none' | 'pending' | ReviewFinding[] | AttemptReceipt['ending'];
+  checks?: ('passed' | 'failed' | 'none')[]; review?: 'none' | 'pending' | 'lost' | ReviewFinding[] | AttemptReceipt['ending'];
   claim?: 'once' | 'again'; unchecked?: boolean;
+  /** The last round's author left the tree it was given. */
+  still?: boolean;
 };
-function run({ checks = [], review = 'none', claim, unchecked = false }: Facts = {}): RunProjection {
+function run({ checks = [], review = 'none', claim, unchecked = false, still = false }: Facts = {}): RunProjection {
   const p = coreProjection(), base = p.brief.declaration;
   const declaration = { ...base, results: [{ id: 'once', text: 'Once' }, { id: 'again', text: 'Again', continue: true }] };
   const brief = { ...p.brief, declaration };
@@ -28,12 +30,15 @@ function run({ checks = [], review = 'none', claim, unchecked = false }: Facts =
   const attempts = checks.map((_, index) => author('Round' + (index + 1)));
   if (unchecked) attempts.push(author('Unchecked'));
   if (Array.isArray(review)) attempts.push(attempt('gate', 'Review', { kind: 'review', answer: { summary: '', findings: review } }));
-  else if (!['none', 'pending'].includes(review)) attempts.push(attempt('gate', 'Review', undefined, review as AttemptReceipt['ending']));
-  const checkpoints = checks.map((_, index) => ({ id: 'Checkpoint' + (index + 1), address: attempts[index].address, parent: null, state: 'safe' as const,
+  else if (!['none', 'pending', 'lost'].includes(review)) attempts.push(attempt('gate', 'Review', undefined, review as AttemptReceipt['ending']));
+  const checkpoints = attempts.map((receipt, index) => ({ id: 'Checkpoint' + (index + 1), address: receipt.address, parent: null, state: 'safe' as const,
     manifest: p.brief.bytes, tree, brief: brief.digest, inputHashes: [], evidence: [] }));
+  // A lost review was reserved and left no receipt.
+  const invoked = [...attempts.map(receipt => receipt.address), ...(review === 'lost' ? [{ run: p.run, stage: 'gate', attempt: 'Lost', invocation: 1 }] : [])];
   return { ...p, brief, plan: { ...p.plan, plan: { stages } }, attempts, checkpoints,
-    invocations: attempts.map(receipt => ({ charge: 'work' as const, address: { kind: 'stage' as const, ...receipt.address } })),
-    rounds: checks.map((check, index) => ({ round: index + 1, address: attempts[index].address, checkpoint: 'Checkpoint' + (index + 1), check })) };
+    invocations: invoked.map(address => ({ charge: 'work' as const, address: { kind: 'stage' as const, ...address } })),
+    rounds: checks.map((check, index) => ({ round: index + 1, address: attempts[index].address, checkpoint: 'Checkpoint' + (index + 1), check,
+      ...(still && index === checks.length - 1 ? { unchanged: true as const } : {}) })) };
 }
 const step = (projection: RunProjection, remaining: number | null) => {
   const next = decideNext(projection, remaining);
@@ -65,6 +70,13 @@ it.each([
   ['a continue claim has no run duration to bound it: the pass delivers', { checks: ['passed'], claim: 'again' }, null, 'deliver'],
   ['continue stops when time is up', { checks: ['passed'], claim: 'again' }, 0, 'deliver'],
   ['continue needs a check to keep passing', { checks: ['none'], claim: 'again' }, 100, 'deliver'],
+  ['a continue claim came with an unchanged tree: nothing more to add', { checks: ['passed', 'passed'], claim: 'again', still: true }, 100, 'deliver'],
+  ['a session changed nothing and failed after a pass', { checks: ['passed', 'failed'], still: true }, 100, 'deliver'],
+  ['that tree still owes its review', { checks: ['passed', 'failed'], review: 'pending', still: true }, 100, 'gate'],
+  ['the same with no run duration: only an operator resume reaches this', { checks: ['passed', 'failed'], still: true }, null, 'work'],
+  ['a session changed nothing and no tree has passed: only an operator resume reaches this', { checks: ['failed'], still: true }, 100, 'work'],
+  ['with no required command, a first session changed nothing: only an operator resume reaches this', { checks: ['none'], still: true }, null, 'work'],
+  ['with no required command, a later session changed nothing', { checks: ['none', 'none'], still: true }, null, 'deliver'],
 ] as const)('next step when %s', (_name, facts, remaining, expected) => {
   expect(step(run(facts as unknown as Facts), remaining)).toBe(expected);
 });
@@ -84,12 +96,13 @@ it('gives pending guidance a round before delivery; the addressed native deliver
   expect(step({ ...p, intents: [guide], guideDeliveries: [{ guide: 'Guide', invocation: address }] }, 100)).toBe('deliver');
 });
 
-it('still owes the round whose author the provider could not run, even after a pass whose guidance counts as delivered', () => {
-  const p = run({ checks: ['passed'] });
-  const failed = { ...p.attempts[0], address: { ...p.attempts[0].address, attempt: 'Failed' }, ending: 'quota' as const };
-  expect(step({ ...p, attempts: [...p.attempts, failed] }, 100)).toBe('work');
-  expect(step({ ...p, attempts: [...p.attempts, failed] }, null)).toBe('work');
-  expect(step({ ...p, attempts: [...p.attempts, failed] }, 0)).toBe('deliver');
+it.each(['quota', 'time_box', 'invalid_answer'] as const)('checks the pinned tree of an author session ending %s and claims nothing for it', ending => {
+  const p = run({ checks: ['passed'], claim: 'again' }), receipt = { ...p.attempts[0], ending };
+  expect(step({ ...p, rounds: [], attempts: [receipt] }, 100)).toBe('check');
+  const ended = { ...p, attempts: [receipt] };
+  expect(step(ended, 100)).toBe('deliver');
+  expect(deliveryFacts({ stages: p.plan.plan.stages, rounds: p.rounds!, attempts: [receipt], invocations: p.invocations,
+    checkpoints: p.checkpoints, required: true }, 'completed')).not.toHaveProperty('authorResult');
 });
 
 it('refuses to route over an open command reservation and routes again once it is closed', () => {
@@ -102,9 +115,9 @@ it('refuses to route over an open command reservation and routes again once it i
 });
 
 it.each([
-  ['work', 'provider_unknown', 'dead', { status: 'parked', reason: 'recovery_unknown' }],
-  ['work', 'quota', 'dead', { status: 'parked', reason: 'recovery_unknown' }],
-  ['work', 'auth', 'dead', { status: 'parked', reason: 'recovery_unknown' }],
+  ['work', 'provider_unknown', 'dead', undefined],
+  ['work', 'quota', 'dead', undefined],
+  ['work', 'auth', 'dead', undefined],
   ['work', 'closure_unknown', 'unknown', { status: 'parked', reason: 'recovery_unknown' }],
   ['work', 'cancelled', 'dead', { status: 'cancelled', reason: 'cancelled' }],
   ['work', 'invalid_answer', 'dead', undefined],
@@ -136,13 +149,14 @@ it.each([
   ['a review finding with no required command', { checks: ['none'], review: [finding()] }, 'completed', 'none', 'findings'],
   ['a review timeout', { checks: ['passed'], review: 'time_box' }, 'completed', 'passed', 'unavailable'],
   ['an invalid review answer', { checks: ['passed'], review: 'invalid_answer' }, 'completed', 'passed', 'unavailable'],
-  ['a declared review that never ran', { checks: ['passed'], review: 'pending' }, 'completed', 'passed', 'none'],
-  ['a review the provider could not run', { checks: ['passed'], review: 'quota' }, 'completed', 'passed', 'none'],
-  ['a failed check under a declared review that never ran', { checks: ['failed'], review: 'pending' }, 'command_nonzero', 'not_passed', 'none'],
+  ['a declared review that was never attempted', { checks: ['passed'], review: 'pending' }, 'completed', 'passed', 'none'],
+  ['a review the provider could not run', { checks: ['passed'], review: 'quota' }, 'completed', 'passed', 'unavailable'],
+  ['a review that was attempted and left no receipt', { checks: ['passed'], review: 'lost' }, 'completed', 'passed', 'unavailable'],
+  ['a failed check under a declared review that was never attempted', { checks: ['failed'], review: 'pending' }, 'command_nonzero', 'not_passed', 'none'],
 ] as const)('labels the delivery of %s', (_name, facts, reason, check, review) => {
   const p = run(facts as unknown as Facts);
-  expect(deliveryFacts({ stages: p.plan.plan.stages, rounds: p.rounds!, attempts: p.attempts, checkpoints: p.checkpoints,
-    required: check !== 'none' }, reason).delivery).toEqual({ check, review });
+  expect(deliveryFacts({ stages: p.plan.plan.stages, rounds: p.rounds!, attempts: p.attempts, invocations: p.invocations,
+    checkpoints: p.checkpoints, required: check !== 'none' }, reason).delivery).toEqual({ check, review });
 });
 
 it('delivers a passing tree as complete and anything else as incomplete with the check output', () => {

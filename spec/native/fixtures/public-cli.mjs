@@ -123,6 +123,11 @@ export async function provider() {
       return;
     }
   }
+  // A first author that fails before it writes anything: the run parks on an unchanged tree.
+  if (fixture.scenario === 'reconcile' && kind === 'work' && !fs.existsSync(join(fixture.root,'reconciled-once'))) {
+    fs.writeFileSync(join(fixture.root,'reconciled-once'),'yes');
+    emit({type:'result',subtype:'error',is_error:true});return;
+  }
   const correctionText = prompt.correction ?? '';
   trace({ event: 'input-contract', purpose: prompt.instruction, correction: prompt.correction });
   // The role text arrives through the provider's instruction option, the task as Markdown, the schema only natively.
@@ -218,10 +223,6 @@ export async function provider() {
   }
   trace({ event: 'answer', stage:kind, answer, correctionText });
   const envelope = { kind: prompt.kind, answer };
-  if (fixture.scenario === 'reconcile' && kind === 'work' && !fs.existsSync(join(fixture.root,'reconciled-once'))) {
-    fs.writeFileSync(join(fixture.root,'reconciled-once'),'yes');
-    emit({type:'result',subtype:'error',is_error:true});return;
-  }
   if (backend === 'codex') {
     emit({ type: 'item.completed', item: { type: 'agent_message', text: JSON.stringify(envelope) } });
     emit({ type: 'turn.completed', usage: { input_tokens: 12, output_tokens: 7, cached_input_tokens: 0 } });
@@ -535,10 +536,10 @@ assert.equal(git('-C',${JSON.stringify(other)},'rev-parse','HEAD'),${JSON.string
       } else {
         before = await settled();
         assert.equal(before.status,'parked');
-        // The provider could not run the first author: the run parks without checking its tree.
-        assert.equal(before.conclusion?.reason,'recovery_unknown');
+        // The provider failed the first author, which changed nothing; its tree was checked and with no passing tree the run parks.
+        assert.equal(before.conclusion?.reason,'attempt_failed');
         assert.deepEqual(before.attempts.map(/** @param {any} attempt */ attempt=>attempt.ending),['provider_unknown']);
-        assert.deepEqual(before.rounds ?? [],[]);
+        assert.deepEqual(before.rounds?.map(/** @param {any} round */ round=>[round.check,round.unchanged]),[['failed',true]]);
         await until(async()=>await nativeIdentity.observeController(activationOwner)==='inactive','matrix parked controller exits');
         before=await projection(); // Claim-release attention is committed while the controller closes.
         assert.equal((await invoke(['status',run])).json().status,'parked');
@@ -807,7 +808,7 @@ assert.equal(git('-C',${JSON.stringify(other)},'rev-parse','HEAD'),${JSON.string
         }
       }
     } else if (scenario === 'reconcile') {
-      const p = await settled();assert.equal(p.status, 'parked');assert.equal(p.conclusion?.reason, 'recovery_unknown');
+      const p = await settled();assert.equal(p.status, 'parked');assert.equal(p.conclusion?.reason, 'attempt_failed');
       await until(async()=>await host.probeOwner(activationOwner)==='dead','parked controller exits before reconciliation');
       const selected = async () => (await events()).filter(e => ['owner_closed', 'accounting_interrupted'].includes(e.payload.type)).map(e => e.payload);
       await invoke(['guide', run, 'First reconciliation of the parked run']);

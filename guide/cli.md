@@ -42,8 +42,8 @@ Retired declaration keys produce an advisory on stderr ([configuration](configur
 | `flowcrew status [<run-id> [--brief]]` | Inspect one run, print its stored brief with `--brief`, or list runs across projects in the selected store |
 | `flowcrew guide <run-id> <text>` | Queue author context without interrupting |
 | `flowcrew cancel <run-id>` | Record cancellation, request cooperative controller exit and reconcile after acquiring its lifetime lock; safe to repeat ([wait/refusal](operations.md#runtime-pin-and-restart)) |
-| `flowcrew resume <run-id>` | Continue parked work using the original runtime pin; after a failed check, run another round |
-| `flowcrew land <run-id> [--accept-unmet C3=reason ...]` | Record human acceptance of unmet criteria, preserve declared outputs and selected Git-representable project changes, then delete the run's bytes; a run parked on a failed check is ended with its current tree as `delivery.check: not_passed`; see [Preservation](operations.md#preserve-and-reclaim) |
+| `flowcrew resume <run-id>` | Continue parked work using the original runtime pin; after a round that did not pass, run another |
+| `flowcrew land <run-id> [--accept-unmet C3=reason ...]` | Record human acceptance of unmet criteria, preserve declared outputs and selected Git-representable project changes, then delete the run's bytes; a run parked with `attempt_failed` is ended with its current tree, never as `passed`; see [Preservation](operations.md#preserve-and-reclaim) |
 
 Repeat `--accept-unmet 'C3=reason'` for each criterion the human accepts as unmet. See [preservation](operations.md#preserve-and-reclaim) for acceptance, archive and retry semantics.
 

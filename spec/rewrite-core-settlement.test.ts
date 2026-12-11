@@ -15,6 +15,8 @@ beforeEach(async () => { f = await stateFixture(); await f.admit(); });
 afterEach(async () => { await f.close(); });
 const run = (ports: ReturnType<typeof workflowFixture>['ports']) =>
   runWorkflow({ writer: f.execution, scope: f.scope, ports, abort: new AbortController().signal });
+/** Authored content has one tree. An author that edited is one whose session started from another. */
+const edited = <T extends AttemptReceipt>(receipt: T): T => ({ ...receipt, before: 'a'.repeat(64) });
 async function resetFixture(patch: Parameters<typeof stateFixture>[0] = {}) { await f.close(); f = await stateFixture(patch); await f.admit(); }
 it('round 12 late cancelled receipt retains exact evidence and usage without checkpoint or refusal objects', async () => {
   const address = {run:'Run',stage:'work',attempt:'Late',invocation:1};
@@ -64,15 +66,16 @@ it.each(['provider_unknown','closure_unknown'] as const)('explicit continuation 
   await resetFixture({ review: true });
   const {ports,seen}=workflowFixture(f),native=ports.attempt;
   let first=true;
+  // The first session changes nothing; the one after the resume edits.
   ports.attempt=async request=>{
     const result=get(await native(request));
-    if(!first)return {ok:true,value:result};
+    if(!first)return {ok:true,value:request.stage.purpose==='work'?edited(result):result};
     first=false;
     return {ok:true,value:{...result,ending}};
   };
-  expect(get(await run(ports))).toMatchObject({status:'parked',reason:'recovery_unknown'});
+  expect(get(await run(ports))).toMatchObject({status:'parked',reason:'attempt_failed'});
   const before=await f.projection(),old=before.attempts[0];
-  expect(before.checkpoints).toHaveLength(1);
+  expect(before.rounds).toMatchObject([{check:'none',unchanged:true}]);
   expect(before.stageStates.find(s=>s.stage==='work')?.state).toBe('pending');
   await f.append(f.control,[{type:'control_intent',intent:{id:'Continue',kind:'resume',run:'Run',unit:f.launch.unit,expectedCursor:before.cursor}}]);
   expect(get(await run(ports))).toMatchObject({status:'complete'});
@@ -87,7 +90,7 @@ it('keeps a review whose finding details are malformed readable and flags the de
   const {ports,seen} = workflowFixture(f), native = ports.attempt;
   ports.attempt = async request => {
     const receipt = get(await native(request));
-    if (request.stage.purpose !== 'gate') return {ok:true,value:receipt};
+    if (request.stage.purpose !== 'gate') return {ok:true,value:edited(receipt)};
     // As an attempt does it: the provider's bytes are the evidence, and the receipt carries what receiving them yields.
     const sent = JSON.stringify({kind:'review',answer:{summary:'Observed.',findings:[{reason:'DEEP',command:7,output:'o'}]}})
       .replace('"DEEP"','['.repeat(7500)+']'.repeat(7500));

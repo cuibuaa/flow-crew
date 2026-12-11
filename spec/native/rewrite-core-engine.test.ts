@@ -3,6 +3,7 @@ import { f, answerReceipt, resetFixture, stage } from './fixtures/rewrite-core.j
 import { expect, it, vi } from 'vitest';
 import { runWorkflow } from '../../dist-rewrite/core/loop.js';
 import * as commits from '../../dist-rewrite/core/commit.js';
+import { writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { endOperation, type Claim } from '../../dist-rewrite/host/process.js';
 import { appendEvents, claim, openWriter, release, putEvidence, readEvents, readAdvisoryActivity } from '../../dist-rewrite/records/state.js';
@@ -41,11 +42,13 @@ it('retains late raw answer after real cancel without releasing dependencies', a
 });
 it.each(['quota', 'closure_unknown'] as const)('parks %s with durable evidence and no redispatch', async (ending) => {
   const { ports, seen } = workflowFixture(f), native = ports.attempt;
+  // The fixture author always writes the same bytes: with them already there, a session that could not run changes nothing.
+  await writeFile(join(f.project, 'delivery'), 'work');
   ports.attempt = async (r) => { const receipt = get(await native(r)); return { ok: true, value: { ...receipt, ending, answer: undefined,
    answerRef: undefined, ...(ending === 'closure_unknown' ? { closure: 'unknown' as const } : {}) } }; };
   await runWorkflow({ writer: f.execution, scope: f.scope, ports, abort: new AbortController().signal });
   const p = await f.projection();
-  expect(p.status).toBe('parked');
+  expect(p.conclusion).toMatchObject({ status: 'parked', reason: ending === 'quota' ? 'attempt_failed' : 'recovery_unknown' });
   expect(seen).toHaveLength(1);
   expect(p.attempts[0].ending).toBe(ending);
   if (ending === 'closure_unknown') {
@@ -88,14 +91,14 @@ it('runs the required commands as the check of the author attempt', async () => 
   expect(p.plan.plan.stages.map(stage => [stage.id, stage.commands])).toEqual([['work', ['Check']]]);
   expect(seen.map(r => r.stage.purpose)).toEqual(['work']);
 });
-it.each(['provider_unknown'] as const)('a review ending %s delivers the tree as not reviewed and reads no answer from it', async (ending) => {
+it.each(['provider_unknown'] as const)('a review ending %s delivers the tree as unavailable and reads no answer from it', async (ending) => {
   await resetFixture({ review: true });
   const { ports, seen } = workflowFixture(f), native = ports.attempt;
   ports.attempt = async (request) => { const r = get(await native(request)); if (request.stage.purpose !== 'gate')
     return { ok: true, value: r }; return { ok: true, value: { ...await answerReceipt(r, { kind: 'review', answer: {
      summary: 'Unaccepted terminal envelope', findings: [{ reason: 'Unread', command: 'probe', output: 'failed' }] } }), ending } }; };
   expect(get(await runWorkflow({ writer: f.execution, scope: f.scope, ports, abort: new AbortController().signal }))).toMatchObject({
-   status: 'complete', delivery: { check: 'none', review: 'none' } });
+   status: 'complete', delivery: { check: 'none', review: 'unavailable' } });
   expect(seen.map(r => r.stage.purpose)).toEqual(['work', 'gate']);
 });
 
@@ -191,6 +194,7 @@ it('a guide accepted between the finish read and append continues before complet
 
 it('a cancel accepted between a park read and append commits cancellation',async()=>{
   const {ports}=workflowFixture(f),native=ports.attempt;
+  await writeFile(join(f.project,'delivery'),'work');
   ports.attempt=async request=>({ok:true,value:{...get(await native(request)),ending:'quota',answer:undefined,answerRef:undefined}});
   const accepted=acceptWhileConcluding('parked',{type:'control_intent',intent:{id:'Cancel',kind:'cancel',run:'Run',unit:f.launch.unit,expectedCursor:0}});
   const result=await runWorkflow({writer:f.execution,scope:f.scope,ports,abort:new AbortController().signal});

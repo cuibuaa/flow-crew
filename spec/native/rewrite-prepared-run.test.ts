@@ -346,6 +346,65 @@ await providerProtocol('claude', async message => {
   } finally { await reclaimed(run); }
 }, 2 * publicTestTimeoutMs);
 
+// Real provider streams that report a failure. The engine reads no event to decide what happens next: it looks at the tree.
+it('checks the tree of a Claude author that used a tool and then reported error_max_structured_output_retries', async () => {
+  await writeFile(join(root, 'brief.md'), '---\n' + JSON.stringify({ ...declaration, review: false,
+    commands: [{id:'Measure',required:true,inputs:[],env:{},argv:[process.execPath,'-e',
+      `process.exit(require('node:fs').readFileSync(${JSON.stringify(route)}, 'utf8') === 'rewritten' ? 0 : 1)`]}],
+  }) + '\n---\nRewrite the page.\n');
+  await writeFile(join(bin, 'claude'), `#!${process.execPath}
+import fs from 'node:fs';
+import { providerProtocol } from './provider-protocol.mjs';
+await providerProtocol('claude', async () => {
+  console.log(JSON.stringify({type:'assistant',message:{content:[{type:'tool_use',id:'one',name:'Write',input:{}}]}}));
+  fs.writeFileSync(${JSON.stringify(route)}, 'rewritten');
+  console.log(JSON.stringify({type:'result',subtype:'error_max_structured_output_retries',is_error:true,
+    usage:{input_tokens:1,output_tokens:1},total_cost_usd:0}));
+});`, {mode:0o755});
+  const prepared = await invoke('setup',join(root,'brief.md'),'--config',join(root,'config.json'));
+  expect(prepared.exit, prepared.stderr).toBe(0);
+  const {run} = prepared.json();
+  const journal = get(await openJournal({database:join(context.home,'state.sqlite'),storeRoot:context.storeRoot,run},'read'));
+  try {
+    const started = await invoke('start',run);
+    expect(started.exit,started.stderr).toBe(0);
+    await vi.waitFor(async () => expect(['complete','incomplete','parked','failed']).toContain(
+      get(await readProjection(journal)).status), {timeout:publicTestTimeoutMs, interval:250});
+    const status = (await invoke('status',run)).json();
+    expect(status).toMatchObject({status:'complete',delivery:{check:'passed',review:'none'}});
+    expect(status).not.toHaveProperty('authorResult');
+    const p = get(await readProjection(journal));
+    expect(p.attempts.map(item=>item.ending)).toEqual(['provider_unknown']);
+    expect(p.commands.map(command=>command.execution)).toEqual([{state:'complete',exit:0}]);
+  } finally { await reclaimed(run); }
+}, 2 * publicTestTimeoutMs);
+
+// The failed turn's process outlives the run limit, so the receipt says time_box. Nothing was written and nothing can be checked.
+it('does not complete a run with no required command whose Codex turn failed and wrote nothing, even past the run limit', async () => {
+  await writeFile(join(root, 'brief.md'), '---\n' + JSON.stringify({ ...declaration, review: false, runDurationMs: 8_000 })
+    + '\n---\nRewrite the page.\n');
+  await writeFile(join(bin, 'codex'), `#!${process.execPath}
+import fs from 'node:fs';
+fs.readFileSync(0, 'utf8');
+console.log(JSON.stringify({type:'turn.failed',error:{message:'synthetic'}}));
+setInterval(() => {}, 1000);
+`, {mode:0o755});
+  const prepared = await invoke('setup',join(root,'brief.md'),'--config',join(root,'config.json'),'--backend','codex');
+  expect(prepared.exit, prepared.stderr).toBe(0);
+  const {run} = prepared.json();
+  const journal = get(await openJournal({database:join(context.home,'state.sqlite'),storeRoot:context.storeRoot,run},'read'));
+  try {
+    const started = await invoke('start',run);
+    expect(started.exit,started.stderr).toBe(0);
+    await vi.waitFor(async () => expect(['complete','incomplete','parked','failed']).toContain(
+      get(await readProjection(journal)).status), {timeout:publicTestTimeoutMs, interval:250});
+    expect((await invoke('status',run)).json()).toMatchObject({status:'incomplete',delivery:{check:'none',review:'none'}});
+    const p = get(await readProjection(journal));
+    expect(p.attempts.map(item=>item.ending)).toEqual(['time_box']);
+    expect(p.rounds).toMatchObject([{check:'none',unchanged:true}]);
+  } finally { await reclaimed(run); }
+}, 2 * publicTestTimeoutMs);
+
 // Package acceptance owns the dependency inventory; these cases own controller closure and final writes.
 async function controllerRuntime() {
   const runtime = join(root,'runtime-fixture'), engine = new URL('../../dist-rewrite/',import.meta.url);

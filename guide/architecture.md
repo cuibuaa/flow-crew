@@ -22,7 +22,7 @@ flowchart LR
 
 The brief declares criteria, resources, exact commands and result labels. Setup validates configured roles and declared
 commands. The core runs one [round](brief-contract.md#rounds-and-delivery) at a time, and routes on recorded facts:
-command exit states, the time left and the review's reproducible findings. Settlement owns answer validity; routing
+command exit states, whether a session changed the tree, the time left and the review's reproducible findings. Settlement owns answer validity; routing
 consumes settled facts without revalidating them against a newer grammar. See [upgrade behavior](operations.md#runtime-pin-and-restart).
 
 ### Why the check alone decides

@@ -1,7 +1,7 @@
 import { putEvidence } from '../records/state.js';
 import type { Adapter, BackendReply, BackendRequest, Ending } from '../contract/runtime.js';
 import type { Result } from '../contract/brief.js';
-import { invokeBackend, observeActivity, completeBackend, describedOnce, unterminated, type TransportContext } from './transport.js';
+import { invokeBackend, observeActivity, completeBackend, describedOnce, type TransportContext } from './transport.js';
 
 const object = (v: unknown): Record<string, unknown> => v !== null && typeof v === 'object' && !Array.isArray(v) ? v as Record<string, unknown> : {};
 // The saved native corpus establishes success envelopes only. No error-code vocabulary is verified.
@@ -22,9 +22,9 @@ export function createClaudeAdapter(context: TransportContext): Adapter {
       if (!generation.ok) return generation;
       const settings = request.preferences;
       const tools = new Map<string, string>();
-      let answer: unknown, ended = false, acted = false;
+      let answer: unknown, ended = false;
       let activeSession: Parameters<NonNullable<import('../host/process.js').InvocationIO['onReady']>>[0] | undefined;
-      let terminal: { ending?: Ending } = {};
+      let terminal: { ending: Ending } = { ending: 'provider_unknown' };
       const userMessage = (text: string) => new TextEncoder().encode(JSON.stringify({ type: 'user',
         message: { role: 'user', content: text } }) + '\n');
       const native = await invokeBackend(request, {
@@ -49,12 +49,12 @@ export function createClaudeAdapter(context: TransportContext): Adapter {
             if (event.type === 'assistant' && block.type === 'tool_use') {
               const tool = typeof block.name === 'string' ? block.name : 'tool';
               if (typeof block.id === 'string') tools.set(block.id, tool);
-              acted = true; observeActivity(request.live, 'tool-start', tool);
+              observeActivity(request.live, 'tool-start', tool);
             }
             if (event.type === 'user' && block.type === 'tool_result') {
               const id = String(block.tool_use_id); observeActivity(request.live, 'tool-end', tools.get(id)); tools.delete(id);
             }
-            if (event.type === 'assistant' && block.type === 'text') { acted = true; observeActivity(request.live, 'message'); }
+            if (event.type === 'assistant' && block.type === 'text') observeActivity(request.live, 'message');
           }
           if (event.type === 'result' && root) {
             if (event.subtype === 'success' && event.is_error === false) {
@@ -68,7 +68,7 @@ export function createClaudeAdapter(context: TransportContext): Adapter {
       });
       if (!native.ok) return native;
       const process = native.value.process;
-      let ending = terminal.ending ?? unterminated(acted);
+      let ending = terminal.ending;
       if (ending === 'delivered' && (answer === undefined || native.value.malformed)) ending = 'invalid_answer';
       // The host closed the owner after the terminal result without awaiting an exit: no exit status exists to contradict it.
       if (process.exit !== 0 && !process.closedAtTerminal && ending === 'delivered') ending = 'provider_unknown';

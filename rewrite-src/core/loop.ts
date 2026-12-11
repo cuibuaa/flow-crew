@@ -206,6 +206,8 @@ export async function runWorkflow(request: WorkflowRequest): Promise<Result<Conc
 
     /** The check: every required command on the tree the author session left. Pass is every one exiting zero. */
     const check = async (author: AttemptReceipt): Promise<Result<Conclusion | null>> => {
+      // The tree the session left is the one settlement pinned, before any command wrote to it.
+      const unchanged = projection.checkpoints.find(item => isDeepStrictEqual(item.address, author.address))!.tree === author.before;
       const measured = await commands(required, { kind: 'stage', ...author.address });
       if (!measured.ok) return measured;
       if ('status' in measured.value) return finish(measured.value);
@@ -220,8 +222,11 @@ export async function runWorkflow(request: WorkflowRequest): Promise<Result<Conc
       const result: Check = !required.length ? 'none'
         : measured.value.length === required.length && measured.value.every(commandPassed) ? 'passed' : 'failed';
       const round: RoundCheck = { round: (projection.rounds?.length ?? 0) + 1, address: author.address, checkpoint: checkpoint.value.id,
-        check: result, ...(changed ? { detail: changed } : {}) };
-      const parks = result === 'failed' && runDurationMs === undefined;
+        check: result, ...(unchanged ? { unchanged: true as const } : {}), ...(changed ? { detail: changed } : {}) };
+      // Time left, the operator takes over for either of two facts: the session changed nothing and no tree has passed, so another
+      // one has nothing new to start from; or the check failed with no run duration to bound a retry.
+      const parks = remaining() !== 0 && (unchanged && !passingRound([...(projection.rounds ?? []), round])
+        || result === 'failed' && runDurationMs === undefined);
       // A run that parks here has an author stage still to do.
       const facts: JournalPayload[] = [{ type: 'checkpoint', checkpoint: checkpoint.value }, { type: 'round_checked', ...round },
         { type: 'stage_settled', stage: author.address.stage, state: parks ? 'pending' : 'settled', evidence: [] }];
@@ -229,27 +234,32 @@ export async function runWorkflow(request: WorkflowRequest): Promise<Result<Conc
         const recorded = await commit(facts);
         return recorded.ok ? { ok: true, value: null } : recorded;
       }
-      // With no run duration there is no bound to retry within, so the operator decides.
       const failure = await checkFailure(writer.journal, projection, measured.value, changed);
-      return finish({ status: 'parked', reason: 'attempt_failed', detail: `Round ${round.round}: the check failed.\n${failure.detail}\n`
-        + `flowcrew resume ${projection.run} runs another round from this tree; flowcrew land ${projection.run} delivers the current tree as not passed.` }, facts);
+      return finish({ status: 'parked', reason: 'attempt_failed', detail: `Round ${round.round}: `
+        + (result === 'failed' ? 'the check failed' : 'there is no check to pass')
+        + (unchanged ? ` and the author session (${author.ending}) left the tree unchanged` : '') + `.\n${failure.detail}\n`
+        + `flowcrew resume ${projection.run} runs another round from this tree; flowcrew land ${projection.run} delivers the current tree as it is.` }, facts);
+    };
+
+    /** Put the tree about to be reviewed or delivered back in the project, if a later round left something else. */
+    const placePassing = async (): Promise<Result<null>> => {
+      const passing = passingRound(projection.rounds ?? []);
+      if (!passing) return { ok: true, value: null };
+      const checkpoint = projection.checkpoints.find(item => item.id === passing.checkpoint);
+      if (!checkpoint) return { ok: false, kind: 'invalid', detail: 'The passing round has no checkpoint' };
+      const tree = await captureTree(scope);
+      if (!tree.ok) return tree;
+      if (tree.value === checkpoint.tree) return { ok: true, value: null };
+      const restored = await materializeCheckpoint(scope, writer, checkpoint);
+      if (!restored.ok) return restored;
+      const fresh = await refresh();
+      return fresh.ok ? { ok: true, value: null } : fresh;
     };
 
     /** Deliver the last tree that passed the check, otherwise the current tree. Null means a new fact asks for another step. */
     const deliver = async (): Promise<Result<Conclusion | null>> => {
-      const passing = passingRound(projection.rounds ?? []);
-      if (passing) {
-        const checkpoint = projection.checkpoints.find(item => item.id === passing.checkpoint);
-        if (!checkpoint) return { ok: false, kind: 'invalid', detail: 'The passing round has no checkpoint' };
-        const tree = await captureTree(scope);
-        if (!tree.ok) return tree;
-        if (tree.value !== checkpoint.tree) {
-          const restored = await materializeCheckpoint(scope, writer, checkpoint);
-          if (!restored.ok) return restored;
-          const fresh = await refresh();
-          if (!fresh.ok) return fresh;
-        }
-      }
+      const placed = await placePassing();
+      if (!placed.ok) return placed;
       const outputs = await preserveOutputs(scope);
       if (!outputs.ok) return outputs;
       const last = projection.rounds?.at(-1);
@@ -269,6 +279,10 @@ export async function runWorkflow(request: WorkflowRequest): Promise<Result<Conc
       const address: AttemptAddress = { run: projection.run, stage: stage.id, attempt: newId(), invocation: 1 };
       const role = projection.launch.roles.find(role => role.id === stage.role);
       if (!role) return { ok: false, kind: 'invalid', detail: 'Unknown stage role' };
+      if (stage.purpose === 'gate') {
+        const placed = await placePassing();
+        if (!placed.ok) return placed;
+      }
       const reserved = await reserveInvocation({ address: {kind:'stage', ...address}, charge: guidance.length ? 'continuation' : 'work',
         activeInterval:interval }, projection, writer);
       if (!reserved.ok) return reserved;
