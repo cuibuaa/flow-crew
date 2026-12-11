@@ -151,7 +151,7 @@ export async function settle(projection: RunProjection, receipt: AttemptReceipt,
     return [
       { type: 'checkpoint' as const, checkpoint: checkpoint.value },
       ...(!fenced && safe && !awaitsCheck ? [{ type: 'stage_settled' as const, stage: stage.id,
-        state: roundEnded(receipt) ? 'settled' as const : 'pending' as const,
+        state: stage.purpose === 'gate' && receipt.ending !== 'cancelled' ? 'settled' as const : 'pending' as const,
         evidence: [...(receipt.answerRef ? [receipt.answerRef] : []), ...receipt.evidence] }] : []),
     ];
   });

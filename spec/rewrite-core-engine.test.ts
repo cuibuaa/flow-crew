@@ -94,8 +94,9 @@ it('refuses to route over an open command reservation and routes again once it i
 });
 
 it.each([
-  ['work', 'provider_unknown', 'dead', undefined],
-  ['work', 'quota', 'dead', undefined],
+  ['work', 'provider_unknown', 'dead', { status: 'parked', reason: 'recovery_unknown' }],
+  ['work', 'quota', 'dead', { status: 'parked', reason: 'recovery_unknown' }],
+  ['work', 'auth', 'dead', { status: 'parked', reason: 'recovery_unknown' }],
   ['work', 'closure_unknown', 'unknown', { status: 'parked', reason: 'recovery_unknown' }],
   ['work', 'cancelled', 'dead', { status: 'cancelled', reason: 'cancelled' }],
   ['work', 'invalid_answer', 'dead', undefined],

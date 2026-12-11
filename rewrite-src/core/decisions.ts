@@ -58,9 +58,9 @@ function keepsImproving(projection: RunProjection): boolean {
   return answer?.kind === 'work' && projection.brief.declaration.results.some(item => item.id === answer.answer.result && item.continue);
 }
 
-/** What a settled attempt does to the run; undefined means the rounds go on. How a session ended or what it answered never stops a
- * run: an author's tree goes to the check, and after the review the passing tree is still delivered. A session whose closure or
- * settlement is not proven parks for the operator. */
+/** What a settled attempt does to the run; undefined means the rounds go on. What a session answered never stops a run: an author
+ * that ran has its tree checked, and after the review the passing tree is still delivered. A provider that could not run the author,
+ * or a session whose closure or settlement is not proven, parks for the operator. */
 export function attemptStop(projection: RunProjection, receipt: AttemptReceipt,
   settlement: Result<SettledFacts>): Conclusion | undefined {
   const stop = (status: Conclusion['status'], reason: Conclusion['reason'], detail: string = reason): Conclusion => ({ status, reason, detail });
@@ -71,6 +71,9 @@ export function attemptStop(projection: RunProjection, receipt: AttemptReceipt,
   if (attemptOpen(projection, receipt)) return stop('parked', 'recovery_unknown');
   if (receipt.ending === 'isolation_failure' && !projection.checkpoints.some(checkpoint => checkpoint.state === 'safe'
     && isDeepStrictEqual(checkpoint.address, receipt.address))) return stop('failed', 'isolation_refused');
+  if (!roundEnded(receipt) && projection.plan.plan.stages.some(stage => stage.id === receipt.address.stage && stage.purpose === 'work'))
+    return stop('parked', 'recovery_unknown', `The provider could not run the author session (${receipt.ending}). `
+      + `flowcrew resume ${projection.run} starts another round from this tree.`);
 }
 
 export const commandPassed = (receipt: CommandReceipt) => receipt.execution.state === 'complete' && receipt.execution.exit === 0;

@@ -60,19 +60,26 @@ it('leaves the author stage running until the check, which is the next step and 
   expect((await f.projection()).stageStates.find(state => state.stage === 'work')).toMatchObject({ state: 'settled' });
 });
 
-it('goes on to the check and review after an author the provider failed, keeping what it received as history', async () => {
+it.each(['provider_unknown','closure_unknown'] as const)('explicit continuation consumes %s while its raw answer stays history', async ending => {
   await resetFixture({ review: true });
   const {ports,seen}=workflowFixture(f),native=ports.attempt;
+  let first=true;
   ports.attempt=async request=>{
     const result=get(await native(request));
-    return {ok:true,value:request.stage.purpose === 'work' ? {...result,ending:'provider_unknown'} : result};
+    if(!first)return {ok:true,value:result};
+    first=false;
+    return {ok:true,value:{...result,ending}};
   };
+  expect(get(await run(ports))).toMatchObject({status:'parked',reason:'recovery_unknown'});
+  const before=await f.projection(),old=before.attempts[0];
+  expect(before.checkpoints).toHaveLength(1);
+  expect(before.stageStates.find(s=>s.stage==='work')?.state).toBe('pending');
+  await f.append(f.control,[{type:'control_intent',intent:{id:'Continue',kind:'resume',run:'Run',unit:f.launch.unit,expectedCursor:before.cursor}}]);
   expect(get(await run(ports))).toMatchObject({status:'complete'});
   const after=await f.projection();
-  expect(after.received[0].ending).toBe('provider_unknown');
-  expect(after.attempts[0].ending).toBe('provider_unknown');
-  expect(after.stageStates.find(s=>s.stage==='work')?.state).toBe('settled');
-  expect(seen.map(request=>request.stage.id)).toEqual(['work','gate']);
+  expect(after.attempts[0]).toEqual(old);
+  expect(after.received[0].ending).toBe(ending);
+  expect(seen.map(request=>request.stage.id)).toEqual(['work','work','gate']);
 });
 
 it('keeps a review whose finding details are malformed readable and flags the delivery', async () => {

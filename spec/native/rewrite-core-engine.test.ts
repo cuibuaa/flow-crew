@@ -39,28 +39,29 @@ it('retains late raw answer after real cancel without releasing dependencies', a
   expect(p.stageStates.find(s => s.stage === 'work')?.state).not.toBe('settled');
   expect(p.rounds ?? []).toEqual([]);
 });
-it('parks a session whose closure is not proven, with durable evidence and no redispatch', async () => {
+it.each(['quota', 'closure_unknown'] as const)('parks %s with durable evidence and no redispatch', async (ending) => {
   const { ports, seen } = workflowFixture(f), native = ports.attempt;
-  ports.attempt = async (r) => { const receipt = get(await native(r)); return { ok: true, value: { ...receipt, ending: 'closure_unknown',
-   closure: 'unknown', answer: undefined, answerRef: undefined } }; };
+  ports.attempt = async (r) => { const receipt = get(await native(r)); return { ok: true, value: { ...receipt, ending, answer: undefined,
+   answerRef: undefined, ...(ending === 'closure_unknown' ? { closure: 'unknown' as const } : {}) } }; };
   await runWorkflow({ writer: f.execution, scope: f.scope, ports, abort: new AbortController().signal });
   const p = await f.projection();
   expect(p.status).toBe('parked');
   expect(seen).toHaveLength(1);
-  expect(p.attempts[0].ending).toBe('closure_unknown');
-  expect(p.conclusion?.detail).toContain('unknown: Descendant closure not proven');
-  expect(p.conclusion?.detail).toContain('diagnostic git/objects/');
+  expect(p.attempts[0].ending).toBe(ending);
+  if (ending === 'closure_unknown') {
+    expect(p.conclusion?.detail).toContain('unknown: Descendant closure not proven');
+    expect(p.conclusion?.detail).toContain('diagnostic git/objects/');
+  }
 });
-it.each(['invalid_answer', 'provider_unknown'] as const)(
-  'checks the tree of a session that ended %s, without a valid answer, instead of asking it again', async ending => {
+it('checks the tree of a session that ended without a valid answer instead of asking it again', async () => {
   await resetFixture({ commands: [{ id: 'Check', argv: ['fixture'], env: {}, inputs: [], required: true }] });
   const { ports, seen } = workflowFixture(f), native = ports.attempt;
   ports.attempt = async (request) => { const r = get(await native(request));
-    return { ok: true, value: { ...r, ending, answer: undefined, answerRef: undefined } }; };
+    return { ok: true, value: { ...r, ending: 'invalid_answer', answer: undefined, answerRef: undefined } }; };
   expect(get(await runWorkflow({ writer: f.execution, scope: f.scope, ports, abort: new AbortController().signal }))).toMatchObject({
    status: 'complete', delivery: { check: 'passed', review: 'none' } });
   const p = await f.projection();
-  expect(p.attempts.map(item => item.ending)).toEqual([ending]);
+  expect(p.attempts.map(item => item.ending)).toEqual(['invalid_answer']);
   expect(seen.map(r => r.stage.id)).toEqual(['work']);
 });
 it('does not dispatch through an actual unresolved command reservation', async () => {
@@ -189,13 +190,8 @@ it('a guide accepted between the finish read and append continues before complet
 });
 
 it('a cancel accepted between a park read and append commits cancellation',async()=>{
-  await resetFixture({ commands: [{ id: 'Check', argv: ['fixture'], env: {}, inputs: [], required: true }] });
-  const {ports}=workflowFixture(f),command=ports.command;
-  // With no run duration, a failed check parks the run.
-  ports.command=async request=>{
-    const receipt=get(await command(request));
-    return {ok:true,value:{...receipt,execution:{state:'complete',exit:1}}};
-  };
+  const {ports}=workflowFixture(f),native=ports.attempt;
+  ports.attempt=async request=>({ok:true,value:{...get(await native(request)),ending:'quota',answer:undefined,answerRef:undefined}});
   const accepted=acceptWhileConcluding('parked',{type:'control_intent',intent:{id:'Cancel',kind:'cancel',run:'Run',unit:f.launch.unit,expectedCursor:0}});
   const result=await runWorkflow({writer:f.execution,scope:f.scope,ports,abort:new AbortController().signal});
   expect(result,JSON.stringify(result)).toMatchObject({ok:true,value:{status:'cancelled',reason:'cancelled'}});

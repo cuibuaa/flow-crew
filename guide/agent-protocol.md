@@ -36,8 +36,10 @@ runs whatever it says. `result` is the author's claim. The one thing an answer s
 result declared with `continue: true` after a passing check in a brief with `runDurationMs`, or a review finding that
 can be reproduced.
 
-An author session that ends without a valid answer, because the provider failed or the run limit stopped it, still has
-its tree checked. A review that ends that way is recorded as `delivery.review: unavailable`.
+An author session that ran and ends without a valid answer, or that the run limit stopped, still has its tree checked.
+The provider adapters report `provider_unknown` when the provider reported a failure, or when its stream ended with no
+terminal event before any message or tool call; for an author that parks the run. A stream that ends with no terminal
+event after one is `invalid_answer`. Error text is never read.
 
 **What can refuse an answer.** Receiving checks what the engine acts on: a work answer's `status` and `result`, and that
 a review's `findings` is a list of objects. Unknown fields on the answer are refused too. Everything else is only

@@ -24,8 +24,10 @@ type Address = AttemptReceipt['address'];
 const sameAddress = (a: Address, b: Address): boolean =>
   a.run === b.run && a.stage === b.stage && a.attempt === b.attempt && a.invocation === b.invocation;
 
-/** A session whose processes are gone, with or without a final answer: the tree an author left is what the check judges. */
-export const roundEnded = (receipt: AttemptReceipt): boolean => receipt.closure === 'dead' && receipt.ending !== 'cancelled';
+/** A session that ran and whose processes are gone: it answered, ended without a usable answer or was stopped at its limit. The tree
+ * such an author left is what the check judges. With any other ending the provider could not run the session, or it was cancelled. */
+export const roundEnded = (receipt: AttemptReceipt): boolean => receipt.closure === 'dead'
+  && (['delivered', 'invalid_answer', 'time_box', 'isolation_failure'] as const).some(ending => ending === receipt.ending);
 
 /** The round whose tree is delivered when the run ends by itself: the last one whose check did not fail. */
 export const passingRound = (rounds: readonly RoundCheck[]): RoundCheck | undefined => rounds.filter(round => round.check !== 'failed').at(-1);

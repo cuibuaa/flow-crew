@@ -535,10 +535,10 @@ assert.equal(git('-C',${JSON.stringify(other)},'rev-parse','HEAD'),${JSON.string
       } else {
         before = await settled();
         assert.equal(before.status,'parked');
-        // The provider failed the first author; its untouched tree was checked, and with no run time the failed check parks.
-        assert.equal(before.conclusion?.reason,'attempt_failed');
+        // The provider could not run the first author: the run parks without checking its tree.
+        assert.equal(before.conclusion?.reason,'recovery_unknown');
         assert.deepEqual(before.attempts.map(/** @param {any} attempt */ attempt=>attempt.ending),['provider_unknown']);
-        assert.deepEqual(before.rounds?.map(/** @param {any} round */ round=>round.check),['failed']);
+        assert.deepEqual(before.rounds ?? [],[]);
         await until(async()=>await nativeIdentity.observeController(activationOwner)==='inactive','matrix parked controller exits');
         before=await projection(); // Claim-release attention is committed while the controller closes.
         assert.equal((await invoke(['status',run])).json().status,'parked');

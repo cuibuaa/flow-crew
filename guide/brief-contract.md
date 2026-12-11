@@ -45,11 +45,12 @@ review's reproducible failure. It resumes no earlier session and receives no oth
 
 There is no failure counter and no tree is discarded.
 
-An author session that ends without a final answer, because the provider failed or the run limit stopped it, is a round
-like any other: the tree it left is checked, and there is simply no author claim. So a failing provider does not pause
-a run. With `runDurationMs`, rounds repeat until the check passes or the time ends; with no required command, delivery
-happens when the session ends, however it ended. Only a session or command whose processes cannot be proven closed, or
-whose result cannot be recorded, waits for the operator.
+An author session that ran and ended without a final answer, or that the run limit stopped, is a round like any other:
+the tree it left is checked, and there is simply no author claim. A provider that could not run the author (it reported
+a failure, such as a login or quota error, or ended before the author produced a message or tool call) is not a round:
+the run parks with `stopReason: recovery_unknown`, with or without `runDurationMs`, and `flowcrew resume` starts
+another round from the tree as it is. A session or command whose processes cannot be proven closed, or whose result
+cannot be recorded, also waits for the operator.
 
 Status and the run record add a `delivery` field to an ended run. It holds two independent facts about the delivered
 tree:

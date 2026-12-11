@@ -218,6 +218,24 @@ describe.each(['codex', 'claude'] as const)('%s native adapter', backend => {
     expect(await adapter(backend).invoke(request)).toMatchObject({ ok: false, kind: 'unavailable' });
     expect(launchInvocation).toHaveBeenCalledTimes(1);
   });
+  it('tells an author that ran and left no final answer from a provider that could not run it', async () => {
+    const acted = backend === 'codex'
+      ? [[{ type: 'item.started', item: { type: 'command_execution' } }], [{ type: 'item.completed', item: { type: 'agent_message', text: 'Working on it.' } }]]
+      : [[{ type: 'assistant', message: { content: [{ type: 'tool_use', id: 'one', name: 'Bash' }] } }],
+        [{ type: 'assistant', message: { content: [{ type: 'text', text: 'Working on it.' }] } }]];
+    const failed = backend === 'codex' ? { type: 'turn.failed' } : { type: 'result', subtype: 'success', is_error: true };
+    const opened = backend === 'codex' ? [{ type: 'thread.started' }, { type: 'turn.started' }] : [{ type: 'system', subtype: 'init' }];
+    for (const events of acted) {
+      // The process ended without any terminal event: the author ran.
+      await stream([...opened, ...events], { exit: null, signal: 'SIGKILL' });
+      expect(get(await adapter(backend).invoke(request)).ending).toBe('invalid_answer');
+      // The provider itself reported the failure: whatever came before, it could not run the author.
+      await stream([...opened, ...events, failed], { exit: 1 });
+      expect(get(await adapter(backend).invoke(request)).ending).toBe('provider_unknown');
+    }
+    await stream(opened, { exit: 1 });
+    expect(get(await adapter(backend).invoke(request)).ending).toBe('provider_unknown');
+  });
   it('retains a malformed native answer and marks missing answers invalid', async () => {
     await stream(backend === 'codex'
       ? [{ type: 'item.completed', item: { type: 'agent_message', text: '{broken' } }, { type: 'turn.completed' }]

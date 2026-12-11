@@ -248,7 +248,7 @@ it('runs no review unless the brief declares one', async () => {
 it.each([['runDurationMs', 100_000], ['no runDurationMs', undefined]] as const)(
   'checks the tree of an author session that ended without a final answer like any other round, with %s', async (_name, runDurationMs) => {
   const run = await rounds({ ...(runDurationMs ? { runDurationMs } : {}), commands: [verify], results },
-    { turns: [{ write: 'one', ending: 'provider_unknown' }, { write: 'two', ending: 'provider_unknown' }], fails: tree => tree === 'one' });
+    { turns: [{ write: 'one', ending: 'invalid_answer' }, { write: 'two', ending: 'invalid_answer' }], fails: tree => tree === 'one' });
   if (!runDurationMs) {
     expect(await run.run()).toMatchObject({ status: 'parked', reason: 'attempt_failed' });
     expect(run.events).toEqual(['author one', 'Verify one exit 1']);
@@ -258,6 +258,27 @@ it.each([['runDurationMs', 100_000], ['no runDurationMs', undefined]] as const)(
   expect(await run.run()).toMatchObject({ status: 'complete', delivery: { check: 'passed' } });
   expect(run.events).toEqual(['author one', 'Verify one exit 1', 'author two', 'Verify two exit 0']);
   expect(await run.status()).not.toHaveProperty('authorResult');
+});
+
+it.each([
+  ['quota', 'a required command and a run duration', { runDurationMs: 100_000, commands: [verify] }],
+  ['auth', 'a required command and no run duration', { commands: [verify] }],
+  ['provider_unknown', 'no required command', { runDurationMs: 100_000 }],
+] as const)('parks when the provider could not run the author (%s, %s): no check, no further round and no delivery', async (ending, _name, brief) => {
+  const run = await rounds(brief, { turns: [{ write: 'partial', ending }, { write: 'two' }] });
+  const parked = await run.run();
+  expect(parked).toMatchObject({ status: 'parked', reason: 'recovery_unknown' });
+  expect(parked.detail).toContain(`The provider could not run the author session (${ending}).`);
+  expect(parked).not.toHaveProperty('delivery');
+  expect(run.events).toEqual(['author partial']);
+  const p = await f.projection();
+  expect(p.rounds ?? []).toEqual([]);
+  await f.append(f.control, [{ type: 'control_intent', intent: { id: 'Resume', kind: 'resume', run: 'Run', unit: f.launch.unit,
+    expectedCursor: p.cursor } }]);
+  // The resume runs another author from the tree as it is; the session that never ran is not checked.
+  expect(await run.run()).toMatchObject({ status: 'complete' });
+  expect(run.events).toEqual(['author partial', 'author two', ...('commands' in brief ? ['Verify two exit 0'] : [])]);
+  expect(run.sent[1].found).toBe('partial');
 });
 
 const frozen = { inputs: [{ id: 'Frozen', path: 'frozen', kind: 'file' as const, frozen: true }], commands: [verify] };

@@ -222,10 +222,10 @@ Parked work resumes as a continuation segment. Terminal and cancelled work refus
 and resume; use retained evidence in a new brief when another run is needed. Unknown ownership/effects require inspection, never blind retry.
 
 No counter of failures or rejections stops a run. With `runDurationMs`, failed checks start new rounds until the time
-ends; without it, each failed check parks the run for you. A provider failure does not park by itself: the tree the
-session left is checked like any other, so with `runDurationMs` a provider that keeps failing starts round after round
-until the time ends; `flowcrew cancel` stops it. A session that cannot be proven closed parks the run. Provider context
-exhaustion is a provider outcome; provider-internal loops need operator
+ends; without it, each failed check parks the run for you. A provider that cannot run the author (a login or quota
+failure, for example) parks the run with `stopReason: recovery_unknown` and starts no further round: fix the cause, then
+`flowcrew resume`. The run's clock keeps counting while it is parked. A session that cannot be proven closed also parks
+the run. Provider context exhaustion is a provider outcome; provider-internal loops need operator
 cancellation. A command may declare its own `durationMs`.
 
 ## Runtime pin and restart

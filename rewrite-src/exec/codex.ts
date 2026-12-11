@@ -5,7 +5,7 @@ import { resolve } from 'node:path';
 import type { Adapter, BackendReply, BackendRequest, Ending } from '../contract/runtime.js';
 import type { LiveInvocation } from '../contract/live.js';
 import type { Result } from '../contract/brief.js';
-import { invokeBackend, observeActivity, completeBackend, describedOnce, type TransportContext } from './transport.js';
+import { invokeBackend, observeActivity, completeBackend, describedOnce, unterminated, type TransportContext } from './transport.js';
 
 const object = (v: unknown): Record<string, unknown> => v !== null && typeof v === 'object' && !Array.isArray(v) ? v as Record<string, unknown> : {};
 // The saved native corpus establishes success envelopes only. No error-code vocabulary is verified.
@@ -54,8 +54,8 @@ export function createCodexAdapter(context: TransportContext): Adapter & LiveInv
       try { await writeFile(schemaPath, JSON.stringify(wire), { flag: 'wx', mode: 0o444 }); }
       catch (error) { return { ok: false, kind: 'unavailable', detail: String(error) }; }
       const settings = request.preferences;
-      let answer: string | undefined;
-      let terminal: { ending: Ending } = { ending: 'provider_unknown' };
+      let answer: string | undefined, acted = false;
+      let terminal: { ending?: Ending } = {};
       const native = await invokeBackend(request, {
         argv: ['codex', '--no-daemon', 'exec', '--ignore-user-config', '--json', '--ephemeral', '--ignore-rules', '--skip-git-repo-check',
           '--sandbox', 'danger-full-access', '-c', `developer_instructions=${JSON.stringify(request.instruction)}`,
@@ -69,17 +69,19 @@ export function createCodexAdapter(context: TransportContext): Adapter & LiveInv
         if (event.type === 'item.completed' && item.type === 'agent_message' && typeof item.text === 'string') answer = item.text;
         if (event.type === 'message' && event.role === 'assistant' && typeof event.content === 'string') answer = event.content;
         const tool = ['command_execution', 'mcp_tool_call', 'collab_tool_call', 'web_search', 'file_change'].includes(String(item.type));
-        if (tool && (event.type === 'item.started' || event.type === 'item.completed'))
-          observeActivity(request.live, event.type === 'item.started' ? 'tool-start' : 'tool-end', String(item.type));
-        if (event.type === 'item.completed' && item.type === 'agent_message' || event.type === 'message' && event.role === 'assistant')
-          observeActivity(request.live, 'message');
+        if (tool && (event.type === 'item.started' || event.type === 'item.completed')) {
+          acted = true; observeActivity(request.live, event.type === 'item.started' ? 'tool-start' : 'tool-end', String(item.type));
+        }
+        if (event.type === 'item.completed' && item.type === 'agent_message' || event.type === 'message' && event.role === 'assistant') {
+          acted = true; observeActivity(request.live, 'message');
+        }
         if (event.type === 'turn.completed') terminal = { ending: 'delivered' };
         if (event.type === 'turn.failed' || event.type === 'error') terminal = { ending: 'provider_unknown' };
         if (event.type === 'turn.completed' || event.type === 'turn.failed') observeActivity(request.live, 'turn-end');
       } });
       if (!native.ok) return native;
       const process = native.value.process;
-      let ending = terminal.ending;
+      let ending = terminal.ending ?? unterminated(acted);
       if (ending === 'delivered' && (answer === undefined || native.value.malformed)) ending = 'invalid_answer';
       if (process.exit !== 0 && ending === 'delivered') ending = 'provider_unknown';
       return completeBackend(request, context, native.value, schema.value, generation.value,
