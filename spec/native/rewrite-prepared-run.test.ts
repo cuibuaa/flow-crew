@@ -310,12 +310,13 @@ await providerProtocol('claude', async message => {
 // The command of the second round would run for a minute, far past the box; the first round's command exits at once. The wide box is for
 // two author start-ups and one command, as above.
 it('stops a required command at the run limit, counts its check as not passed and delivers the last passing tree', async () => {
-  const box = 16_000;
+  // Long enough that the second author session reaches its check under a loaded full-suite run.
+  const box = 60_000;
   await writeFile(join(root, 'brief.md'), '---\n' + JSON.stringify({
     ...declaration, review: false, runDurationMs: box,
     results: [{ id: 'again', text: 'Another improvement is worthwhile.', continue: true }],
     commands: [{id:'Measure',required:true,inputs:[],env:{},argv:[process.execPath,'-e',
-      `if (require('node:fs').readFileSync(${JSON.stringify(route)}, 'utf8') === 'candidate 2') setTimeout(() => {}, 60_000)`]}],
+      `if (require('node:fs').readFileSync(${JSON.stringify(route)}, 'utf8') === 'candidate 2') setTimeout(() => {}, 120_000)`]}],
   }) + '\n---\nMeasure each candidate.\n');
   await writeFile(join(bin, 'claude'), `#!${process.execPath}
 import fs from 'node:fs';
