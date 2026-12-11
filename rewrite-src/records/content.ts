@@ -1,7 +1,6 @@
 import { putEvidence } from './state.js';
 import type { RunAuthority, RunLocation } from '../contract/runtime.js';
 import type { AdmittedBrief, Hash, Ref, Result } from '../contract/brief.js';
-import type { Delivery } from '../contract/delivery.js';
 import { type AttemptAddress, type Checkpoint, type CheckpointId, type Journal, type OutputReceipt, type Writer } from '../contract/runtime.js';
 import { inOperation, probeOwner, nativeTool, nativeExec, nativeSpawn, nativeOutput, sourceGit, publishNoReplace, type Claim } from '../host/process.js';
 import { createHash, randomUUID } from 'node:crypto';
@@ -739,8 +738,6 @@ export interface AcceptedUnmetCriterion {
   readonly at: string;
 }
 export interface DeliveryManifest {
-  /** What the delivered tree is known to be, as the run's conclusion records it; absent for a run an earlier version ended. */
-  readonly delivery?: Delivery;
   readonly outputs: readonly { path: string; archive: string; ref: Ref; absent?: true }[];
   readonly acceptedUnmet: readonly AcceptedUnmetCriterion[];
 }
@@ -748,7 +745,7 @@ export interface DeliveryManifest {
 /** Build privately, then publish the complete archive without replacing a delivery.
  * A retry authenticates an already published archive against the same artifacts. */
 export function materializeDelivery(journal: Journal, artifacts: readonly Ref[], destination: string,
-  base?: Hash, acceptedUnmet: readonly AcceptedUnmetCriterion[] = [], delivery?: Delivery): Promise<Result<readonly AcceptedUnmetCriterion[]>> {
+  base?: Hash, acceptedUnmet: readonly AcceptedUnmetCriterion[] = []): Promise<Result<readonly AcceptedUnmetCriterion[]>> {
   return result(async () => {
     const fs = await import('node:fs/promises');
     let existing: DeliveryManifest | undefined;
@@ -779,7 +776,7 @@ export function materializeDelivery(journal: Journal, artifacts: readonly Ref[],
       await fs.mkdir(dirname(target), { recursive: true });
       known(await restoreTask(journal, target, checkedSnapshot(captured)));
     }
-    await fs.writeFile(join(staging, 'manifest.json'), bytes({ outputs: manifest, acceptedUnmet, ...(delivery ? { delivery } : {}) }),
+    await fs.writeFile(join(staging, 'manifest.json'), bytes({ outputs: manifest, acceptedUnmet }),
       {flag: 'wx', flush: true});
     const patch = join(staging, 'changes.patch');
     if (selected) {

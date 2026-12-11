@@ -116,14 +116,12 @@ it('public land records latest gate evidence and human acceptance without changi
   expect({ exit, stderr }).toEqual({ exit: 0, stderr: '' });
   const report = JSON.parse(stdout);
   const manifest = JSON.parse(await readFile(join(report.delivery, 'manifest.json'), 'utf8'));
-  expect(manifest).toEqual({ delivery: { check: 'none', review: 'none' },
-    outputs: [expect.objectContaining({ path: 'delivery', archive: 'project/delivery' })], acceptedUnmet: [
+  expect(manifest).toEqual({ outputs: [expect.objectContaining({ path: 'delivery', archive: 'project/delivery' })], acceptedUnmet: [
     { criterionId: 'C3', status: 'fail', evidence: 'Score 0.842 < required 0.87', reason: 'Accept plateau at 0.842', at: expect.any(String) },
     { criterionId: 'C4', status: 'not_assessed', evidence: 'not assessed', reason: 'Accept missing measurement', at: expect.any(String) }
   ] });
   for (const entry of manifest.acceptedUnmet) expect(new Date(entry.at).toISOString()).toBe(entry.at);
   expect(report.acceptedUnmet).toEqual(manifest.acceptedUnmet);
-  expect(report.verification).toEqual(manifest.delivery);
   expect((await f.projection()).status).toBe('cancelled');
   const bytes = await readFile(join(report.delivery, 'manifest.json'));
   for (const request of [manifest.acceptedUnmet.map(({ criterionId, reason }: { criterionId: string; reason: string }) => ({ criterionId, reason })),
@@ -144,30 +142,15 @@ it('records not assessed when no gate has judged the criterion', async () => {
   expect(JSON.parse(await readFile(join(report.delivery!, 'manifest.json'), 'utf8')).acceptedUnmet).toEqual(report.acceptedUnmet);
 });
 
-/** End the run and return what its conclusion records about the delivery, which land writes into the manifest. A conclusion an
- * earlier release stored has no such field, and neither has the manifest that release published. */
-async function concluded(record: 'current' | 'released', detail: string) {
-  await f.append(f.execution, [{ type: 'lifecycle', conclusion: { status: 'cancelled', reason: 'cancelled', detail } }]);
-  if (record === 'released') get(records.withState(f.database, true, db => {
-    const current = JSON.parse(String(db.prepare('SELECT current FROM runs WHERE root=?').get(f.journal.root)!.current));
-    delete current.conclusion.delivery;
-    db.prepare('UPDATE runs SET current=? WHERE root=?').run(JSON.stringify(current), f.journal.root);
-    return { ok: true, value: true };
-  }));
-  const { delivery } = (await f.projection()).conclusion!;
-  expect(delivery).toEqual(record === 'current' ? { check: 'none', review: 'none' } : undefined);
-  return delivery;
-}
-
-it.each(['current', 'released'] as const)('land refuses identical or changed acceptance after publication before its journal fact, and recovers without declarations (%s record)', async record => {
+it('land refuses identical or changed acceptance after publication before its journal fact, and recovers without declarations', async () => {
   await checkpoint();
   const artifacts = get(await captureExecutionOutputs(f.journal, f.scope.authority.outputs)).artifacts;
   const delivery = join(f.location.storeRoot, 'deliveries', f.location.run);
   const entries = [{ criterionId: 'correct', status: 'not_assessed' as const, evidence: 'not assessed',
     reason: 'Human inspected output', at: '2026-11-23T12:00:00.000Z' }];
-  const recorded = await concluded(record, 'Accept without review');
-  get(await materializeDelivery(f.journal, artifacts, delivery, f.launch.setup.tree, entries, recorded));
+  get(await materializeDelivery(f.journal, artifacts, delivery, f.launch.setup.tree, entries));
   const bytes = await readFile(join(delivery, 'manifest.json'));
+  await f.append(f.execution, [{ type: 'lifecycle', conclusion: { status: 'cancelled', reason: 'cancelled', detail: 'Accept without review' } }]);
   await f.releaseClaims();
   const operations = vi.spyOn(host, 'runOperation');
   for (const reason of ['Human inspected output', 'Changed reason'])
@@ -182,23 +165,20 @@ it.each(['current', 'released'] as const)('land refuses identical or changed acc
   expect(await readFile(join(delivery, 'manifest.json'))).toEqual(bytes);
 });
 
-it.each(['current', 'released'] as const)('land authenticates an unacknowledged delivery against its current-format patch and artifacts (%s record)', async record => {
+it('land authenticates an unacknowledged delivery against its current-format patch and artifacts', async () => {
   await checkpoint();
   await writeFile(join(f.project, 'extra'), 'undeclared project change\n');
   const artifacts = get(await captureExecutionOutputs(f.journal, f.scope.authority.outputs)).artifacts;
   const delivery = join(f.location.storeRoot, 'deliveries', f.location.run);
-  const recorded = await concluded(record, 'Interrupted publication');
-  get(await materializeDelivery(f.journal, artifacts, delivery, f.launch.setup.tree, [], recorded));
+  get(await materializeDelivery(f.journal, artifacts, delivery, f.launch.setup.tree));
   const patch = await readFile(join(delivery, 'changes.patch'), 'utf8');
   expect(patch).toContain('undeclared project change');
   const manifest = await readFile(join(delivery, 'manifest.json'));
-  expect(JSON.parse(String(manifest)).delivery).toEqual(recorded);
+  await f.append(f.execution, [{ type: 'lifecycle', conclusion: { status: 'cancelled', reason: 'cancelled', detail: 'Interrupted publication' } }]);
   await f.releaseClaims();
-  // The manifest is authenticated too: it cannot claim a check the journal does not record.
-  const claimed = JSON.stringify({ ...JSON.parse(String(manifest)), delivery: { check: 'passed', review: 'none' } });
-  for (const [path, changed] of [['changes.patch', 'changed bytes'], ['project/delivery', 'changed bytes'], ['manifest.json', claimed]]) {
+  for (const path of ['changes.patch', 'project/delivery']) {
     const original = await readFile(join(delivery, path));
-    await writeFile(join(delivery, path), changed);
+    await writeFile(join(delivery, path), 'changed bytes');
     expect(await land(f.location, runServices(f).process, f.unitContext))
       .toMatchObject({ ok: false, kind: 'conflict', detail: 'Existing delivery differs from preserved bytes' });
     await access(f.project);

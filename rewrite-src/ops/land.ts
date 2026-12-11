@@ -137,8 +137,7 @@ export async function land(location: RunLocation, processFactory: ProcessPortsFa
       const delivery = join(resolve(location.storeRoot), 'deliveries', location.run);
       // The archive holds declared outputs; the patch carries the whole project against setup's base.
       const archived = await recordOperation<readonly AcceptedUnmetCriterion[]>(journal, 'gc', { module: new URL('../records/content.js', import.meta.url).href,
-        method: 'materializeDelivery', args: [journal, outputs.value.artifacts, delivery, projection.launch.setup.tree, entries,
-          projection.conclusion?.delivery] });
+        method: 'materializeDelivery', args: [journal, outputs.value.artifacts, delivery, projection.launch.setup.tree, entries] });
       if (!archived.ok) return archived;
       acceptedUnmet = archived.value;
       const recorded = await appendEvents(writer, null, [{ type: 'delivery_preserved',
