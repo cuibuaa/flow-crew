@@ -37,26 +37,37 @@ An author session receives the brief's text, criteria and declarations; the rema
 review's reproducible failure. It resumes no earlier session and receives no other history. Queued
 [operator guidance](operations.md#inspect-guide-and-stop) is added to it.
 
-| Brief | When the check passes | When the check fails |
-|---|---|---|
-| `runDurationMs` declared | Deliver, or [keep improving](#keep-improving) | Another round while time remains. At the limit, deliver the last tree that passed, otherwise the current tree |
-| No `runDurationMs` | Deliver | The run parks with the check output. `flowcrew resume` runs another round; `flowcrew land` delivers the current tree |
-| No required command | Delivery happens when the author stops, if it changed the tree | Not applicable |
+**How a run ends.** The first row that applies decides; otherwise another round starts.
 
-There is no failure counter and no tree is discarded.
+| After a round, or at the limit | The run |
+|---|---|
+| The check passed | Delivers. With `runDurationMs` it may [keep improving](#keep-improving) first |
+| No required command, and the session returned a valid final answer | Delivers, whether or not it changed the tree |
+| `runDurationMs` is used up | Delivers, and starts no further round |
+| No required command, and the session returned no valid final answer | Parks: nothing vouches for the tree |
+| The check failed, and the session left exactly the tree it started from | Parks, whether or not an earlier tree passed |
+| The check failed, and the brief has no `runDurationMs` | Parks |
 
-However an author session ends, its tree is a round and is checked. The engine does not ask why a session failed: the
-result label is the author's claim only when the session returned a valid final answer.
+(A declared [review](#review) comes before delivery and can ask for one more round.)
 
-**A round that changes nothing stops the rounds.** If a session leaves exactly the tree it started from, and the check
-does not pass (or there is no required command), another session would start from the same place: the run parks with
-`stopReason: attempt_failed` and the check output, with or without `runDurationMs`. A provider that cannot run (quota,
-login) ends here, as does an author that edits nothing. `flowcrew resume` runs another round and `flowcrew land`
-delivers the tree as it is. If an earlier tree already passed, a run with `runDurationMs` does not park: it delivers
-that tree. A `resume` after `runDurationMs` is used up starts no round and delivers as at the limit.
+**What is delivered.** Every delivery, including `flowcrew land` and a cancelled run that is landed, takes **the last tree that
+passed the check, otherwise the current tree**. A run that ends by itself with a
+passing tree is `complete`; at the limit without one it is `incomplete` with `delivery.check: not_passed`. With no required
+command it is `complete` when the last session returned a valid final answer and `incomplete` (`delivery.check: none`)
+otherwise. A `resume` after `runDurationMs` is used up follows the same rule: with no passing tree it ends `incomplete`.
 
-A session or command whose processes cannot be proven closed, or whose result cannot be recorded, also waits for the
-operator.
+A parked run shows `stopReason: attempt_failed` and the check output. `flowcrew resume` runs another round; `flowcrew land`
+ends it `incomplete` and delivers by the rule above. A provider that cannot run (quota, login) parks, as does an author that
+edits nothing under a failing check. There is no failure counter.
+
+However an author session ends, its tree is a round and is checked. The engine does not ask why a session failed. The
+result label is the author's claim only when the session returned a valid final answer; the claim stays when the engine
+restored a frozen input that session had changed.
+
+**Safety stops.** A session whose processes cannot be proven closed is not checked: the run parks with
+`stopReason: recovery_unknown`, and `flowcrew resume` reconciles it. A command whose processes cannot be proven closed, or a
+result that cannot be recorded, also waits for the operator. Cancel such a run before landing it. A frozen input that cannot be
+restored fails the run (`isolation_refused`).
 
 Status and the run record add a `delivery` field to an ended run. It holds two independent facts about the delivered
 tree:
@@ -69,10 +80,10 @@ tree:
 
 | `delivery.review` | Meaning |
 |---|---|
-| `none` | No review was attempted: the brief declares none, or the run was delivered or landed without one |
+| `none` | No review was attempted, that is, no review provider was launched: the brief declares none, no time was left, or the run was cancelled or landed first |
 | `clean` | The review reported nothing |
 | `findings` | The review reported findings; they are listed with the run, those about an earlier tree marked as not re-checked |
-| `unavailable` | The declared review was attempted and gave no usable answer: it did not start, timed out or answered invalidly |
+| `unavailable` | The review's provider was launched and gave no usable answer: it did not start working, timed out or answered invalidly |
 
 **A check that already passes before the work lets the loop deliver after one round, whatever that round did.** Declare
 a check that tests the outcome: one that fails on the starting tree and passes only when the goal is met.
@@ -87,21 +98,21 @@ verify, so the delivery is the last tree that passed, otherwise that tree with `
 
 Set `continue: true` on a result to ask for another round when an author claims it and the check passes. This needs
 `runDurationMs` to bound it: without one, a pass delivers whatever result is claimed. Rounds go on while time remains,
-and the delivery is the last tree that passed the check. A round that changes nothing ends them early. The engine
+and the delivery is the last tree that passed the check. A passing round that changes nothing ends them early; a failing one parks the run, as above. The engine
 compares no scores: a round that must not make things worse needs a required command that fails when it does. The next author starts from the current tree and
 receives no earlier report. A failing round is handled as in the table above.
 
 ### Review
 
-`review: true` asks for one model review. It is off by default. The review runs once before delivery, when the tree
-about to be delivered passed the check or the brief declares no required command, and inside the run's time. It reports
+`review: true` asks for one model review. It is off by default. The review runs once before delivery, after a round whose
+check passed or, with no required command, whose author returned a valid final answer, and inside the run's time. It reports
 findings, each with a reason and, when the reviewer reproduced the failure, the command and its output. It never decides
 pass or fail.
 
 A reproducible failure with time remaining starts one more round with it as input; that round is checked and the review
 does not run again. The findings stay attached to the delivery (`delivery.review: findings`), marked as not re-checked
-when the delivered tree differs from the reviewed one. A review that was attempted and gave no usable answer delivers
-the tree with `delivery.review: unavailable`. A review that was never attempted, because no time was left or the operator
+when the delivered tree differs from the reviewed one. A review that was launched and gave no usable answer delivers
+the tree with `delivery.review: unavailable`. A review that was never launched, because no time was left or the operator
 landed the run before it, leaves `delivery.review: none` and a note saying so. A run that keeps improving until its time
 limit leaves the review no time.
 

@@ -415,6 +415,13 @@ describe('one attempt', () => {
     expect(result.evidence).toHaveLength(2);
     expect(context.adapter.invoke).toHaveBeenCalledTimes(1);
   });
+  it.each(['quota', 'duration', 'provider_unknown', 'closure_unknown'] as const)(
+   'takes no answer from a session that ended %s; its parseable draft stays evidence', async (ending) => {
+    await backendReply({ ending, ...(ending === 'closure_unknown' ? { closure: 'unknown' } : {}) });
+    const receipt = get(await runAttempt(request, context));
+    expect(receipt.answer).toBeUndefined();
+    expect(await read(receipt.answerRef!)).toBe(JSON.stringify(workAnswer()));
+  });
   it.each(['wrong-address', 'stale-plan', 'wrong-role', 'stale-context'] as const)('refuses %s before invocation', async (problem) => {
     if (problem === 'wrong-address')
       request = { ...request, address: { ...request.address, invocation: 2 } };

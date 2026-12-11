@@ -4,7 +4,8 @@ import { isDeepStrictEqual } from 'node:util';
 import type { AnswerContext } from '../contract/answers.js';
 import type { Result } from '../contract/brief.js';
 import type { Stage } from '../contract/plan.js';
-import { claimedResult, passingRound, reviewAttempted, reviewFailure } from '../contract/delivery.js';
+import { claimedResult, leftUnchanged, passingRound, reviewFailure, vouched } from '../contract/delivery.js';
+import type { RoundCheck } from '../contract/delivery.js';
 import type { SettledFacts } from './settlement.js';
 import type { AttemptReceipt, CommandReceipt, Conclusion, Journal, OutputReceipt, RunProjection } from '../contract/runtime.js';
 
@@ -42,23 +43,24 @@ export function decideNext(projection: RunProjection, remainingMs: number | null
   const run = (stage: Stage): Result<Next> => ok({ kind: 'stage', stage, context: stageContext(projection, stage) });
   if (remainingMs !== null && remainingMs <= 0) return ok({ kind: 'deliver' });
   const round = rounds.at(-1);
-  // A failed check asks for another round, except that inside a run duration a session which changed nothing after a pass ends the
-  // rounds: the passing tree is delivered.
-  if (!passingRound(rounds) || round?.check === 'failed' && !(round.unchanged && remainingMs !== null)
-    || pendingGuidance(projection).length || remainingMs !== null && keepsImproving(projection)) return run(author);
+  if (!round || !vouched(round.check, authorOf(projection, round)) || pendingGuidance(projection).length
+    || remainingMs !== null && keepsImproving(projection)) return run(author);
   // The review runs once: one paid invocation, whatever became of it.
-  if (review && !reviewAttempted(projection.invocations, review.id)) return run(review);
+  if (review && !projection.invocations.some(item => item.address.kind === 'stage' && item.address.stage === review.id)) return run(review);
   if (reviewFailure(projection).length) return run(author);
   return ok({ kind: 'deliver' });
 }
+
+const authorOf = (projection: RunProjection, round: RoundCheck): AttemptReceipt | undefined =>
+  projection.attempts.find(receipt => isDeepStrictEqual(receipt.address, round.address));
 
 /** A passing round that changed the tree and whose author claimed a result declared with `continue: true`. Without a check there is
  * nothing to keep passing. */
 function keepsImproving(projection: RunProjection): boolean {
   const round = projection.rounds?.at(-1);
-  if (round?.check !== 'passed' || round.unchanged) return false;
-  const claim = claimedResult(projection.attempts.find(receipt => isDeepStrictEqual(receipt.address, round.address)));
-  return projection.brief.declaration.results.some(item => item.id === claim && item.continue);
+  const author = round?.check === 'passed' ? authorOf(projection, round) : undefined;
+  if (!author || leftUnchanged(projection.checkpoints, author)) return false;
+  return projection.brief.declaration.results.some(item => item.id === claimedResult(author) && item.continue);
 }
 
 /** What a settled attempt does to the run; undefined means the rounds go on. How a session ended or what it answered never stops a
@@ -82,9 +84,11 @@ const exitText = (receipt: CommandReceipt) => receipt.execution.state === 'compl
 /** The end of each stream is where a failing program says why; the whole streams stay in the records. */
 const SHOWN = 2000;
 
-/** Why a check did not pass, with what the failing commands printed. */
+type Failure = { reason: 'command_missing' | 'command_nonzero' | 'command_unfinished' | 'attempt_failed'; detail: string };
+
+/** Why a round did not pass, with what the failing commands printed. With no required command the only failure is the author's. */
 export async function checkFailure(journal: Journal, projection: RunProjection, receipts: readonly CommandReceipt[],
-  detail?: string): Promise<{ reason: 'command_missing' | 'command_nonzero' | 'command_unfinished'; detail: string }> {
+  detail?: string): Promise<Failure> {
   const required = projection.brief.declaration.commands.filter(command => command.required);
   const lines: string[] = detail ? [detail] : [];
   if (!required.length) lines.push('The brief declares no required command.');
@@ -100,20 +104,23 @@ export async function checkFailure(journal: Journal, projection: RunProjection, 
     }
     lines.push([`${command.id}: ${exitText(receipt)}`, ...streams].join('\n'));
   }
-  const reason = receipts.some(item => item.execution.state === 'complete' && item.execution.exit !== 0) ? 'command_nonzero' as const
-    : receipts.length < Math.max(required.length, 1) ? 'command_missing' as const : 'command_unfinished' as const;
+  const reason: Failure['reason'] = !required.length ? 'attempt_failed'
+    : receipts.some(item => item.execution.state === 'complete' && item.execution.exit !== 0) ? 'command_nonzero'
+      : receipts.length < required.length ? 'command_missing' : 'command_unfinished';
   return { reason, detail: lines.join('\n') };
 }
 
-/** How a run with no further round ends. `failure` describes the last check and is required when no round passed. */
-export function deliveryConclusion(projection: RunProjection, outputs: OutputReceipt, timeUp: boolean,
-  failure: { reason: 'command_missing' | 'command_nonzero' | 'command_unfinished'; detail: string }): Conclusion {
-  const passing = passingRound(projection.rounds ?? []), limit = timeUp ? 'Run time limit reached. ' : '';
-  if (!passing) return { status: 'incomplete', reason: failure.reason,
-    detail: `${limit}No round passed the check. Delivery is the current tree.\n${failure.detail}` };
+/** How a run with no further round ends. `failure` describes the last round and is used when nothing vouches for the delivery. */
+export function deliveryConclusion(projection: RunProjection, outputs: OutputReceipt, timeUp: boolean, failure: Failure): Conclusion {
+  const passing = passingRound(projection.rounds ?? []), last = projection.rounds?.at(-1), limit = timeUp ? 'Run time limit reached. ' : '';
+  // With no required command nothing passes, so the current tree is delivered: the last round's, if its author vouched for it.
+  const delivered = passing ?? (last && vouched(last.check, authorOf(projection, last)) ? last : undefined);
+  if (!delivered) return { status: 'incomplete', reason: failure.reason, detail: limit
+    + (failure.reason === 'attempt_failed' ? 'No final answer vouches for the tree.' : 'No round passed the check.')
+    + ` Delivery is the current tree.\n${failure.detail}` };
   if (!outputs.preserved) return { status: 'incomplete', reason: 'outputs_unpreserved', detail: outputs.detail };
-  return { status: 'complete', reason: 'completed', detail: `${limit}Delivery is the tree of round ${passing.round}`
-    + (passing.check === 'none' ? '; the brief declares no required command.' : ', which passed the check.') };
+  return { status: 'complete', reason: 'completed', detail: `${limit}Delivery is the tree of round ${delivered.round}`
+    + (delivered.check === 'none' ? '; the brief declares no required command.' : ', which passed the check.') };
 }
 
 /** The one owner of "this command's result stops the run for an operator": a receipt whose after-tree could not be pinned because

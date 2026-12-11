@@ -1,4 +1,4 @@
-import { deliveryFacts, type RoundCheck } from '../contract/delivery.js';
+import { deliveryFacts, passingRound, type RoundCheck } from '../contract/delivery.js';
 import { stageNeedsCorrection } from '../contract/status.mjs';
 import { ignoreRetired } from '../contract/brief.js';
 import { commandBasis, commandReceiptSchema, processClosed } from '../contract/runtime.js';
@@ -71,7 +71,7 @@ const conclusionSchema = z.strictObject({
 }).refine(conclusion => ({
   pending: [], running: [], parked: ['backstop', 'attempt_failed', 'recovery_unknown', 'closure_unconfirmed', 'accounting_unsettled', 'claim_unreleased', 'command_unfinished'], complete: ['completed'],
   accepted_blocked: ['accepted_blocked'],
-  incomplete: ['command_missing', 'command_nonzero', 'command_unfinished', 'outputs_unpreserved'],
+  incomplete: ['command_missing', 'command_nonzero', 'command_unfinished', 'outputs_unpreserved', 'attempt_failed'],
   failed: ['gate_irreparable', 'attempt_failed', 'contract_refused', 'isolation_refused'],
   escalated: ['recovery_unknown'], cancelled: ['cancelled', 'run_limit'],
 }[conclusion.status] as string[]).includes(conclusion.reason));
@@ -172,7 +172,7 @@ const schemas: Partial<Record<JournalPayload['type'], z.ZodType>> = {
   command: z.strictObject({ type: z.literal('command'), receipt: commandSchema }),
   checkpoint: z.strictObject({ type: z.literal('checkpoint'), checkpoint: checkpointSchema }),
   round_checked: z.strictObject({ type: z.literal('round_checked'), round: natural.positive(), address: addressSchema, checkpoint: idSchema,
-    check: z.enum(['passed', 'failed', 'none']), unchanged: z.literal(true).optional(), detail: z.string().optional() }),
+    check: z.enum(['passed', 'failed', 'none']), detail: z.string().optional() }),
   checkpoint_restore_started: z.strictObject({ type: z.literal('checkpoint_restore_started'), checkpoint: idSchema }),
   checkpoint_materialized: z.strictObject({ type: z.literal('checkpoint_materialized'), checkpoint: idSchema }),
   preparation_ended: z.strictObject({ type: z.literal('preparation_ended'), state: z.enum(['refused', 'cancelled']), detail: z.string() }),
@@ -272,10 +272,10 @@ export const pendingReceipts = (projection: Pick<RunProjection, 'received' | 'at
 const invalid = (detail: string): Result<never> => ({ ok: false, kind: 'invalid', detail });
 
 const delivered = (status: RunStatus) => status === 'complete' || status === 'accepted_blocked';
-/** A run that ends without delivering by its own decision goes back to the last tree that passed the check. A parked run and a
- * run ended by a failed check keep the current tree. */
-export function acceptedFallback(run: Pick<RunProjection, 'accepted' | 'status' | 'delivery'>): Id | undefined {
-  if (!run.delivery && ['cancelled', 'failed', 'escalated'].includes(run.status)) return run.accepted?.checkpoint;
+/** The checkpoint a run that ended without delivering itself still has to put back, by the one delivery choice. A parked run keeps
+ * its current tree until it is landed or cancelled. */
+export function deliveryFallback(run: Pick<RunProjection, 'rounds' | 'status' | 'delivery'>): Id | undefined {
+  if (!run.delivery && isFinal(run.status) && !delivered(run.status)) return passingRound(run.rounds ?? [])?.checkpoint;
 }
 
 // A repair stage in a plan recorded by an earlier engine runs only when routed.
@@ -423,7 +423,6 @@ interface Current {
   status: RunStatus; statusSince: number; stepStartedAt?: string | null; hostClosure?: string; conclusion?: Conclusion; currentStage: Id | null;
   backstop: Backstop; restoring: Id | null; fenced: boolean;
   materialized?: RunProjection['materialized'];
-  accepted?: RunProjection['accepted'];
   workStartedAt?: string;
 }
 const emptyCurrent = (): Current => ({ backstop: initialBackstop(), status: 'pending', statusSince: 0, currentStage: null, restoring: null,
@@ -496,7 +495,7 @@ function transition(db: DatabaseSync, journal: Journal, events: readonly Journal
   let timeline = saved.value.timeline;
   let endingAt = timeline?.endedAt;
   let preparationReason = saved.value.preparationReason;
-  let { accepted, materialized, workStartedAt } = saved.value;
+  let { materialized, workStartedAt } = saved.value;
   for (const [index, event] of events.entries()) {
     const cursor = start + index + 1, fact = event.payload;
     if (event.seq !== cursor || event.run !== run || !payloadValid(fact, run)) return invalid('Invalid state payload or address');
@@ -659,6 +658,8 @@ function transition(db: DatabaseSync, journal: Journal, events: readonly Journal
       case 'ownership':
         owners.set(ownerOf(fact.owner), { owner: fact.owner, state: fact.state });
         if (fact.owner.streams) rows<Owner>(db, journal.root, 'active_process', cursor).set(ownerOf(fact.owner), fact.owner);
+        // The host records a launch before it releases the program to run, so this holds even when the run is cancelled under it.
+        if (fact.owner.attempt) rows(db, journal.root, 'launch', cursor).set(addressOf(fact.owner.attempt), fact.owner.attempt);
         break;
       case 'process':
         hostClosure = fact.receipt.detail;
@@ -683,11 +684,10 @@ function transition(db: DatabaseSync, journal: Journal, events: readonly Journal
           || round.round !== previous.length + 1 || checkpoint?.state !== 'safe' || !equal(checkpoint.address, round.address))
           return invalid('A round requires its settled author attempt and the checkpoint of its checked tree');
         rounds.set(String(round.round), round);
-        if (round.check === 'passed') accepted = { checkpoint: round.checkpoint, round: round.round };
         break;
       }
       case 'checkpoint_restore_started': {
-        const fallback = acceptedFallback({ accepted, status, delivery }) === fact.checkpoint;
+        const fallback = deliveryFallback({ rounds: rounds.values(), status, delivery }) === fact.checkpoint;
         if (fenced && !fallback) return bad('conflict', 'Run execution is fenced');
         if (checkpoints.get(fact.checkpoint)?.state !== 'safe' || (restoring &&
           restoring !== fact.checkpoint && !fallback)) return invalid('Restore requires the same admitted safe checkpoint');
@@ -695,7 +695,7 @@ function transition(db: DatabaseSync, journal: Journal, events: readonly Journal
         break;
       }
       case 'checkpoint_materialized': {
-        const fallback = acceptedFallback({ accepted, status, delivery }) === fact.checkpoint;
+        const fallback = deliveryFallback({ rounds: rounds.values(), status, delivery }) === fact.checkpoint;
         if (fenced && !fallback) return bad('conflict', 'Run execution is fenced');
         if (checkpoints.get(fact.checkpoint)?.state !== 'safe' ||
           restoring !== fact.checkpoint) return invalid('Materialized checkpoint is absent, quarantined or not started');
@@ -798,7 +798,8 @@ function transition(db: DatabaseSync, journal: Journal, events: readonly Journal
       if (terminal(ending.status)) {
         fenced = true;
         const facts = deliveryFacts({ stages: plan?.plan.stages ?? [], rounds: rounds.values(), attempts: attempts.values(),
-          invocations: invocations.values(), checkpoints: checkpoints.values(), required: !!launch?.brief.declaration.commands.some(command => command.required) },
+          launched: rows<AttemptReceipt['address']>(db, journal.root, 'launch').values(), checkpoints: checkpoints.values(),
+          required: !!launch?.brief.declaration.commands.some(command => command.required) },
           ending.reason);
         if (facts.delivery) conclusion = { ...ending, delivery: facts.delivery };
       }
@@ -825,7 +826,7 @@ function transition(db: DatabaseSync, journal: Journal, events: readonly Journal
   else if (!unsettledAccounting(db, journal)) accounting.delete(obligationKey(obligation));
   const cursor = start + events.length;
   if (status !== batchStatus || (statusSince === 0 && launch && plan)) statusSince = cursor;
-  const value: Current = { preparation: saved.value.preparation, preparationReason, heldSpace, delivery, timeline, reclaimed, hostClosure, stepStartedAt: currentStage === null ? null : stepStartedAt, backstop, launch, plan, setup, authority, status, statusSince, conclusion, currentStage, restoring, fenced, accepted, materialized, workStartedAt };
+  const value: Current = { preparation: saved.value.preparation, preparationReason, heldSpace, delivery, timeline, reclaimed, hostClosure, stepStartedAt: currentStage === null ? null : stepStartedAt, backstop, launch, plan, setup, authority, status, statusSince, conclusion, currentStage, restoring, fenced, materialized, workStartedAt };
   endCurrent(value, endingWriter, cursor, endingAt);
   db.prepare('UPDATE runs SET cursor=?,current=? WHERE root=?').run(cursor, encode(value), journal.root);
   return valid(cursor);
@@ -976,7 +977,8 @@ function appendTransaction(db: DatabaseSync, writer: Writer, expectedCursor: num
   const executionOnly = new Set(['invocation_reserved', 'command_reserved', 'stage_settled', 'round_checked']);
   for (const payload of payloads) if (writer.kind === 'execution' && ['control_intent', 'control_settled', 'admitted'].includes(payload.type) ||
     writer.kind === 'control' && (executionOnly.has(payload.type)
-      || payload.type === 'checkpoint_materialized' && acceptedFallback(saved.value) !== payload.checkpoint))
+      || payload.type === 'checkpoint_materialized'
+        && deliveryFallback({ ...saved.value, rounds: rows<RoundCheck>(db, writer.journal.root, 'round').values() }) !== payload.checkpoint))
     return bad('conflict', 'Wrong writer kind');
   const at = new Date().toISOString();
   return transition(db, writer.journal, payloads.map((payload, index) => ({ seq: saved.cursor + index + 1, run, at, payload })));
@@ -1016,7 +1018,6 @@ export async function readProjection(journal: Journal): Promise<Result<RunProjec
       ...(state.timeline ? {timeline:state.timeline} : {}),
       backstop: state.backstop, status: state.status, statusSince: state.statusSince,
       currentStage: state.currentStage, restoring: state.restoring,
-      ...(state.accepted ? {accepted: state.accepted} : {}),
       ...(rounds.length ? {rounds} : {}),
       ...(state.workStartedAt ? {workStartedAt: state.workStartedAt} : {}),
       ...(state.materialized ? {materialized: state.materialized} : {}),
@@ -1498,8 +1499,9 @@ export function statusView(db: DatabaseSync, journal: Journal, publishedAt: stri
   const revisions = ignoreRetired({ revisions: rows<AdmittedPlan>(db, journal.root, 'revision').values() }, 'projection').revisions as readonly AdmittedPlan[];
   const attempts = rows<AttemptReceipt>(db, journal.root, 'attempt').values();
   const invocations = rows<Invocation>(db, journal.root, 'invocation').values();
-  const facts = deliveryFacts({ stages: state.plan?.plan.stages ?? [], rounds: rows<RoundCheck>(db, journal.root, 'round').values(), attempts,
-    invocations, checkpoints: rows<Checkpoint>(db, journal.root, 'checkpoint').values(),
+  const rounds = rows<RoundCheck>(db, journal.root, 'round').values(), passing = passingRound(rounds);
+  const facts = deliveryFacts({ stages: state.plan?.plan.stages ?? [], rounds, attempts,
+    launched: rows<AttemptReceipt['address']>(db, journal.root, 'launch').values(), checkpoints: rows<Checkpoint>(db, journal.root, 'checkpoint').values(),
     required: brief.declaration.commands.some(command => command.required) }, isFinal(state.status) ? state.conclusion?.reason : undefined);
   const intervals = rows<ActiveInterval>(db, journal.root, 'interval').values();
   const open = intervals.filter(intervalOpen);
@@ -1543,7 +1545,7 @@ export function statusView(db: DatabaseSync, journal: Journal, publishedAt: stri
       ? verdict.answer.findings.filter(item => item.class === 'advisory').map(item => ({text:item.reason,criterionIds:item.criterionIds})) : [])];
   const activityOwners = currentActivityOwners(db, journal), executions = currentExecutionActivities(db, journal, activityOwners);
   return parseRunStatusFile({...(state.reclaimed ? { reclaimed: state.reclaimed } : {}),
-    ...(state.accepted ? {acceptedRound: state.accepted.round} : {}),
+    ...(passing ? {acceptedRound: passing.round} : {}),
     ...(state.conclusion?.delivery ? {delivery: state.conclusion.delivery} : {}),
     ...(facts.authorResult ? {authorResult: facts.authorResult} : {}),
     ...(state.heldSpace && held === undefined ? { heldSpacePending: true, retainedPaths: { run: journal.root,

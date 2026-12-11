@@ -71,11 +71,12 @@ it.each(['provider_unknown','closure_unknown'] as const)('explicit continuation 
     const result=get(await native(request));
     if(!first)return {ok:true,value:request.stage.purpose==='work'?edited(result):result};
     first=false;
-    return {ok:true,value:{...result,ending}};
+    // As an attempt records it: a session that did not end with a final answer carries none.
+    return {ok:true,value:{...result,ending,answer:undefined}};
   };
   expect(get(await run(ports))).toMatchObject({status:'parked',reason:'attempt_failed'});
   const before=await f.projection(),old=before.attempts[0];
-  expect(before.rounds).toMatchObject([{check:'none',unchanged:true}]);
+  expect(before.rounds).toMatchObject([{check:'none'}]);
   expect(before.stageStates.find(s=>s.stage==='work')?.state).toBe('pending');
   await f.append(f.control,[{type:'control_intent',intent:{id:'Continue',kind:'resume',run:'Run',unit:f.launch.unit,expectedCursor:before.cursor}}]);
   expect(get(await run(ports))).toMatchObject({status:'complete'});

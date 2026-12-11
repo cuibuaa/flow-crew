@@ -585,7 +585,7 @@ it('validates lifecycle reasons and required status fields at the canonical owne
     ['parked','backstop'],['parked','attempt_failed'],['parked','recovery_unknown'],['parked','closure_unconfirmed'],
     ['parked','accounting_unsettled'],['parked','claim_unreleased'],['parked','command_unfinished'],['complete','completed'],
     ['accepted_blocked','accepted_blocked'],['incomplete','command_missing'],['incomplete','command_nonzero'],
-    ['incomplete','command_unfinished'],['incomplete','outputs_unpreserved'],['failed','gate_irreparable'],
+    ['incomplete','command_unfinished'],['incomplete','outputs_unpreserved'],['incomplete','attempt_failed'],['failed','gate_irreparable'],
     ['failed','attempt_failed'],['failed','contract_refused'],['failed','isolation_refused'],['escalated','recovery_unknown'],['cancelled','cancelled']] as const;
   for (const [state,reason] of pairs) {
     const base = wireStatus('RunOne',state);

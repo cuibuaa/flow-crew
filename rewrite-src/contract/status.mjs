@@ -143,7 +143,7 @@ const journalOutputShape = record(statusFields,{...statusOptional,stages:display
 
 /** @type {Record<string, (string|null)[]>} */
 const reasons = {preparing:[null],refused:[null],pending:[null],running:[null],parked:['backstop','attempt_failed','recovery_unknown','closure_unconfirmed','accounting_unsettled','claim_unreleased','command_unfinished'],complete:['completed'],
-  accepted_blocked:['accepted_blocked'],incomplete:['command_missing','command_nonzero','command_unfinished','outputs_unpreserved'],
+  accepted_blocked:['accepted_blocked'],incomplete:['command_missing','command_nonzero','command_unfinished','outputs_unpreserved','attempt_failed'],
   failed:['gate_irreparable','attempt_failed','contract_refused','isolation_refused'],escalated:['recovery_unknown'],cancelled:['cancelled','run_limit']};
 /** @param {any} value @param {Check} shape */
 function validSnapshot(value, shape) {

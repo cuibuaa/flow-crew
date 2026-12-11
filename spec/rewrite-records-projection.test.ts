@@ -303,7 +303,7 @@ it.each([
   ['parked','backstop',3,0],['parked','backstop',1,4],['parked','attempt_failed',0,0],['parked','recovery_unknown',0,0],
   ['complete','completed',0,0],['accepted_blocked','accepted_blocked',0,0],
   ['incomplete','command_missing',0,0],['incomplete','command_nonzero',0,0],['incomplete','command_unfinished',0,0],
-  ['incomplete','outputs_unpreserved',0,0],['failed','gate_irreparable',0,0],['failed','attempt_failed',0,0],
+  ['incomplete','outputs_unpreserved',0,0],['incomplete','attempt_failed',0,0],['failed','gate_irreparable',0,0],['failed','attempt_failed',0,0],
   ['failed','contract_refused',0,0],['failed','isolation_refused',0,0],['escalated','recovery_unknown',0,0],['cancelled','cancelled',0,0]
 ] as const)('emits notification-ready %s/%s without interpreting the detail prose',async(status,reason,gateSuffix,failureSuffix)=>{
   const {initialBackstop}=await import('../dist-rewrite/contract/runtime.js');

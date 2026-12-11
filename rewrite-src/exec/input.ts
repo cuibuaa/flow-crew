@@ -1,5 +1,5 @@
 import { putEvidence } from '../records/state.js';
-import { checkReceipts, passingRound, reviewFailure } from '../contract/delivery.js';
+import { checkReceipts, reviewFailure } from '../contract/delivery.js';
 import { readFileSync, realpathSync } from 'node:fs';
 import { mkdir, writeFile } from 'node:fs/promises';
 import { resolve, relative, isAbsolute, dirname } from 'node:path';
@@ -109,8 +109,8 @@ export async function composeInput(request: AttemptRequest, schema: AnswerSchema
       }
       return list(lines, line => line);
     };
-    // The author answers the round before it; the review sees the check of the tree it reads.
-    const round = stage.purpose === 'work' ? state.rounds?.at(-1) : passingRound(state.rounds ?? []);
+    // The author answers the round before it; the review follows that round's check and reads its tree.
+    const round = state.rounds?.at(-1);
     const checked = round ? checkReceipts(state.reservations, round.address) : [];
 
     if (stage.purpose === 'work') {

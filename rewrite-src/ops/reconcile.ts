@@ -5,7 +5,7 @@ import type { JournalPayload, Launch, RunLocation, RunObservation, RunObligation
 import { endOperation, isUnconfirmedClosure, observeRun, probeOwner, stopRun,
   type Claim, type ProcessPorts, type RunContext } from '../host/process.js';
 import { appendEvents, readAccountingPending, intervalOpen, ownerRecordedClosed, isFinal, readProjection, reclaimRecordOperations, reconcileClaims, releaseRunResources } from '../records/state.js';
-import { acceptedFallback, claim, protectedStatePaths, readRunAuthority, release } from '../records/state.js';
+import { deliveryFallback, claim, protectedStatePaths, readRunAuthority, release } from '../records/state.js';
 import { materializeCheckpoint, validateRecordLayout, type ContentScope } from '../records/content.js';
 import { publishRunStatus } from './status.js';
 
@@ -73,7 +73,7 @@ export async function reconcileRun(writer: Writer, ports: ProcessPorts, context:
   }
   // An execution writer reconciles predecessors while retaining its own live activation.
   if (writer.kind === 'execution') return observed;
-  const restored = await restoreAccepted({ storeRoot: context.storeRoot, database: context.database, run: unit.run }, writer, fresh.value);
+  const restored = await restoreDelivery({ storeRoot: context.storeRoot, database: context.database, run: unit.run }, writer, fresh.value);
   if (!restored.ok) return restored;
   cursor = restored.value ?? cursor;
   const retired = await releaseRunResources(writer, { cursor, retained });
@@ -95,12 +95,12 @@ export async function runContentScope(location: RunLocation, launch: Launch, wri
 }
 
 /** The controller holds the project claim, or a control reconciles after the controller and its writers close. */
-export async function restoreAccepted(location: RunLocation, writer: Writer, run: RunProjection, project?: Claim): Promise<Result<number | undefined>> {
-  const id = acceptedFallback(run);
+export async function restoreDelivery(location: RunLocation, writer: Writer, run: RunProjection, project?: Claim): Promise<Result<number | undefined>> {
+  const id = deliveryFallback(run);
   if (!id || !run.restoring && run.materialized?.checkpoint === id && run.materialized.cursor >= run.statusSince)
     return { ok: true, value: undefined };
   const checkpoint = run.checkpoints.find(item => item.id === id);
-  if (!checkpoint) return bad('unknown', 'Accepted checkpoint is missing');
+  if (!checkpoint) return bad('unknown', 'The passing round has no checkpoint');
   const held = project ? { ok: true as const, value: project }
     : await claim(resolve(run.launch.project), run.launch.unit, { database: location.database, holder: writer.journal.root });
   if (!held.ok) return held;

@@ -22,9 +22,9 @@ runtime, admitted brief, rounds, attempts and command receipts. Use that id for 
 Unresolved recovery ownership shows as `parked` with `stopReason: recovery_unknown`; this engine never writes the status `escalated`, though readers accept it. Public status can also show `interrupted` and `unknown`, which are availability overlays, not journal states.
 
 An ended run also records [`delivery`](brief-contract.md#rounds-and-delivery), which says what is known about the delivered
-tree. A run parked with `stopReason: attempt_failed` has a round that did not pass: its check failed with no
-`runDurationMs`, or its session left the tree unchanged with no passing tree. The detail shows the check output;
-`flowcrew resume` runs another round from that tree and `flowcrew land` delivers it as it is.
+tree. A run parked with `stopReason: attempt_failed` has a round the run cannot deliver or retry by itself
+([how a run ends](brief-contract.md#rounds-and-delivery)). The detail shows the check output; `flowcrew resume` runs another
+round from that tree and `flowcrew land` delivers the last tree that passed, otherwise the current tree.
 
 Inspect `delivery`, `stopReason`, `attention`, command evidence and deliverables together. A lifecycle
 label does not prove a scientific conclusion or human acceptance. Do not edit an active
@@ -223,8 +223,9 @@ Parked work resumes as a continuation segment. Terminal and cancelled work refus
 and resume; use retained evidence in a new brief when another run is needed. Unknown ownership/effects require inspection, never blind retry.
 
 No counter of failures or rejections stops a run. With `runDurationMs`, failed checks start new rounds until the time
-ends; without it, each failed check parks the run for you. A round whose session left the tree unchanged, with no passing
-tree, parks the run too: that is where a login or quota failure ends. Fix the cause, then `flowcrew resume`. The run's
+ends; without it, each failed check parks the run for you. A failing round whose session left the tree unchanged parks the
+run too, even after an earlier pass: that is where a login or quota failure ends. With no required command, a session
+without a valid final answer parks it. Fix the cause, then `flowcrew resume`. The run's
 clock keeps counting while it is parked. A session that cannot be proven closed also parks
 the run. Provider context exhaustion is a provider outcome; provider-internal loops need operator
 cancellation. A command may declare its own `durationMs`.
@@ -275,7 +276,8 @@ reclaimed), and `acceptedUnmet` (acceptance recorded or recovered during publica
 empty on a cleanup-only repeat); a refusal prints `kind` and `detail` instead. A run that
 has not ended (`pending`, `running` or `parked`, including one shown as interrupted) is
 refused: run `flowcrew cancel <run-id>` first, then land it. The exception is a run parked with `attempt_failed`: land ends it
-as `incomplete` and delivers its current tree with `delivery.check: not_passed`, or `none` with no required command. The printed report holds the same
+as `incomplete` and delivers the last tree that passed (`delivery.check: passed`), otherwise its current tree
+(`not_passed`, or `none` with no required command). A cancelled run delivers by the same rule. The printed report holds the same
 `delivery` object as `verification`. Every ended run can retain its
 current declared outputs, including cancelled and failed work. No execution pin or safe
 checkpoint is needed. The receipt says **Accepted delivery** when its

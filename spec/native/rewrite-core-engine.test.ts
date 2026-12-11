@@ -95,8 +95,14 @@ it.each(['provider_unknown'] as const)('a review ending %s delivers the tree as 
   await resetFixture({ review: true });
   const { ports, seen } = workflowFixture(f), native = ports.attempt;
   ports.attempt = async (request) => { const r = get(await native(request)); if (request.stage.purpose !== 'gate')
-    return { ok: true, value: r }; return { ok: true, value: { ...await answerReceipt(r, { kind: 'review', answer: {
-     summary: 'Unaccepted terminal envelope', findings: [{ reason: 'Unread', command: 'probe', output: 'failed' }] } }), ending } }; };
+    return { ok: true, value: r };
+    // The host's record of the provider launch, which is what makes the review attempted.
+    const owner = { pid: 2, start: 'start', boot: 'boot', group: 2, authority: 'Provider', attempt: request.address };
+    await f.append(f.execution, [{ type: 'ownership', owner, state: 'live' }, { type: 'owner_closed', owner }]);
+    return { ok: true, value: { ...await answerReceipt(r, { kind: 'review', answer: {
+     summary: 'Unaccepted terminal envelope', findings: [{ reason: 'Unread', command: 'probe', output: 'failed' }] } }), ending,
+     // As an attempt records it: the bytes are kept and, without a final answer, are no answer.
+     answer: undefined } }; };
   expect(get(await runWorkflow({ writer: f.execution, scope: f.scope, ports, abort: new AbortController().signal }))).toMatchObject({
    status: 'complete', delivery: { check: 'none', review: 'unavailable' } });
   expect(seen.map(r => r.stage.purpose)).toEqual(['work', 'gate']);

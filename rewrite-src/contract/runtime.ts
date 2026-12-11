@@ -110,6 +110,7 @@ export interface AttemptRequest {
 export interface AttemptReceipt {
   readonly address: AttemptAddress;
   readonly ending: Ending;
+  /** Present only for a valid final answer, whatever settlement then makes of the ending. */
   readonly answer?: StageAnswer;
   readonly answerRef?: Ref;
   readonly before: Hash;
@@ -224,6 +225,8 @@ export interface Owner {
     | { readonly kind: 'marker'; readonly marker: string };
   readonly streams?: { readonly stdout: string; readonly stderr: string };
   readonly members?: readonly { readonly pid: number; readonly start: string; readonly boot: string }[];
+  /** The attempt a provider launch serves; commands and controllers have none. */
+  readonly attempt?: AttemptAddress;
 }
 
 export type OwnerState = 'live' | 'dead' | 'reused' | 'unknown';
@@ -236,6 +239,7 @@ export interface OwnedProgram {
   readonly durationMs?: number;
   /** `performance.now()` reading at which the launch timer stops the invocation, whatever its own limit asks. */
   readonly deadline?: number;
+  readonly attempt?: AttemptAddress;
 }
 
 export interface ProcessReceipt {
@@ -325,7 +329,8 @@ export const ownerSchema = z.preprocess(value => ignoreRetired(value, 'owner'), 
     z.strictObject({ kind: z.literal('cgroup'), inode: z.string().regex(/^\d+$/), path: z.string().min(1) }),
     z.strictObject({ kind: z.literal('marker'), marker: z.string().uuid() })
   ]).optional(), streams: z.strictObject({ stdout: declaredPathSchema, stderr: declaredPathSchema }).optional(),
-  members: z.array(z.strictObject({ pid: positive, start: z.string().min(1), boot: z.string().min(1) })).optional() }));
+  members: z.array(z.strictObject({ pid: positive, start: z.string().min(1), boot: z.string().min(1) })).optional(),
+  attempt: z.strictObject({ run: idSchema, stage: idSchema, attempt: idSchema, invocation: positive }).optional() }));
 const runRefSchema = z.strictObject({ run: idSchema, runtime: refSchema, authority: z.string().min(1) });
 
 export type RunRef = Immutable<z.infer<typeof runRefSchema>>;
@@ -659,7 +664,6 @@ export interface RunProjection {
   readonly restoring: CheckpointId | null;
   readonly materialized?: { readonly checkpoint: CheckpointId; readonly cursor: number };
   /** The last tree that passed the check. */
-  readonly accepted?: { readonly checkpoint: CheckpointId; readonly round: number };
   readonly rounds?: readonly RoundCheck[];
   readonly workStartedAt?: string;
   readonly checkpoints: readonly Checkpoint[];

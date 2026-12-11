@@ -401,7 +401,62 @@ setInterval(() => {}, 1000);
     expect((await invoke('status',run)).json()).toMatchObject({status:'incomplete',delivery:{check:'none',review:'none'}});
     const p = get(await readProjection(journal));
     expect(p.attempts.map(item=>item.ending)).toEqual(['time_box']);
-    expect(p.rounds).toMatchObject([{check:'none',unchanged:true}]);
+    expect(p.rounds).toMatchObject([{check:'none'}]);
+  } finally { await reclaimed(run); }
+}, 2 * publicTestTimeoutMs);
+
+it('parks a run with no required command whose Codex turn wrote part of its work and then failed', async () => {
+  await writeFile(join(root, 'brief.md'), '---\n' + JSON.stringify({ ...declaration, review: false, runDurationMs: 600_000 })
+    + '\n---\nRewrite the page.\n');
+  await writeFile(join(bin, 'codex'), `#!${process.execPath}
+import fs from 'node:fs';
+fs.readFileSync(0, 'utf8');
+fs.writeFileSync(${JSON.stringify(route)}, 'partial work');
+console.log(JSON.stringify({type:'turn.failed',error:{message:'synthetic'}}));
+`, {mode:0o755});
+  const prepared = await invoke('setup',join(root,'brief.md'),'--config',join(root,'config.json'),'--backend','codex');
+  expect(prepared.exit, prepared.stderr).toBe(0);
+  const {run} = prepared.json();
+  const journal = get(await openJournal({database:join(context.home,'state.sqlite'),storeRoot:context.storeRoot,run},'read'));
+  try {
+    const started = await invoke('start',run);
+    expect(started.exit,started.stderr).toBe(0);
+    await vi.waitFor(async () => expect(['complete','incomplete','parked','failed']).toContain(
+      get(await readProjection(journal)).status), {timeout:publicTestTimeoutMs, interval:250});
+    expect((await invoke('status',run)).json()).toMatchObject({status:'parked',stopReason:'attempt_failed'});
+    expect(await readFile(join(context.storeRoot,'work',run,'project',route),'utf8')).toBe('partial work');
+  } finally { await reclaimed(run); }
+}, 2 * publicTestTimeoutMs);
+
+// The whole chain of the launch record: the adapter names the attempt, the host records it, the journal labels the delivery.
+it('labels a declared review that a real launch ran past the run limit delivery.review unavailable', async () => {
+  await writeFile(join(root, 'brief.md'), '---\n' + JSON.stringify({ ...declaration, review: true, runDurationMs: 15_000 })
+    + '\n---\nRewrite the page.\n');
+  await writeFile(join(bin, 'codex'), `#!${process.execPath}
+import fs from 'node:fs';
+const asked = fs.readFileSync(0, 'utf8');
+if (asked.includes('## Change under review')) setInterval(() => {}, 1000);
+else {
+  fs.writeFileSync(${JSON.stringify(route)}, 'rewritten');
+  console.log(JSON.stringify({type:'item.completed',item:{type:'agent_message',text:JSON.stringify({kind:'work',
+    answer:{status:'delivered',summary:'Rewritten',caveats:[],remainingWork:[],blocks:null}})}}));
+  console.log(JSON.stringify({type:'turn.completed',usage:{input_tokens:1,output_tokens:1}}));
+}
+`, {mode:0o755});
+  const prepared = await invoke('setup',join(root,'brief.md'),'--config',join(root,'config.json'),'--backend','codex');
+  expect(prepared.exit, prepared.stderr).toBe(0);
+  const {run} = prepared.json();
+  const journal = get(await openJournal({database:join(context.home,'state.sqlite'),storeRoot:context.storeRoot,run},'read'));
+  try {
+    const started = await invoke('start',run);
+    expect(started.exit,started.stderr).toBe(0);
+    await vi.waitFor(async () => expect(['complete','incomplete','parked','failed']).toContain(
+      get(await readProjection(journal)).status), {timeout:publicTestTimeoutMs, interval:250});
+    expect((await invoke('status',run)).json()).toMatchObject({status:'complete',delivery:{check:'none',review:'unavailable'}});
+    const p = get(await readProjection(journal));
+    expect(p.attempts.map(item=>item.ending)).toEqual(['delivered','time_box']);
+    expect(get(await readEvents(journal,0)).flatMap(event => event.payload.type === 'ownership' && event.payload.owner.attempt
+      ? [event.payload.owner.attempt.stage] : []).filter((stage,index,all) => all.indexOf(stage) === index)).toEqual(['work','gate']);
   } finally { await reclaimed(run); }
 }, 2 * publicTestTimeoutMs);
 

@@ -38,7 +38,7 @@ result declared with `continue: true` after a passing check in a brief with `run
 can be reproduced.
 
 However an author session ends, its tree is checked; only a session that ends with a valid answer makes a claim. A
-review that gives no valid answer is recorded as `delivery.review: unavailable`. No provider event or error text decides
+launched review that gives no valid answer is recorded as `delivery.review: unavailable`. No provider event or error text decides
 what happens next.
 
 **What can refuse an answer.** Receiving checks what the engine acts on: a work answer's `status` and `result`, and that

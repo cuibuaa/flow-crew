@@ -1,5 +1,5 @@
 import { putEvidence } from '../records/state.js';
-import { reconcileRun, attendRun, restoreAccepted, runContentScope } from './reconcile.js';
+import { reconcileRun, attendRun, restoreDelivery, runContentScope } from './reconcile.js';
 import { claim, release, workAdmission, nextLifecycle, isFinal, acceptsGuidance, pendingReceipts, attemptOpen, readIntent } from '../records/state.js';
 import { resolve, join, dirname } from 'node:path';
 import { isDeepStrictEqual } from 'node:util';
@@ -296,7 +296,7 @@ export async function runUnitEntry(location: RunLocation, unit: RunRef, services
     }
     if (!isUnconfirmedClosure(result) && !(result.ok && ['complete', 'accepted_blocked'].includes(result.value.status))) {
       const stopped = await readProjection(journal.value); if (!stopped.ok) return stopped;
-      const restored = await restoreAccepted(location, writer, stopped.value, project.value);
+      const restored = await restoreDelivery(location, writer, stopped.value, project.value);
       if (!restored.ok) return restored;
     }
     return result;

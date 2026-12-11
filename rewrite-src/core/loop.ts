@@ -1,7 +1,7 @@
 import { randomUUID } from 'node:crypto';
 import { isDeepStrictEqual } from 'node:util';
 import type { DeclaredCommand, Hash, Id } from '../contract/brief.js';
-import { checkReceipts, passingRound, type Check, type RoundCheck } from '../contract/delivery.js';
+import { checkReceipts, leftUnchanged, passingRound, vouched, type Check, type RoundCheck } from '../contract/delivery.js';
 import type { AttemptAddress, Invocation } from '../contract/runtime.js';
 import { intervalOpen, reservationOpen, workAdmission, nextLifecycle, pendingGuidance, readProjection, type JournalPayload } from '../records/state.js';
 import { authorActivity, quietObservation, type ExecutionActivity } from '../host/process.js';
@@ -206,8 +206,6 @@ export async function runWorkflow(request: WorkflowRequest): Promise<Result<Conc
 
     /** The check: every required command on the tree the author session left. Pass is every one exiting zero. */
     const check = async (author: AttemptReceipt): Promise<Result<Conclusion | null>> => {
-      // The tree the session left is the one settlement pinned, before any command wrote to it.
-      const unchanged = projection.checkpoints.find(item => isDeepStrictEqual(item.address, author.address))!.tree === author.before;
       const measured = await commands(required, { kind: 'stage', ...author.address });
       if (!measured.ok) return measured;
       if ('status' in measured.value) return finish(measured.value);
@@ -222,11 +220,11 @@ export async function runWorkflow(request: WorkflowRequest): Promise<Result<Conc
       const result: Check = !required.length ? 'none'
         : measured.value.length === required.length && measured.value.every(commandPassed) ? 'passed' : 'failed';
       const round: RoundCheck = { round: (projection.rounds?.length ?? 0) + 1, address: author.address, checkpoint: checkpoint.value.id,
-        check: result, ...(unchanged ? { unchanged: true as const } : {}), ...(changed ? { detail: changed } : {}) };
-      // Time left, the operator takes over for either of two facts: the session changed nothing and no tree has passed, so another
-      // one has nothing new to start from; or the check failed with no run duration to bound a retry.
-      const parks = remaining() !== 0 && (unchanged && !passingRound([...(projection.rounds ?? []), round])
-        || result === 'failed' && runDurationMs === undefined);
+        check: result, ...(changed ? { detail: changed } : {}) };
+      const unchanged = leftUnchanged(projection.checkpoints, author);
+      // Time left, the operator takes over from a round nothing vouches for when: the brief has no check; the session changed
+      // nothing, so another has nothing new to start from; or no run duration bounds a retry.
+      const parks = remaining() !== 0 && !vouched(result, author) && (result === 'none' || unchanged || runDurationMs === undefined);
       // A run that parks here has an author stage still to do.
       const facts: JournalPayload[] = [{ type: 'checkpoint', checkpoint: checkpoint.value }, { type: 'round_checked', ...round },
         { type: 'stage_settled', stage: author.address.stage, state: parks ? 'pending' : 'settled', evidence: [] }];
@@ -236,12 +234,13 @@ export async function runWorkflow(request: WorkflowRequest): Promise<Result<Conc
       }
       const failure = await checkFailure(writer.journal, projection, measured.value, changed);
       return finish({ status: 'parked', reason: 'attempt_failed', detail: `Round ${round.round}: `
-        + (result === 'failed' ? 'the check failed' : 'there is no check to pass')
-        + (unchanged ? ` and the author session (${author.ending}) left the tree unchanged` : '') + `.\n${failure.detail}\n`
-        + `flowcrew resume ${projection.run} runs another round from this tree; flowcrew land ${projection.run} delivers the current tree as it is.` }, facts);
+        + (result === 'none' ? `there is no check and the author session (${author.ending}) gave no final answer`
+          : 'the check failed' + (unchanged ? ` and the author session (${author.ending}) left the tree unchanged` : ''))
+        + `.\n${failure.detail}\nflowcrew resume ${projection.run} runs another round from this tree; flowcrew land ${projection.run} delivers `
+        + (passingRound(projection.rounds ?? []) ? 'the last tree that passed the check.' : 'the current tree as it is.') }, facts);
     };
 
-    /** Put the tree about to be reviewed or delivered back in the project, if a later round left something else. */
+    /** Put the tree about to be delivered back in the project, if a later round left something else. */
     const placePassing = async (): Promise<Result<null>> => {
       const passing = passingRound(projection.rounds ?? []);
       if (!passing) return { ok: true, value: null };
@@ -256,7 +255,7 @@ export async function runWorkflow(request: WorkflowRequest): Promise<Result<Conc
       return fresh.ok ? { ok: true, value: null } : fresh;
     };
 
-    /** Deliver the last tree that passed the check, otherwise the current tree. Null means a new fact asks for another step. */
+    /** Deliver by the one delivery choice (`passingRound`). Null means a new fact asks for another step. */
     const deliver = async (): Promise<Result<Conclusion | null>> => {
       const placed = await placePassing();
       if (!placed.ok) return placed;
@@ -279,10 +278,6 @@ export async function runWorkflow(request: WorkflowRequest): Promise<Result<Conc
       const address: AttemptAddress = { run: projection.run, stage: stage.id, attempt: newId(), invocation: 1 };
       const role = projection.launch.roles.find(role => role.id === stage.role);
       if (!role) return { ok: false, kind: 'invalid', detail: 'Unknown stage role' };
-      if (stage.purpose === 'gate') {
-        const placed = await placePassing();
-        if (!placed.ok) return placed;
-      }
       const reserved = await reserveInvocation({ address: {kind:'stage', ...address}, charge: guidance.length ? 'continuation' : 'work',
         activeInterval:interval }, projection, writer);
       if (!reserved.ok) return reserved;

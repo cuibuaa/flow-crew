@@ -43,7 +43,7 @@ Retired declaration keys produce an advisory on stderr ([configuration](configur
 | `flowcrew guide <run-id> <text>` | Queue author context without interrupting |
 | `flowcrew cancel <run-id>` | Record cancellation, request cooperative controller exit and reconcile after acquiring its lifetime lock; safe to repeat ([wait/refusal](operations.md#runtime-pin-and-restart)) |
 | `flowcrew resume <run-id>` | Continue parked work using the original runtime pin; after a round that did not pass, run another |
-| `flowcrew land <run-id> [--accept-unmet C3=reason ...]` | Record human acceptance of unmet criteria, preserve declared outputs and selected Git-representable project changes, then delete the run's bytes; a run parked with `attempt_failed` is ended with its current tree, never as `passed`; see [Preservation](operations.md#preserve-and-reclaim) |
+| `flowcrew land <run-id> [--accept-unmet C3=reason ...]` | Record human acceptance of unmet criteria, preserve declared outputs and selected Git-representable project changes, then delete the run's bytes; a run parked with `attempt_failed` is ended `incomplete`, delivering the last tree that passed, otherwise its current tree; see [Preservation](operations.md#preserve-and-reclaim) |
 
 Repeat `--accept-unmet 'C3=reason'` for each criterion the human accepts as unmet. See [preservation](operations.md#preserve-and-reclaim) for acceptance, archive and retry semantics.
 
@@ -76,7 +76,7 @@ mean the selected store has no recorded runs or its database is unavailable.
 | `status`, `currentStage`, `stopReason`, `attention` | Current availability, active stage and why operator attention is needed |
 | `journalStatus` | The committed workflow lifecycle, separate from current controller availability |
 | `focus` | The stage to look at, decided from journal facts: the running stage, the stage a parked run stopped at, or a stage needing correction; `null` when none. It can be set when `currentStage` is `null` |
-| optional `delivery` | What is known about the delivered tree of an ended run: `check` (`passed`, `not_passed` or `none`) and `review` (`none`, `clean`, `findings` or `unavailable`), defined in the [brief contract](brief-contract.md#rounds-and-delivery). Absent while the run is not ended, and for a run with no checked round. `land` prints the same object as `verification`. Readers that ignore unknown fields keep working |
+| optional `delivery` | What is known about the delivered tree of an ended run: `check` (`passed`, `not_passed` or `none`) and `review` (`none`, `clean`, `findings` or `unavailable`), defined in the [brief contract](brief-contract.md#rounds-and-delivery). Absent while the run is not ended. `land` prints the same object as `verification`. Readers that ignore unknown fields keep working |
 | optional `authorResult` | The result label the author of the delivered (or latest checked) round claimed. It is a claim; nothing verifies it |
 | optional `acceptedRound` | The latest round that passed the check |
 | optional `advisoryFindings` | Things to check before accepting, each `{text, criterionIds}`: what the declared review reported, or why it reported nothing (`criterionIds` empty), and for stored gate verdicts of earlier releases the advisory findings of an accepting one. Absent when there are none. The monitor and the end-of-run message show the same list, led by the delivery and result claim |

@@ -1,7 +1,7 @@
 import type { ReviewFinding } from './answers.js';
 import type { Id } from './brief.js';
 import type { Stage } from './plan.js';
-import type { AttemptReceipt, CommandReceipt, Invocation, Reservation, RunProjection, StopReason } from './runtime.js';
+import type { AttemptReceipt, Checkpoint, CommandReceipt, Reservation, RunProjection, StopReason } from './runtime.js';
 
 // Facts read from the round records. The loop, the author input, the journal reducer and status share these; none keeps its own copy.
 
@@ -14,21 +14,29 @@ export interface Delivery {
 }
 export type Check = 'passed' | 'failed' | 'none';
 /** One checked round: the author attempt, the tree it and the check left, and whether every required command exited zero.
- * `none` means the brief declares no required command. `unchanged` means the author left the tree it was given. `detail` notes what
- * the exit codes alone do not say. */
+ * `none` means the brief declares no required command. `detail` notes what the exit codes alone do not say. */
 export interface RoundCheck {
   readonly round: number; readonly address: AttemptReceipt['address']; readonly checkpoint: Id;
-  readonly check: Check; readonly unchanged?: true; readonly detail?: string;
+  readonly check: Check; readonly detail?: string;
 }
 
 type Address = AttemptReceipt['address'];
 const sameAddress = (a: Address, b: Address): boolean =>
   a.run === b.run && a.stage === b.stage && a.attempt === b.attempt && a.invocation === b.invocation;
 
-/** The round whose tree is delivered when the run ends by itself: the last one whose check passed or, with no required command, whose
- * author changed the tree. */
+/** The one delivery choice, for every path that delivers: the tree of the last round that passed the check; with none, the current
+ * tree. */
 export const passingRound = (rounds: readonly RoundCheck[]): RoundCheck | undefined =>
-  rounds.filter(round => round.check === 'passed' || round.check === 'none' && !round.unchanged).at(-1);
+  rounds.filter(round => round.check === 'passed').at(-1);
+
+/** What lets a run deliver a round's tree by itself: its check passed or, with no required command, its author gave a final answer. */
+export const vouched = (check: Check, author: AttemptReceipt | undefined): boolean =>
+  check === 'passed' || check === 'none' && author?.answer !== undefined;
+
+/** The session left the tree it started from. The first checkpoint of its attempt is the one settlement pinned, before any command
+ * wrote to the tree. */
+export const leftUnchanged = (checkpoints: readonly Checkpoint[], author: AttemptReceipt): boolean =>
+  checkpoints.find(item => sameAddress(item.address, author.address))?.tree === author.before;
 
 /** The latest receipt of each command the check of this author attempt ran. */
 export function checkReceipts(reservations: readonly Reservation[], address: AttemptReceipt['address']): CommandReceipt[] {
@@ -39,16 +47,12 @@ export function checkReceipts(reservations: readonly Reservation[], address: Att
 export const reproducible = (findings: readonly ReviewFinding[]): ReviewFinding[] =>
   findings.filter(finding => finding.command.trim() !== '' && finding.output.trim() !== '');
 
-/** The author's claim among the brief's result labels: only a session that returned a valid final answer made one. */
+/** The author's claim among the brief's result labels. A receipt holds an answer only when the session returned a valid final one,
+ * whatever settlement then made of its ending. */
 export const claimedResult = (receipt: AttemptReceipt | undefined): Id | undefined =>
-  receipt?.ending === 'delivered' && receipt.answer?.kind === 'work' ? receipt.answer.answer.result : undefined;
+  receipt?.answer?.kind === 'work' ? receipt.answer.answer.result : undefined;
 
-/** A review is attempted once its invocation is reserved, whatever became of it. */
-export const reviewAttempted = (invocations: readonly Invocation[], stage: Id): boolean => invocations.some(invocation =>
-  invocation.charge !== 'command' && invocation.address.kind === 'stage' && invocation.address.stage === stage);
-
-const verdictOf = (receipt: AttemptReceipt | undefined) =>
-  receipt?.ending === 'delivered' && receipt.answer?.kind === 'review' ? receipt.answer.answer : undefined;
+const verdictOf = (receipt: AttemptReceipt | undefined) => receipt?.answer?.kind === 'review' ? receipt.answer.answer : undefined;
 
 /** The reproducible failures the review reported that no author session has answered yet. */
 export function reviewFailure(run: Pick<RunProjection, 'attempts' | 'plan'>): ReviewFinding[] {
@@ -67,22 +71,22 @@ export interface DeliveryFacts {
   readonly notes: readonly string[];
 }
 
-/** Describe the delivered tree. `reason` is given only for an ended run; a required-command reason there means no passing tree
- * stands behind the delivery, so the current tree goes out as it is. */
+/** Describe the delivered tree. `reason` is given only for an ended run. */
 export function deliveryFacts(run: { readonly stages: readonly Stage[]; readonly rounds: readonly RoundCheck[];
-  readonly attempts: readonly AttemptReceipt[]; readonly invocations: readonly Invocation[]; readonly checkpoints: readonly { readonly id: Id; readonly tree: string }[];
+  readonly attempts: readonly AttemptReceipt[]; readonly checkpoints: readonly { readonly id: Id; readonly tree: string }[];
+  /** The attempts the host recorded a provider launch for. */
+  readonly launched: readonly Address[];
   /** The brief declares a required command. */
   readonly required: boolean }, reason: StopReason | undefined): DeliveryFacts {
-  const unchecked = reason === 'command_missing' || reason === 'command_nonzero' || reason === 'command_unfinished';
-  const passing = unchecked ? undefined : passingRound(run.rounds);
+  const passing = passingRound(run.rounds);
   const shown = passing ?? run.rounds.at(-1);
   const gate = run.stages.find(stage => stage.purpose === 'gate');
   const review = gate && run.attempts.filter(receipt => receipt.address.stage === gate.id).at(-1);
   const verdict = verdictOf(review);
-  const attempted = gate !== undefined && reviewAttempted(run.invocations, gate.id);
+  const attempted = run.launched.some(address => address.stage === gate?.id);
   const delivery: Delivery = { check: !run.required ? 'none' : passing ? 'passed' : 'not_passed',
     review: verdict ? verdict.findings.length ? 'findings' : 'clean' : attempted ? 'unavailable' : 'none' };
-  if (!shown) return { ...(unchecked ? { delivery } : {}), notes: [] };
+  if (!shown) return { ...(reason ? { delivery } : {}), notes: [] };
   const tree = run.checkpoints.find(item => item.id === shown.checkpoint)?.tree;
   const authorResult = claimedResult(run.attempts.find(receipt => sameAddress(receipt.address, shown.address)));
   const same = review?.before === tree;

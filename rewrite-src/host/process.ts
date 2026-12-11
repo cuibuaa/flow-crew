@@ -488,7 +488,7 @@ export async function launchInvocation(program: OwnedProgram, ports: ProcessPort
     }
   })() : Promise.resolve();
   worker.owner = { ...worker.owner,
-    streams: { stdout: paths[0], stderr: paths[1] } };
+    streams: { stdout: paths[0], stderr: paths[1] }, ...(program.attempt ? { attempt: program.attempt } : {}) };
   let limited: Promise<void> = Promise.resolve(), limitFailure: Extract<Result<never>, { ok: false }> | undefined;
   let released = false, closureAttempted = false, timer: NodeJS.Timeout | undefined, grace: NodeJS.Timeout | undefined;
   let retire = (_reason: ProcessReceipt['terminationCause'] | null = null) => { };

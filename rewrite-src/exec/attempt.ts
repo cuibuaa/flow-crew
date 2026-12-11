@@ -121,7 +121,8 @@ export async function runAttempt(request: AttemptRequest, context: ExecutionCont
   if (!audit.ok) return audit;
   return {
     ok: true, value: {
-      address: request.address, ending, answer, answerRef: reply.answerBytes,
+      // Only a final answer is an answer; a draft left by a session that ended otherwise stays in `answerRef`.
+      address: request.address, ending, answer: ending === 'delivered' ? answer : undefined, answerRef: reply.answerBytes,
       before: before.value, after: after.value, audit: audit.value, closure: reply.closure, usage: reply.usage,
       evidence: [input.value.input, reply.raw, ...refusals], inputChars: input.value.chars,
       ...(reply.resetAt !== undefined ? { resetAt: reply.resetAt } : {}),
