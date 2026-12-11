@@ -36,12 +36,13 @@ export function decideNext(projection: RunProjection, remainingMs: number | null
   const review = projection.plan.plan.stages.find(stage => stage.purpose === 'gate');
   if (!author) return { ok: false, kind: 'invalid', detail: 'The plan has no author stage' };
   const rounds = projection.rounds ?? [];
+  const run = (stage: Stage): Result<Next> => ok({ kind: 'stage', stage, context: stageContext(projection, stage) });
   const latest = projection.attempts.findLast(receipt => receipt.address.stage === author.id);
+  // Time is up: deliver by the one delivery choice; a command started now could only be cut at once.
+  if (remainingMs !== null && remainingMs <= 0) return ok({ kind: 'deliver' });
   // However a session ended, once settlement has pinned the tree it left, that tree is checked.
   if (latest && projection.checkpoints.some(item => item.state === 'safe' && isDeepStrictEqual(item.address, latest.address))
     && !rounds.some(round => isDeepStrictEqual(round.address, latest.address))) return ok({ kind: 'check', receipt: latest });
-  const run = (stage: Stage): Result<Next> => ok({ kind: 'stage', stage, context: stageContext(projection, stage) });
-  if (remainingMs !== null && remainingMs <= 0) return ok({ kind: 'deliver' });
   const round = rounds.at(-1);
   if (!round || !vouched(round.check, authorOf(projection, round)) || pendingGuidance(projection).length
     || remainingMs !== null && keepsImproving(projection)) return run(author);

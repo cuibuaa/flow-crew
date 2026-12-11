@@ -57,8 +57,9 @@ command it is `complete` when the last session returned a valid final answer and
 otherwise. A `resume` after `runDurationMs` is used up follows the same rule: with no passing tree it ends `incomplete`.
 
 A parked run shows `stopReason: attempt_failed` and the check output. `flowcrew resume` runs another round; `flowcrew land`
-ends it `incomplete` and delivers by the rule above. A provider that cannot run (quota, login) parks, as does an author that
-edits nothing under a failing check. There is no failure counter.
+ends it `incomplete` and delivers by the rule above. A round that leaves the tree unchanged under a failing
+check parks: this is where a provider that cannot run (quota, login) or an author that edits nothing ends. When the tree
+it left passes the check, the run delivers. There is no failure counter.
 
 However an author session ends, its tree is a round and is checked. The engine does not ask why a session failed. The
 result label is the author's claim only when the session returned a valid final answer; the claim stays when the engine

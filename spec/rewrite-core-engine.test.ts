@@ -56,7 +56,7 @@ const step = (projection: RunProjection, remaining: number | null) => {
 it.each([
   ['nothing has run', {}, 100, 'work'],
   ['an author session ended and its check has not run', { unchecked: true }, 100, 'check'],
-  ['the check is owed even when time is up', { unchecked: true }, 0, 'check'],
+  ['time is up with the last tree still unchecked: a command started now could only be cut at once', { unchecked: true }, 0, 'deliver'],
   ['the check failed with time left', { checks: ['failed'] }, 100, 'work'],
   ['the check failed with no time left', { checks: ['failed'] }, 0, 'deliver'],
   ['the check failed with no run duration: only an operator resume reaches this', { checks: ['failed'] }, null, 'work'],
