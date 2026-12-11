@@ -13,7 +13,7 @@ runtime, admitted brief, rounds, attempts and command receipts. Use that id for 
 | `preparing`, `refused` | Setup in progress or setup refused; inspect the preparation reason |
 | `pending`, `running` | Admitted but unstarted, or executing work |
 | `parked` | Retained work waiting for explicit continuation or recovery |
-| `complete` | Delivered a tree that passed the check, or an unverified one when the brief has no required command |
+| `complete` | Delivered a tree that passed the check, or one that nothing checked when the brief has no required command |
 | `accepted_blocked` | Recorded by earlier releases only |
 | `incomplete` | The delivered tree did not pass the check, or output preservation did not establish completion |
 | `failed` | Frozen-input isolation failure that could not be restored |
@@ -222,8 +222,10 @@ Parked work resumes as a continuation segment. Terminal and cancelled work refus
 and resume; use retained evidence in a new brief when another run is needed. Unknown ownership/effects require inspection, never blind retry.
 
 No counter of failures or rejections stops a run. With `runDurationMs`, failed checks start new rounds until the time
-ends; without it, each failed check parks the run for you. A provider failure or an author session that cannot be proven
-closed parks it too. Provider context exhaustion is a provider outcome; provider-internal loops need operator
+ends; without it, each failed check parks the run for you. A provider failure does not park by itself: the tree the
+session left is checked like any other, so with `runDurationMs` a provider that keeps failing starts round after round
+until the time ends; `flowcrew cancel` stops it. A session that cannot be proven closed parks the run. Provider context
+exhaustion is a provider outcome; provider-internal loops need operator
 cancellation. A command may declare its own `durationMs`.
 
 ## Runtime pin and restart
@@ -272,8 +274,8 @@ reclaimed), and `acceptedUnmet` (acceptance recorded or recovered during publica
 empty on a cleanup-only repeat); a refusal prints `kind` and `detail` instead. A run that
 has not ended (`pending`, `running` or `parked`, including one shown as interrupted) is
 refused: run `flowcrew cancel <run-id>` first, then land it. The exception is a run parked on a failed check: land ends it
-as `incomplete` and delivers its current tree with `delivery: check_not_passed`. The printed report names the delivery
-label as `verification`. Every ended run can retain its
+as `incomplete` and delivers its current tree with `delivery.check: not_passed`. The printed report holds the same
+`delivery` object as `verification`. Every ended run can retain its
 current declared outputs, including cancelled and failed work. No execution pin or safe
 checkpoint is needed. The receipt says **Accepted delivery** when its
 artifact identities match the delivery of a `complete` run, or **Retained observation, not an accepted delivery**
@@ -337,11 +339,11 @@ always present; a never-admitted preparation has no workload outputs:
 deliveries/<run-id>/
   project/<path>   # relative declared outputs
   external/<n>    # absolute declared outputs
-  manifest.json   # delivery label, outputs and acceptedUnmet (human acceptance records)
+  manifest.json   # delivery facts, outputs and acceptedUnmet (human acceptance records)
   changes.patch   # Selected Git-representable project changes against the setup base
 ```
 
-In `manifest.json`, `delivery` is the [delivery label](brief-contract.md#rounds-and-delivery) of a run that checked a round, and `outputs` lists each declared `path`, `archive` slot and retained artifact `ref`.
+In `manifest.json`, `delivery` is the [delivery object](brief-contract.md#rounds-and-delivery) of a run that checked a round, and `outputs` lists each declared `path`, `archive` slot and retained artifact `ref`.
 An entry with `absent: true` had no bytes to archive. Land preserves that fact for both project and absolute outputs.
 `acceptedUnmet` records the criterion, status, evidence, reason and time of each human acceptance.
 The complete manifest is published with the archive before reclaim. Once a delivery

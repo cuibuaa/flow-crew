@@ -15,7 +15,7 @@ retained as reported release history, not current guarantees or benchmark eviden
 Read these before upgrading. The first two apply to every brief written for 0.12.4 or earlier.
 
 - **Migrate briefs that relied on the review: add `review: true`.** No model review runs unless a brief declares it, so existing briefs lose the automatic review. A declared review runs once, reports findings with the commands that reproduce them and never decides pass or fail. Anything that must hold for a run to pass has to be a required command.
-- **Make sure a required command tests the outcome.** The required commands alone decide. A check that already passes before the work lets the loop deliver after one round, whatever that round did, and a brief with no required command delivers `unverified` as soon as its author stops.
+- **Make sure a required command tests the outcome.** The required commands alone decide. A check that already passes before the work lets the loop deliver after one round, whatever that round did, and a brief with no required command delivers with `delivery.check: none` as soon as its author session ends.
 - **Revise a custom review role text.** A `gate` template written for accept or reject verdicts should ask for findings instead, each with the command that shows it and what it printed.
 - **Migrate Claude Code hooks.** The session hooks are now the `flowcrew@flowcrew` Claude Code plugin, and an old
   settings entry runs alongside it. Run the previous version's `install.sh --uninstall` before upgrading, or delete the
@@ -32,11 +32,13 @@ The fixed work → gate → repair graph is replaced by one loop ([rounds and de
 - Each round is a fresh author session. Its input is the brief, the remaining time when the brief has `runDurationMs`, the current tree and, only when the round before it failed, that check's output or the review's reproducible failure. No session is resumed and no other history is passed on. Operator guidance works as before.
 - The check is every required command, run after every round. It passes only when each exits 0. No model takes part.
 - With `runDurationMs` (new), failed checks start new rounds while time remains; then the last tree that passed is delivered, otherwise the current tree. Without it, a failed check parks the run with the output: `resume` runs another round and `land` delivers the current tree. There is no failure counter.
-- Results can declare `continue: true` (new) to go on improving after a pass; the last tree that passed is delivered. No scores are compared.
+- `runDurationMs` bounds the required commands and the review as well as the author sessions. A command still running at the limit is stopped, and that check does not pass, so leave time for the check.
+- An author session that ends without a final answer (the provider failed, or the run limit stopped it) is a round like any other: its tree is checked. A failing provider does not pause a run by itself.
+- Results can declare `continue: true` (new) to go on improving after a pass while `runDurationMs` has time left; the last tree that passed is delivered. Without `runDurationMs` a pass delivers. No scores are compared.
 - The author's `result` label is shown as the author's claim.
-- Status names are unchanged. Status and the run record add `delivery` (`passed`, `check_not_passed`, `unverified`, `review_findings`) and `authorResult`; `land` prints the same label as `verification`. Readers that ignore unknown fields keep working.
+- Status names are unchanged. Status and the run record add `delivery`, with `check` (`passed`, `not_passed`, `none`) and `review` (`none`, `clean`, `findings`, `unavailable`), and `authorResult`; `land` prints the same object as `verification`. Readers that ignore unknown fields keep working.
 
-Why: in measurements made for this change, one extra fresh Codex session beat a single bare Codex session on 11 of 11 AlgoTune tasks, while an unreleased scored loop trailed that by about 0.19 in log-speedup; resuming the old session instead gained nothing at 2.3 times the input tokens; and on 40 SWE-bench Verified patches neither a read-only nor a test-writing model review separated right from wrong, with review plus repair ending 22 of 40 correct, as did the same extra time without review, at 2.3 times the tokens ([details](guide/architecture.md#why-the-check-alone-decides)).
+Why: in small trials made for this change, a further fresh session helped more than measuring and ranking scores did, resuming the old session cost more without helping, and model review did not reliably tell right from wrong ([details](guide/architecture.md#why-the-check-alone-decides)).
 
 ### Still accepted from 0.12.4, with a different effect
 
@@ -50,6 +52,7 @@ Why: in measurements made for this change, one extra fresh Codex session beat a 
 
 ### Other changes
 
+- Activity shows an author or reviewer as `current` until the engine is done with its call: its reply is saved, or the call returned a failure. A provider's turn-end event or the 5 s observation no longer marks it `ended` first.
 - Setup selects role prompts with `--template <name>` and pins the selected bytes. The default is `engineering`.
 - `install.sh` installs and removes the plugin with `claude plugin` and no longer reads or edits Claude settings. It no
   longer sets a status line; add the [documented command](guide/session-push.md#status-line) yourself if you want it.

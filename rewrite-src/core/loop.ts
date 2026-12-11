@@ -165,6 +165,7 @@ export async function runWorkflow(request: WorkflowRequest): Promise<Result<Conc
     const commands = async (declared: readonly DeclaredCommand[], address: Parameters<typeof reserveInvocation>[0]['address']):
       Promise<Result<readonly CommandReceipt[] | Conclusion>> => {
       const receipts: CommandReceipt[] = [];
+      const runDeadline = timing()?.runDeadline;
       for (const command of declared) {
         if (abort.aborted) return { ok: true, value: cancelled };
         // Each scheduled request gets a new execution identity. Only its reservation may be reused.
@@ -182,7 +183,8 @@ export async function runWorkflow(request: WorkflowRequest): Promise<Result<Conc
         if (!reserved.value.reservation) return { ok: false, kind: 'invalid', detail: 'Command has no reservation' };
         if (abort.aborted || projection.intents.some(intent => intent.kind === 'cancel')) return { ok: true, value: cancelled };
         held = undefined;
-        const measured = await ports.command({ command, key: key.value, reservation: reserved.value.reservation });
+        const measured = await ports.command({ command, key: key.value, reservation: reserved.value.reservation,
+          ...(runDeadline === undefined ? {} : { runDeadline }) });
         if (!measured.ok) {
           const fresh = await refresh();
           if (!fresh.ok) return fresh;
@@ -216,7 +218,7 @@ export async function runWorkflow(request: WorkflowRequest): Promise<Result<Conc
       if (!checkpoint.ok) return checkpoint;
       const changed = frozen.value.state === 'restored' ? 'A required command changed a frozen input; it was restored.' : undefined;
       const result: Check = !required.length ? 'none'
-        : !changed && measured.value.length === required.length && measured.value.every(commandPassed) ? 'passed' : 'failed';
+        : measured.value.length === required.length && measured.value.every(commandPassed) ? 'passed' : 'failed';
       const round: RoundCheck = { round: (projection.rounds?.length ?? 0) + 1, address: author.address, checkpoint: checkpoint.value.id,
         check: result, ...(changed ? { detail: changed } : {}) };
       const parks = result === 'failed' && runDurationMs === undefined;
@@ -230,7 +232,7 @@ export async function runWorkflow(request: WorkflowRequest): Promise<Result<Conc
       // With no run duration there is no bound to retry within, so the operator decides.
       const failure = await checkFailure(writer.journal, projection, measured.value, changed);
       return finish({ status: 'parked', reason: 'attempt_failed', detail: `Round ${round.round}: the check failed.\n${failure.detail}\n`
-        + `flowcrew resume ${projection.run} runs another round from this tree; flowcrew land ${projection.run} delivers the current tree flagged check_not_passed.` }, facts);
+        + `flowcrew resume ${projection.run} runs another round from this tree; flowcrew land ${projection.run} delivers the current tree as not passed.` }, facts);
     };
 
     /** Deliver the last tree that passed the check, otherwise the current tree. Null means a new fact asks for another step. */
@@ -292,7 +294,7 @@ export async function runWorkflow(request: WorkflowRequest): Promise<Result<Conc
             live:{onActivity:event=>{current.activity=authorActivity(current.activity,event);}},
             ...(guidance.length ? { guidance: guidance.flatMap(intent => intent.kind === 'guide'
               ? [{ intent: intent.id, cursor: intent.expectedCursor, intervention: intent.intervention }] : []) } : {}) });
-        } finally { current.activity={...current.activity,state:'ended',toolRunning:false}; }
+        } finally { current.activity={...current.activity,toolRunning:false}; }
         if (snapshot) await snapshot;
         // A returned reply is settled before any observation fault surfaces: finished work is durable.
         if (invoked.ok) {
@@ -302,6 +304,9 @@ export async function runWorkflow(request: WorkflowRequest): Promise<Result<Conc
           if (!retained.ok) return retained;
         } else opened = false;
         if (observationError) throw observationError;
+        // Only here is a session marked ended: cadence observations run while its reply settles and must not publish the end first.
+        // A provider's turn-end event is observed like any other and ends nothing.
+        current.activity={...current.activity,state:'ended'};
         await observe();
       } finally { active.delete(current); }
       if (!invoked.ok) return invoked;
@@ -310,7 +315,7 @@ export async function runWorkflow(request: WorkflowRequest): Promise<Result<Conc
       if (!receipt && settled.ok) return { ok:false, kind:'unknown', detail:'Settlement receipt unavailable' };
       if (projection.conclusion && nextLifecycle(projection.status, 'run') === null) return finish(projection.conclusion);
       const effective = receipt ?? invoked.value;
-      const stop = attemptStop(projection, effective, stage.purpose, settled);
+      const stop = attemptStop(projection, effective, settled);
       return stop ? finish(await attemptConclusion(stop, effective)) : { ok: true, value: null };
     };
 

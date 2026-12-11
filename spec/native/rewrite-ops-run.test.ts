@@ -36,9 +36,11 @@ it('commits the real cancel fence before the manager stop and reuses one operati
 });
 
 it('once-only guide binds the parked attempt and preserves exact evidence', async () => {
-  const { ports } = workflowFixture(f), native = ports.attempt;
-  ports.attempt = async (request) => ({ ok: true, value: { ...get(await native(request)), ending: 'quota', answer: undefined,
-   answerRef: undefined } });
+  await f.close();
+  f = await stateFixture({ commands: [{ id: 'Check', argv: ['fixture'], env: {}, inputs: [], required: true }] });
+  await f.admit();
+  const { ports } = workflowFixture(f), command = ports.command;
+  ports.command = async (request) => ({ ok: true, value: { ...get(await command(request)), execution: { state: 'complete', exit: 1 } } });
   await runWorkflow({ writer: f.execution, scope: f.scope, ports, abort: new AbortController().signal });
   const p = await f.projection();
   expect(p.currentStage).toBeNull();

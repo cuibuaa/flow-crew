@@ -326,7 +326,7 @@ function details(s: RunStatusFile, now: number): string {
     return `<tr class="s-${stageTone(st)}" ${tip(`${st.id} · ${st.role}`,false)}><td class="nm"><span class="in"><span class="node${st.purpose === 'gate' ? ' sq' : ''}">${icon(stageTone(st))}</span><span><b>${escape(stageName(st))}</b><small>${escape(purpose.get(st.purpose) ?? st.purpose)}</small></span></span></td><td><span class="tally" aria-label="${st.attempts} ${st.attempts === 1 ? 'attempt' : 'attempts'}">${tries}</span></td><td>${time}</td><td class="res">${escape(activityWords(s,st.id,now) || st.summary || (st.state === 'pending' ? 'Not started.' : ''))}</td></tr>`;
   }).join('');
   const why = (s.stopReason ? `<li>${icon('hand')}<span>${escape(checkFailed(s) ? 'The check failed.' : reasons.get(s.stopReason) ?? s.stopReason)}</span></li>` : '')
-    + (s.delivery ? `<li>${icon('shield')}<span>Delivery: ${escape(s.delivery)}</span></li>` : '');
+    + (s.delivery ? `<li>${icon('shield')}<span>Delivery: check ${escape(s.delivery.check)}, review ${escape(s.delivery.review)}</span></li>` : '');
   const message = [s.preparationReason,s.attention?.detail].map(detail => detail ? `<li>${icon('hand')}<span>${escape(detail)}</span></li>` : '').join('');
   const checkpoints = s.checkpoints ? `<li>${icon('shield')}<span>${s.checkpoints.count ? `Work is safe: ${s.checkpoints.count} checkpoint${s.checkpoints.count === 1 ? '' : 's'} saved${s.checkpoints.latestAt ? `, the latest at ${hm(s.checkpoints.latestAt)}` : ''}` : 'No checkpoint saved yet'}.</span></li>` : '';
   const u = s.usage;

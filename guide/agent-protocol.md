@@ -33,10 +33,11 @@ The generated schema is authoritative. Answers carry `kind` and `answer`:
 
 No answer passes or fails anything. A work `status` is a report; the [check](brief-contract.md#rounds-and-delivery)
 runs whatever it says. `result` is the author's claim. The one thing an answer selects is a further round: a claimed
-result declared with `continue: true` after a passing check, or a review finding that can be reproduced.
+result declared with `continue: true` after a passing check in a brief with `runDurationMs`, or a review finding that
+can be reproduced.
 
-An author session that ends without a valid answer, or is stopped at the run limit, still has its tree checked. A review
-that ends that way leaves the delivery flagged `review_findings`.
+An author session that ends without a valid answer, because the provider failed or the run limit stopped it, still has
+its tree checked. A review that ends that way is recorded as `delivery.review: unavailable`.
 
 **What can refuse an answer.** Receiving checks what the engine acts on: a work answer's `status` and `result`, and that
 a review's `findings` is a list of objects. Unknown fields on the answer are refused too. Everything else is only

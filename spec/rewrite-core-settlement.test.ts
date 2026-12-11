@@ -55,31 +55,24 @@ it('leaves the author stage running until the check, which is the next step and 
   expect(get(decideNext(result.projection, null))).toMatchObject({ kind: 'check', receipt: { address } });
   expect(await settle(await f.projection(), receipt, f.execution, f.scope)).toMatchObject({ ok: false, kind: 'conflict' });
   const { ports, seen } = workflowFixture(f);
-  expect(get(await run(ports))).toMatchObject({ status: 'complete', delivery: 'passed' });
+  expect(get(await run(ports))).toMatchObject({ status: 'complete', delivery: { check: 'passed', review: 'none' } });
   expect(seen).toEqual([]);
   expect((await f.projection()).stageStates.find(state => state.stage === 'work')).toMatchObject({ state: 'settled' });
 });
 
-it.each(['provider_unknown','closure_unknown'] as const)('explicit continuation consumes %s while its raw answer stays history', async ending => {
+it('goes on to the check and review after an author the provider failed, keeping what it received as history', async () => {
   await resetFixture({ review: true });
   const {ports,seen}=workflowFixture(f),native=ports.attempt;
-  let first=true;
   ports.attempt=async request=>{
     const result=get(await native(request));
-    if(!first)return {ok:true,value:result};
-    first=false;
-    return {ok:true,value:{...result,ending}};
+    return {ok:true,value:request.stage.purpose === 'work' ? {...result,ending:'provider_unknown'} : result};
   };
-  expect(get(await run(ports))).toMatchObject({status:'parked',reason:'recovery_unknown'});
-  const before=await f.projection(),old=before.attempts[0];
-  expect(before.checkpoints).toHaveLength(1);
-  expect(before.stageStates.find(s=>s.stage==='work')?.state).toBe('pending');
-  await f.append(f.control,[{type:'control_intent',intent:{id:'Continue',kind:'resume',run:'Run',unit:f.launch.unit,expectedCursor:before.cursor}}]);
   expect(get(await run(ports))).toMatchObject({status:'complete'});
   const after=await f.projection();
-  expect(after.attempts[0]).toEqual(old);
-  expect(after.received[0].ending).toBe(ending);
-  expect(seen.map(request=>request.stage.id)).toEqual(['work','work','gate']);
+  expect(after.received[0].ending).toBe('provider_unknown');
+  expect(after.attempts[0].ending).toBe('provider_unknown');
+  expect(after.stageStates.find(s=>s.stage==='work')?.state).toBe('settled');
+  expect(seen.map(request=>request.stage.id)).toEqual(['work','gate']);
 });
 
 it('keeps a review whose finding details are malformed readable and flags the delivery', async () => {
@@ -94,7 +87,7 @@ it('keeps a review whose finding details are malformed readable and flags the de
     return {ok:true,value:{...receipt,answer:get(answerSchema(request.context).parse(JSON.parse(sent))),
       answerRef:get(await putEvidence(f.journal,Buffer.from(sent)))}};
   };
-  expect(get(await run(ports))).toMatchObject({status:'complete',reason:'completed',delivery:'review_findings'});
+  expect(get(await run(ports))).toMatchObject({status:'complete',reason:'completed',delivery:{check:'none',review:'findings'}});
   expect(seen.map(request=>request.stage.id)).toEqual(['work','gate']);
   // The stored-answer reader must admit what the receiving grammar admitted.
   expect((await f.projection()).attempts.at(-1)).toMatchObject({ending:'delivered',answer:{kind:'review',
@@ -105,7 +98,7 @@ it('runs the required commands only; an optional command stays declared and unru
   const commands = ['Verify','Optional'].map(id => ({id,argv:['inert'],env:{},inputs:[],required:id === 'Verify'}));
   await resetFixture({commands});
   const {ports,seen} = workflowFixture(f);
-  expect(get(await run(ports))).toMatchObject({status:'complete',delivery:'passed'});
+  expect(get(await run(ports))).toMatchObject({status:'complete',delivery:{check:'passed',review:'none'}});
   expect(seen[0].brief.declaration.commands.map(command=>[command.id,command.required])).toEqual([['Verify',true],['Optional',false]]);
   expect((await f.projection()).commands.map(receipt=>receipt.command)).toEqual(['Verify']);
 });

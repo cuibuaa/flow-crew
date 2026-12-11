@@ -60,4 +60,4 @@ valid), `cheaper` (the evaluator reports `improved=true`) and `report` (the repo
 The operator expects some saving to be possible, but that is an expectation, not a fact.
 Report what the evaluator measures. If no valid candidate is cheaper, say so and choose
 `no_improvement`: `cheaper` then fails, the run parks with that output, and landing it
-delivers the report flagged `check_not_passed`.
+delivers the report with `delivery.check: not_passed`.

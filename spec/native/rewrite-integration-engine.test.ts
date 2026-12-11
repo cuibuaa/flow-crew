@@ -46,7 +46,7 @@ it('checks again the tree the round after a review failure leaves, with fresh co
   };
   try {
     expect(get(await runWorkflow({ writer: f.execution, scope: f.scope, ports, abort: new AbortController().signal })))
-      .toMatchObject({ status: 'complete', delivery: 'passed' });
+      .toMatchObject({ status: 'complete', delivery: { check: 'passed', review: 'findings' } });
     const p = await f.projection();
     expect(seen.map(r => r.stage.id)).toEqual(['work', 'gate', 'work']);
     expect(p.rounds?.map(round => round.check)).toEqual(['passed', 'passed']);

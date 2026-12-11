@@ -27,18 +27,16 @@ consumes settled facts without revalidating them against a newer grammar. See [u
 
 ### Why the check alone decides
 
-Measurements made while designing this loop:
+These choices came out of small trials made while designing the loop, with one model family:
 
-- On 11 AlgoTune optimisation tasks, one extra fresh Codex session beat a single bare Codex session on all 11. The
-  unreleased scored loop trailed that by about 0.19 in log-speedup: it spent time measuring and reviewing, and selection
-  by score picked the wrong candidate.
-- Resuming the first session instead of starting a fresh one gained nothing and used 2.3 times the input tokens.
-- On 40 SWE-bench Verified patches, neither a read-only model review (it rejected 1 of 17 wrong patches) nor a
-  test-writing review (it rejected 16 of 17 wrong and 22 of 23 right ones) separated right from wrong. Review plus
-  repair ended with 22 of 40 correct, the same as the same extra time without review, at 2.3 times the tokens.
+- A further fresh author session helped more than a loop that spent its time measuring scores and reviewing, and that
+  could select the wrong candidate by score.
+- Resuming the first session instead of starting a fresh one cost more and gained nothing.
+- Neither a read-only model review nor a test-writing one reliably told correct patches from wrong ones, and review
+  followed by repair did no better than giving the same time to the work without review.
 
-They are small samples of two benchmarks with one model family, not a general guarantee. They are why each round is a
-fresh session, no model takes part in pass or fail, scores are not compared, and review is off unless a brief asks.
+They are not a general guarantee. They are why each round is a fresh session, no model takes part in pass or fail,
+scores are not compared, and review is off unless a brief asks.
 
 Provider adapters decode their native stdout incrementally. One decoder supplies live
 activity, the final answer and usage; provisional tool, message and turn events do not bypass

@@ -7,6 +7,7 @@ import { join } from 'node:path';
 import { describe, expect, it, vi } from 'vitest';
 
 import { runWorkflow } from '../../dist-rewrite/core/loop.js';
+import * as settlement from '../../dist-rewrite/core/settlement.js';
 import { answerSchema, type ReviewFinding, type StageAnswer } from '../../dist-rewrite/contract/answers.js';
 import type { Brief } from '../../dist-rewrite/contract/brief.js';
 import type { AttemptReceipt, AttemptRequest } from '../../dist-rewrite/contract/runtime.js';
@@ -27,16 +28,18 @@ const lint = { id: 'Lint', argv: ['lint'], env: {}, inputs: [], required: true }
 const results = [{ id: 'better', text: 'Improve further.', continue: true }, { id: 'done', text: 'Nothing left to improve.' }];
 
 /** One scripted author session: the bytes it leaves in the delivery file, the run time it uses, and how it ends. */
-interface Turn { readonly write: string; readonly ms?: number; readonly result?: string; readonly ending?: AttemptReceipt['ending'] }
+interface Turn { readonly write: string; readonly ms?: number; readonly result?: string; readonly ending?: AttemptReceipt['ending']; readonly thaws?: true }
 interface Script {
   readonly turns: readonly Turn[];
   /** Which command exits 1 on which tree. */
   readonly fails?: (tree: string, command: string) => boolean;
+  /** Every command also writes the frozen input. */
+  readonly thaws?: true;
   readonly review?: { readonly findings?: readonly ReviewFinding[]; readonly ending?: AttemptReceipt['ending']; readonly ms?: number };
 }
 
 /** The real loop, journal, content capture and input composition; the provider, the commands and the clock are scripted. */
-async function rounds(patch: Partial<Brief>, { turns, fails = () => false, review }: Script) {
+async function rounds(patch: Partial<Brief>, { turns, fails = () => false, thaws, review }: Script) {
   await resetFixture({ outputs: [{ path: 'delivery', kind: 'file', existing: 'replace' }], ...patch });
   await mkdir(join(f.configRoot, 'template'));
   for (const purpose of ['work', 'gate']) await writeFile(join(f.configRoot, 'template', `${purpose}.md`),
@@ -53,6 +56,7 @@ async function rounds(patch: Partial<Brief>, { turns, fails = () => false, revie
   ports.command = async request => {
     const seen = await tree(), exit = fails(seen, request.command.id) ? 1 : 0;
     events.push(`${request.command.id} ${seen} exit ${exit}`);
+    if (thaws) await writeFile(join(f.project, 'frozen'), 'changed by a command');
     const stdout = get(await putEvidence(f.journal, Buffer.from(`${request.command.id} saw ${seen}\n`)));
     const stderr = get(await putEvidence(f.journal, Buffer.alloc(0)));
     const receipt = { command: request.command.id, key: request.key, execution: { state: 'complete' as const, exit }, stdout, stderr,
@@ -70,6 +74,7 @@ async function rounds(patch: Partial<Brief>, { turns, fails = () => false, revie
       const turn = turns[authors++];
       if (!turn) throw new Error('Unexpected additional author round');
       await writeFile(join(f.project, 'delivery'), turn.write);
+      if (turn.thaws) await writeFile(join(f.project, 'frozen'), 'changed by the author');
       events.push(`author ${turn.write}`);
       clock += turn.ms ?? 1;
       ending = turn.ending ?? 'delivered';
@@ -125,18 +130,18 @@ it('runs every required command after every author round and passes only when ea
   expect(await run.run()).toMatchObject({ status: 'complete', reason: 'completed' });
   expect(run.events).toEqual(['author one', 'Verify one exit 0', 'Lint one exit 1', 'author two', 'Verify two exit 0', 'Lint two exit 0']);
   expect((await f.projection()).rounds?.map(round => round.check)).toEqual(['failed', 'passed']);
-  expect(await run.status()).toMatchObject({ status: 'complete', delivery: 'passed' });
+  expect(await run.status()).toMatchObject({ status: 'complete', delivery: { check: 'passed', review: 'none' } });
 });
 
-it('with runDurationMs, checks the tree of a session the run limit stopped and then delivers the current tree as check_not_passed', async () => {
+it('with runDurationMs, checks the tree of a session the run limit stopped and then delivers the current tree as not passed', async () => {
   const run = await rounds({ runDurationMs: 100, commands: [verify] },
     { turns: [{ write: 'one', ms: 60 }, { write: 'two', ms: 40, ending: 'time_box' }], fails: () => true });
   const outcome = await run.run();
-  expect(outcome).toMatchObject({ status: 'incomplete', reason: 'command_nonzero', delivery: 'check_not_passed' });
+  expect(outcome).toMatchObject({ status: 'incomplete', reason: 'command_nonzero', delivery: { check: 'not_passed', review: 'none' } });
   expect(outcome.detail).toContain('Run time limit reached. No round passed the check. Delivery is the current tree.\nVerify: exit 1\nVerify saw two');
   expect(run.events).toEqual(['author one', 'Verify one exit 1', 'author two', 'Verify two exit 1']);
   expect(await run.tree()).toBe('two');
-  expect(await run.status()).toMatchObject({ status: 'incomplete', delivery: 'check_not_passed' });
+  expect(await run.status()).toMatchObject({ status: 'incomplete', delivery: { check: 'not_passed', review: 'none' } });
 });
 
 it('without runDurationMs, parks on a failed check with its output; a resume runs another round from that tree', async () => {
@@ -149,7 +154,7 @@ it('without runDurationMs, parks on a failed check with its output; a resume run
   const p = await f.projection();
   await f.append(f.control, [{ type: 'control_intent', intent: { id: 'Resume', kind: 'resume', run: 'Run', unit: f.launch.unit,
     expectedCursor: p.cursor } }]);
-  expect(await run.run()).toMatchObject({ status: 'complete', delivery: 'passed' });
+  expect(await run.run()).toMatchObject({ status: 'complete', delivery: { check: 'passed' } });
   expect(run.events.slice(2)).toEqual(['author two', 'Verify two exit 0']);
   expect(run.sent[1].found).toBe('one');
   expect(run.sent[1].message).toBe(authorMessage(run.sent[1].workspace, { failure: failedCheck(run.sent[1].workspace) }));
@@ -164,27 +169,29 @@ async function landed() {
   return { report, delivered: await readFile(join(report.delivery!, 'project', 'delivery'), 'utf8') };
 }
 
-it('lands a run parked on a failed check: the current tree, flagged check_not_passed', async () => {
+it('lands a run parked on a failed check: the current tree, flagged as not passed', async () => {
   const run = await rounds({ commands: [verify] }, { turns: [{ write: 'unfinished work' }], fails: () => true });
   expect(await run.run()).toMatchObject({ status: 'parked' });
   const { report, delivered } = await landed();
-  expect(report).toMatchObject({ state: 'reclaimed', verification: 'check_not_passed' });
+  expect(report).toMatchObject({ state: 'reclaimed', verification: { check: 'not_passed', review: 'none' } });
   expect(delivered).toBe('unfinished work');
 });
 
-it('with no required command, delivers when the author stops, flagged unverified', async () => {
+it('with no required command, delivers when the author stops, with no check to report', async () => {
   const run = await rounds({ runDurationMs: 100_000 }, { turns: [{ write: 'one' }] });
-  expect(await run.run()).toMatchObject({ status: 'complete', delivery: 'unverified' });
+  expect(await run.run()).toMatchObject({ status: 'complete', delivery: { check: 'none', review: 'none' } });
   expect(run.events).toEqual(['author one']);
-  expect(await run.status()).toMatchObject({ delivery: 'unverified' });
+  expect(await run.status()).toMatchObject({ delivery: { check: 'none', review: 'none' } });
 });
 
 const finding = { reason: 'Empty input crashes.', command: 'sh probe.sh', output: 'TypeError: empty' };
+const concern = { reason: 'A style concern.', command: '', output: '' };
 
 it('reviews a passing tree once; a reproducible failure becomes the next round\'s input, then only the check runs', async () => {
   const run = await rounds({ runDurationMs: 100_000, commands: [verify], review: true },
-    { turns: [{ write: 'one' }, { write: 'two' }], review: { findings: [finding, { reason: 'A style concern.', command: '', output: '' }] } });
-  expect(await run.run()).toMatchObject({ status: 'complete', delivery: 'passed' });
+    { turns: [{ write: 'one' }, { write: 'two' }], review: { findings: [finding, concern] } });
+  // The check and the review are separate facts: the repaired tree passed, and the review had findings that nothing re-checked.
+  expect(await run.run()).toMatchObject({ status: 'complete', delivery: { check: 'passed', review: 'findings' } });
   expect(run.events).toEqual(['author one', 'Verify one exit 0', 'review one', 'author two', 'Verify two exit 0']);
   const next = run.sent[2];
   expect(next.message).toBe(authorMessage(next.workspace, { remaining: 100_000 - 2, failure: '## The review reported a reproducible failure\n\n'
@@ -195,23 +202,83 @@ it('reviews a passing tree once; a reproducible failure becomes the next round\'
     'Review finding (reported on an earlier tree; not re-checked): A style concern.']);
 });
 
+it('reviews a brief with no required command once; a reproducible failure still starts one more round', async () => {
+  const run = await rounds({ review: true }, { turns: [{ write: 'one' }, { write: 'two' }], review: { findings: [finding] } });
+  expect(await run.run()).toMatchObject({ status: 'complete', delivery: { check: 'none', review: 'findings' } });
+  expect(run.events).toEqual(['author one', 'review one', 'author two']);
+  // Nothing was checked, so the next author is not told that a check passed.
+  expect(run.sent[2].message).toContain('## The review reported a reproducible failure\n\nA reviewer reported this.\n\nEmpty input crashes.');
+  expect(await run.tree()).toBe('two');
+});
+
 it.each([
-  ['a reproducible failure with no time left', { findings: [finding], ms: 100_000 }, 'Review finding: Empty input crashes. Command: sh probe.sh Output: TypeError: empty'],
-  ['only a concern it could not reproduce', { findings: [{ reason: 'A style concern.', command: '', output: '' }] }, 'Review finding: A style concern.'],
-  ['no answer before the run limit', { ending: 'time_box' as const, ms: 100_000 }, 'The brief asks for a review; it ended without a usable answer (time_box).'],
-  ['an answer that is not one', { ending: 'invalid_answer' as const }, 'The brief asks for a review; it ended without a usable answer (invalid_answer).'],
-])('delivers the passing tree flagged review_findings when the review ends with %s', async (_name, review, note) => {
-  const run = await rounds({ runDurationMs: 100_000, commands: [verify], review: true }, { turns: [{ write: 'one' }], review });
-  expect(await run.run()).toMatchObject({ status: 'complete', reason: 'completed', delivery: 'review_findings' });
-  expect(run.events).toEqual(['author one', 'Verify one exit 0', 'review one']);
-  expect(await run.tree()).toBe('one');
-  expect(await run.status()).toMatchObject({ status: 'complete', delivery: 'review_findings', advisoryFindings: [{ text: note }] });
+  ['clean', 'no finding', { findings: [] }, []],
+  ['findings', 'a reproducible failure and no time left', { findings: [finding], ms: 100_000 },
+    ['Review finding: Empty input crashes. Command: sh probe.sh Output: TypeError: empty']],
+  ['findings', 'only a concern it could not reproduce', { findings: [concern] }, ['Review finding: A style concern.']],
+  ['unavailable', 'no answer before the run limit', { ending: 'time_box' as const, ms: 100_000 },
+    ['The brief asks for a review; it ended without a usable answer (time_box).']],
+  ['unavailable', 'an answer that is not one', { ending: 'invalid_answer' as const },
+    ['The brief asks for a review; it ended without a usable answer (invalid_answer).']],
+] as const)('delivers the passing tree with delivery.review %s when the review ends with %s', async (label, _name, review, notes) => {
+  for (const commands of [[verify], []]) {
+    const run = await rounds({ runDurationMs: 100_000, commands, review: true }, { turns: [{ write: 'one' }], review });
+    const delivery = { check: commands.length ? 'passed' : 'none', review: label };
+    expect(await run.run()).toMatchObject({ status: 'complete', reason: 'completed', delivery });
+    expect(run.events).toEqual(['author one', ...(commands.length ? ['Verify one exit 0'] : []), 'review one']);
+    expect(await run.tree()).toBe('one');
+    const status = await run.status();
+    expect(status).toMatchObject({ status: 'complete', delivery });
+    expect(status.advisoryFindings?.map(item => item.text) ?? []).toEqual(notes);
+  }
+});
+
+it('reports a declared review that never got to run as unavailable', async () => {
+  const run = await rounds({ runDurationMs: 100, commands: [verify], review: true }, { turns: [{ write: 'one', ms: 100 }] });
+  expect(await run.run()).toMatchObject({ status: 'complete', delivery: { check: 'passed', review: 'unavailable' } });
+  expect(run.events).toEqual(['author one', 'Verify one exit 0']);
 });
 
 it('runs no review unless the brief declares one', async () => {
   const run = await rounds({ commands: [verify] }, { turns: [{ write: 'one' }] });
-  expect(await run.run()).toMatchObject({ status: 'complete', delivery: 'passed' });
+  expect(await run.run()).toMatchObject({ status: 'complete', delivery: { check: 'passed', review: 'none' } });
   expect(run.events).toEqual(['author one', 'Verify one exit 0']);
+});
+
+it.each([['runDurationMs', 100_000], ['no runDurationMs', undefined]] as const)(
+  'checks the tree of an author session that ended without a final answer like any other round, with %s', async (_name, runDurationMs) => {
+  const run = await rounds({ ...(runDurationMs ? { runDurationMs } : {}), commands: [verify], results },
+    { turns: [{ write: 'one', ending: 'provider_unknown' }, { write: 'two', ending: 'provider_unknown' }], fails: tree => tree === 'one' });
+  if (!runDurationMs) {
+    expect(await run.run()).toMatchObject({ status: 'parked', reason: 'attempt_failed' });
+    expect(run.events).toEqual(['author one', 'Verify one exit 1']);
+    return;
+  }
+  // No answer means no author claim; the check alone decides.
+  expect(await run.run()).toMatchObject({ status: 'complete', delivery: { check: 'passed' } });
+  expect(run.events).toEqual(['author one', 'Verify one exit 1', 'author two', 'Verify two exit 0']);
+  expect(await run.status()).not.toHaveProperty('authorResult');
+});
+
+const frozen = { inputs: [{ id: 'Frozen', path: 'frozen', kind: 'file' as const, frozen: true }], commands: [verify] };
+
+it.each(['the author', 'a required command'] as const)(
+  'passes the check on the restored tree when %s changed a frozen input and every required command exits 0', async who => {
+  const run = await rounds(frozen, who === 'the author' ? { turns: [{ write: 'one', thaws: true }] }
+    : { turns: [{ write: 'one' }], thaws: true });
+  expect(await run.run()).toMatchObject({ status: 'complete', delivery: { check: 'passed' } });
+  expect((await f.projection()).rounds?.map(round => round.check)).toEqual(['passed']);
+  await expect(access(join(f.project, 'frozen'))).rejects.toMatchObject({ code: 'ENOENT' });
+  expect(await run.tree()).toBe('one');
+});
+
+it('without runDurationMs, a pass delivers even when the author claims a continue result', async () => {
+  const run = await rounds({ commands: [verify], results }, { turns: [{ write: 'one', result: 'better' }] });
+  expect(await run.run()).toMatchObject({ status: 'complete', delivery: { check: 'passed' } });
+  expect(run.events).toEqual(['author one', 'Verify one exit 0']);
+  // The author is not offered a further round that would not happen.
+  expect(run.sent[0].message).toContain('## Results\n\n- better: Improve further.\n- done: Nothing left to improve.');
+  expect(await run.status()).toMatchObject({ authorResult: 'better' });
 });
 
 it('keeps improving after a pass while time remains and delivers the last tree that passed, not the later failing one', async () => {
@@ -219,10 +286,12 @@ it('keeps improving after a pass while time remains and delivers the last tree t
     { turns: [{ write: 'one', ms: 30, result: 'better' }, { write: 'two', ms: 30, result: 'better' }, { write: 'broken', ms: 40, result: 'better' }],
       fails: tree => tree === 'broken' });
   const outcome = await run.run();
-  expect(outcome).toMatchObject({ status: 'complete', delivery: 'passed', detail: 'Run time limit reached. Delivery is the tree of round 2, which passed the check.' });
+  expect(outcome).toMatchObject({ status: 'complete', delivery: { check: 'passed' }, detail: 'Run time limit reached. Delivery is the tree of round 2, which passed the check.' });
   expect(run.events).toEqual(['author one', 'Verify one exit 0', 'author two', 'Verify two exit 0', 'author broken', 'Verify broken exit 1']);
-  // A passing round hands the next author no history at all.
-  expect(run.sent[1].message).not.toMatch(/previous check|review/i);
+  // A passing round hands the next author no history at all: every session is an author's and holds no section about a round before it.
+  expect(run.sent.map(item => item.request.stage.purpose)).toEqual(['work', 'work', 'work']);
+  expect(run.sent[1].message.match(/^## .*$/gm)).toEqual(['## Criteria', '## Results', '## Declared outputs', '## Declared commands',
+    '## Remaining time', '## Working copy']);
   expect(await run.tree()).toBe('two');
   const { delivered } = await landed();
   expect(delivered).toBe('two');
@@ -231,9 +300,9 @@ it('keeps improving after a pass while time remains and delivers the last tree t
 it('stops keeping on as soon as the author claims a result without continue, and reports that label as the author\'s claim', async () => {
   const run = await rounds({ runDurationMs: 100_000, commands: [verify], results },
     { turns: [{ write: 'one', result: 'better' }, { write: 'two', result: 'done' }] });
-  expect(await run.run()).toMatchObject({ status: 'complete', delivery: 'passed' });
+  expect(await run.run()).toMatchObject({ status: 'complete', delivery: { check: 'passed' } });
   expect(run.events.filter(event => event.startsWith('author'))).toEqual(['author one', 'author two']);
-  expect(await run.status()).toMatchObject({ delivery: 'passed', authorResult: 'done' });
+  expect(await run.status()).toMatchObject({ delivery: { check: 'passed' }, authorResult: 'done' });
 });
 
 /** A returned reply is settled before any observation fault surfaces; a throwing port is rethrown unchanged with no end-of-activity
@@ -243,14 +312,21 @@ const fault = (name: string) => new Error(`Synthetic ${name}: 中文 / exact\nse
 /** One author session on the work stage, with hooks into the observation port and the attempt port. */
 function dispatch() {
   const {ports} = workflowFixture(f), native = ports.attempt, publish = ports.publishStatus;
-  const events: string[] = [], ended: string[] = [];
+  const events: string[] = [], ended: string[] = [], awaiting: (() => void)[] = [];
   let calls = 0, onObserve: (state: string) => void = () => undefined;
-  ports.publishStatus = async (...args) => { events.push('publish'); return publish(...args); };
+  ports.publishStatus = async (...args) => {
+    events.push('publish');
+    const status = await publish(...args);
+    for (const published of awaiting.splice(0)) published();
+    return status;
+  };
   ports.recordActivity = activity => {
     onObserve(activity.state);
     if (activity.state === 'ended') { events.push('ended'); ended.push(activity.stage); }
   };
   return {ports, events, ended, native, calls: () => calls,
+    /** Resolves when the next publication has finished. */
+    published: () => new Promise<void>(resolve => { awaiting.push(resolve); }),
     /** `member` replaces the author port. */
     member: (member: typeof native) => {
       ports.attempt = async request => {
@@ -264,7 +340,8 @@ function dispatch() {
     run: () => runWorkflow({writer:f.execution,scope:f.scope,ports,abort:new AbortController().signal}) };
 }
 
-/** Takes over the engine's 5 s observation cadence: `fire` runs one tick now and returns when its outcome is pending. */
+/** Takes over the engine's 5 s observation cadence: `fire` runs one tick now and returns when its observation is over. A tick that
+ * observes ends with a publication (`published`); a tick whose observation throws has only microtasks left to run. */
 function manualTimer() {
   const real = globalThis.setInterval;
   let tick: (() => void) | undefined;
@@ -273,8 +350,42 @@ function manualTimer() {
     tick = handler;
     return real(() => undefined, 2 ** 30);
   }) as typeof setInterval);
-  return {restore: () => spy.mockRestore(), fire: async () => { tick!(); await new Promise(resolve => setTimeout(resolve, 20)); }};
+  return {restore: () => spy.mockRestore(), fire: async (published?: () => Promise<void>) => {
+    const done = published?.();
+    tick!();
+    await done;
+    await new Promise(resolve => setImmediate(resolve));
+  }};
 }
+
+/** The turn-end event a provider sends before its invocation returns. */
+const turnEnd = (request: AttemptRequest) => request.live!.onActivity!({kind:'turn-end', at:new Date().toISOString(), summary:'Turn ended'});
+
+/** A manual cadence that also ticks as the returned reply starts to settle; every tick is counted only if it observed the session. */
+function tickAtSettlement(d: ReturnType<typeof dispatch>) {
+  const timer = manualTimer(), settle = settlement.settle;
+  let observations = 0;
+  d.observing(() => { observations++; });
+  const tick = async () => { const before = observations; await timer.fire(d.published); expect(observations).toBeGreaterThan(before); };
+  vi.spyOn(settlement, 'settle').mockImplementation(async (...args) => {
+    await tick();
+    const settled = await settle(...args);
+    d.events.push('settled');
+    return settled;
+  });
+  return {tick, restore: timer.restore};
+}
+
+it('records the end of activity once when the provider reports its turn end and the cadence observes before its reply is settled', async () => {
+  await resetFixture();
+  const d = dispatch(), cadence = tickAtSettlement(d);
+  d.member(async request => { turnEnd(request); await cadence.tick(); return d.native(request); });
+  try { get(await d.run()); } finally { cadence.restore(); }
+  expect(d.ended).toEqual(['work']);
+  const before = d.events.slice(0, d.events.indexOf('ended'));
+  expect(before).toContain('return');
+  expect(before).toContain('settled');
+});
 
 it('records the end of activity once, after the session returned and its reply is settled', async () => {
   await resetFixture();
@@ -296,10 +407,10 @@ it('settles the reply before an end-of-activity observation fault surfaces', asy
 
 it('reports a throwing port unchanged without an end observation', async () => {
   await resetFixture();
-  const d = dispatch(), error = fault('port fault');
-  d.member(async () => { throw error; });
-  d.observing(state => { if (state === 'ended') throw fault('end observer fault'); });
-  expect(await d.run()).toEqual({ok:false,kind:'unknown',detail:error.message});
+  const d = dispatch(), cadence = tickAtSettlement(d), error = fault('port fault');
+  // Even a session that throws has reported its turn end, and the cadence observes after it.
+  d.member(async request => { turnEnd(request); await cadence.tick(); throw error; });
+  try { expect(await d.run()).toEqual({ok:false,kind:'unknown',detail:error.message}); } finally { cadence.restore(); }
   expect(d.calls()).toBe(1);
   expect(d.ended).toEqual([]);
   expect((await f.projection()).attempts).toHaveLength(0);

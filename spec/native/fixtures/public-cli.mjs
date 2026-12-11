@@ -535,7 +535,10 @@ assert.equal(git('-C',${JSON.stringify(other)},'rev-parse','HEAD'),${JSON.string
       } else {
         before = await settled();
         assert.equal(before.status,'parked');
-        assert.equal(before.conclusion?.reason,'recovery_unknown');
+        // The provider failed the first author; its untouched tree was checked, and with no run time the failed check parks.
+        assert.equal(before.conclusion?.reason,'attempt_failed');
+        assert.deepEqual(before.attempts.map(/** @param {any} attempt */ attempt=>attempt.ending),['provider_unknown']);
+        assert.deepEqual(before.rounds?.map(/** @param {any} round */ round=>round.check),['failed']);
         await until(async()=>await nativeIdentity.observeController(activationOwner)==='inactive','matrix parked controller exits');
         before=await projection(); // Claim-release attention is committed while the controller closes.
         assert.equal((await invoke(['status',run])).json().status,'parked');
@@ -677,7 +680,7 @@ assert.equal(git('-C',${JSON.stringify(other)},'rev-parse','HEAD'),${JSON.string
       await invoke(['resume', run]);
       const resumed=await settled();
       assert.equal(resumed.status,'complete',JSON.stringify(resumed.conclusion));
-      assert.equal(resumed.conclusion?.delivery,'passed');
+      assert.deepEqual(resumed.conclusion?.delivery,{check:'passed',review:resumed.attempts.some(attempt=>attempt.address.stage==='gate')?'clean':'none'});
       assert.deepEqual(resumed.rounds?.map(round=>round.check),['failed','passed']);
       assert.equal(resumed.attempts.filter(attempt=>attempt.address.stage==='work' && attempt.ending==='delivered').length,1,'resume runs another author round');
       assert(resumed.attempts.some(attempt=>attempt.address.stage==='gate' && attempt.ending==='delivered'),'the passing tree is reviewed');
@@ -772,7 +775,7 @@ assert.equal(git('-C',${JSON.stringify(other)},'rev-parse','HEAD'),${JSON.string
         await until(async()=>await host.probeOwner(activationOwner)==='dead','parked controller exits before landing');
         const landed = (await invoke(['land', run])).json();
         assert.equal(landed.state, 'reclaimed');
-        assert.equal(landed.verification, 'check_not_passed');
+        assert.equal(landed.verification?.check, 'not_passed');
         assert.equal((await projection()).status, 'incomplete');
       } else {
         // Virtual time is a Node preload in this test's disposable process tree;
@@ -875,7 +878,7 @@ assert.equal(git('-C',${JSON.stringify(other)},'rev-parse','HEAD'),${JSON.string
         assert.deepEqual(p.attempts.map(/** @param {any} attempt */ attempt=>attempt.address.stage), ['fixed-graph','fixed-mixed'].includes(scenario) ? ['work','gate'] : ['work','gate','work'],
           'an author round, its check, one review, and after a reproducible failure one more round without a second review');
         assert.deepEqual(p.rounds?.map(round=>round.check), ['fixed-graph','fixed-mixed'].includes(scenario) ? ['passed'] : ['passed','passed']);
-        assert.equal(p.conclusion?.delivery, 'passed');
+        assert.equal(p.conclusion?.delivery?.check, 'passed');
         assert.equal(p.revisions.length, 1, 'no planner ever revised the graph');
         assert(p.attempts.every(/** @param {any} attempt */ attempt=>['work','review'].includes(attempt.answer?.kind ?? '')));
         const gate = p.plan.plan.stages.find(/** @param {any} stage */ stage=>stage.purpose==='gate');

@@ -9,14 +9,14 @@ export const INACTIVITY_MESSAGE = 'no observed progress for 10 min';
 export type { ActivitySample, ActivityState, ExecutionActivity, GuideDelivery, GuideStatus } from '../contract/live.js';
 import type { ActivitySample, ActivityState, ExecutionActivity } from '../contract/live.js';
 
-/** A provider message during a tool does not establish progress of that tool. */
+/** A provider message during a tool does not establish progress of that tool. A turn end is recorded like any other event:
+ * only the engine's end-of-activity observation marks an author or review ended. */
 export function authorActivity(previous: ExecutionActivity, event: ActivityEvent): ExecutionActivity {
   if (previous.state === 'ended' || event.kind === 'message') return previous;
   const {notice:_notice,...current}=previous;
   return { ...current, lastEventAt: event.kind === 'turn-end' ? previous.lastEventAt : event.at, lastTool: event.tool ?? previous.lastTool,
     summary: event.summary?.slice(0, 200) ?? previous.summary,
-    toolRunning: event.kind === 'tool-start',
-    state: event.kind === 'turn-end' ? 'ended' : 'current', observation: 'progress' };
+    toolRunning: event.kind === 'tool-start', observation: 'progress' };
 }
 export function quietObservation(activity: ExecutionActivity, at: number): ActivityState {
   const elapsed=activity.lastEventAt === null ? NaN : at-Date.parse(activity.lastEventAt);

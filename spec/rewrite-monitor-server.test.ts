@@ -325,8 +325,8 @@ describe('approved read-only dashboard', () => {
     expect(dom(runCard('Counted',counted,Date.now(),'key')).querySelectorAll('.pips')).toHaveLength(2);
   });
   it('shows the delivery label of an ended run and why a failed check parked one',async()=>{
-    const done=dom(runCard('Done',{...status('Done','complete'),delivery:'review_findings'},Date.now(),'key'));
-    expect(done.querySelector('.why')!.textContent).toContain('Delivery: review_findings');
+    const done=dom(runCard('Done',{...status('Done','complete'),delivery:{check:'passed',review:'findings'}},Date.now(),'key'));
+    expect(done.querySelector('.why')!.textContent).toContain('Delivery: check passed, review findings');
     const parked=dom(runCard('Parked',status('Parked','parked'),Date.now(),'key'));
     expect(parked.querySelector('.why')!.textContent).toContain('The check failed.');
     expect(parked.querySelector('.why')!.textContent).not.toContain('Delivery:');

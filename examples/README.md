@@ -83,10 +83,10 @@ node dist-rewrite/cli.js status <run-id>
 ```
 
 `start` prints the run id. The run works on a per-run copy, so the files under
-`examples/` stay unchanged. Expected outcomes: the positive example ends `complete` with delivery
-`passed` and the claimed result `improved` (the best valid candidate keeps only `item-a`, cost 1 against a baseline
+`examples/` stay unchanged. Expected outcomes: the positive example ends `complete` with `delivery.check:
+passed` and the claimed result `improved` (the best valid candidate keeps only `item-a`, cost 1 against a baseline
 of 7). The negative control ends `complete` with the claimed result `no_improvement`, the unchanged
-baseline of 7 and the reason in the report; its delivery is `passed`, or `review_findings` if the review reports something. After reviewing, see [preservation](../guide/operations.md#preserve-and-reclaim) for landing and applying the results, [held space](../guide/operations.md#held-space-of-ended-runs) for retention reporting, and [maintenance waits](../guide/operations.md#runtime-pin-and-restart) for refused closure. Remove the disposable directory when done.
+baseline of 7 and the reason in the report; its `delivery.check` is `passed`, and `delivery.review` is `clean`, or `findings` if the review reports something. After reviewing, see [preservation](../guide/operations.md#preserve-and-reclaim) for landing and applying the results, [held space](../guide/operations.md#held-space-of-ended-runs) for retention reporting, and [maintenance waits](../guide/operations.md#runtime-pin-and-restart) for refused closure. Remove the disposable directory when done.
 
 A spec checks every `examples/*.brief.md` against its project directory, so a brief the
 current grammar refuses fails the portable suite.

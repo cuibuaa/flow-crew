@@ -593,6 +593,8 @@ describe('commands', () => {
     [{ signal: 'SIGTERM', exit: null, durationMs: 90_000 }, 'signalled'],
     [{ terminationCause: 'duration', signal: null, exit: null, durationMs: 1 }, 'duration'],
     [{ state: 'not_started', exit: null }, 'preparation_failed'],
+    // Stopped before it started, as a check after the run limit is: the stop is the reason, not a failed preparation.
+    [{ state: 'not_started', terminationCause: 'cancelled', exit: null }, 'cancelled'],
   ] as const)('records direct unfinished/not-started facts %j', async (change, reason) => {
     processReceipt = { ...processReceipt, ...change };
     const req = await reserve();

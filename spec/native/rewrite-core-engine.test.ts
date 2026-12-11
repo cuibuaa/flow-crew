@@ -2,6 +2,7 @@ import { activityRecorder } from '../../dist-rewrite/ops/ports.js';
 import { f, answerReceipt, resetFixture, stage } from './fixtures/rewrite-core.js';
 import { expect, it, vi } from 'vitest';
 import { runWorkflow } from '../../dist-rewrite/core/loop.js';
+import * as commits from '../../dist-rewrite/core/commit.js';
 import { join } from 'node:path';
 import { endOperation, type Claim } from '../../dist-rewrite/host/process.js';
 import { appendEvents, claim, openWriter, release, putEvidence, readEvents, readAdvisoryActivity } from '../../dist-rewrite/records/state.js';
@@ -38,29 +39,28 @@ it('retains late raw answer after real cancel without releasing dependencies', a
   expect(p.stageStates.find(s => s.stage === 'work')?.state).not.toBe('settled');
   expect(p.rounds ?? []).toEqual([]);
 });
-it.each(['quota', 'closure_unknown'] as const)('parks %s with durable evidence and no redispatch', async (ending) => {
+it('parks a session whose closure is not proven, with durable evidence and no redispatch', async () => {
   const { ports, seen } = workflowFixture(f), native = ports.attempt;
-  ports.attempt = async (r) => { const receipt = get(await native(r)); return { ok: true, value: { ...receipt, ending, answer: undefined,
-   answerRef: undefined, ...(ending === 'closure_unknown' ? { closure: 'unknown' as const } : {}) } }; };
+  ports.attempt = async (r) => { const receipt = get(await native(r)); return { ok: true, value: { ...receipt, ending: 'closure_unknown',
+   closure: 'unknown', answer: undefined, answerRef: undefined } }; };
   await runWorkflow({ writer: f.execution, scope: f.scope, ports, abort: new AbortController().signal });
   const p = await f.projection();
   expect(p.status).toBe('parked');
   expect(seen).toHaveLength(1);
-  expect(p.attempts[0].ending).toBe(ending);
-  if (ending === 'closure_unknown') {
-    expect(p.conclusion?.detail).toContain('unknown: Descendant closure not proven');
-    expect(p.conclusion?.detail).toContain('diagnostic git/objects/');
-  }
+  expect(p.attempts[0].ending).toBe('closure_unknown');
+  expect(p.conclusion?.detail).toContain('unknown: Descendant closure not proven');
+  expect(p.conclusion?.detail).toContain('diagnostic git/objects/');
 });
-it('checks the tree of a session that ended without a valid answer instead of asking it again', async () => {
+it.each(['invalid_answer', 'provider_unknown'] as const)(
+  'checks the tree of a session that ended %s, without a valid answer, instead of asking it again', async ending => {
   await resetFixture({ commands: [{ id: 'Check', argv: ['fixture'], env: {}, inputs: [], required: true }] });
   const { ports, seen } = workflowFixture(f), native = ports.attempt;
   ports.attempt = async (request) => { const r = get(await native(request));
-    return { ok: true, value: { ...r, ending: 'invalid_answer', answer: undefined, answerRef: undefined } }; };
+    return { ok: true, value: { ...r, ending, answer: undefined, answerRef: undefined } }; };
   expect(get(await runWorkflow({ writer: f.execution, scope: f.scope, ports, abort: new AbortController().signal }))).toMatchObject({
-   status: 'complete', delivery: 'passed' });
+   status: 'complete', delivery: { check: 'passed', review: 'none' } });
   const p = await f.projection();
-  expect(p.attempts.map(item => item.ending)).toEqual(['invalid_answer']);
+  expect(p.attempts.map(item => item.ending)).toEqual([ending]);
   expect(seen.map(r => r.stage.id)).toEqual(['work']);
 });
 it('does not dispatch through an actual unresolved command reservation', async () => {
@@ -87,14 +87,14 @@ it('runs the required commands as the check of the author attempt', async () => 
   expect(p.plan.plan.stages.map(stage => [stage.id, stage.commands])).toEqual([['work', ['Check']]]);
   expect(seen.map(r => r.stage.purpose)).toEqual(['work']);
 });
-it.each(['provider_unknown'] as const)('a review ending %s delivers the tree flagged and reads no answer from it', async (ending) => {
+it.each(['provider_unknown'] as const)('a review ending %s delivers the tree as unavailable and reads no answer from it', async (ending) => {
   await resetFixture({ review: true });
   const { ports, seen } = workflowFixture(f), native = ports.attempt;
   ports.attempt = async (request) => { const r = get(await native(request)); if (request.stage.purpose !== 'gate')
     return { ok: true, value: r }; return { ok: true, value: { ...await answerReceipt(r, { kind: 'review', answer: {
      summary: 'Unaccepted terminal envelope', findings: [{ reason: 'Unread', command: 'probe', output: 'failed' }] } }), ending } }; };
   expect(get(await runWorkflow({ writer: f.execution, scope: f.scope, ports, abort: new AbortController().signal }))).toMatchObject({
-   status: 'complete', delivery: 'review_findings' });
+   status: 'complete', delivery: { check: 'none', review: 'unavailable' } });
   expect(seen.map(r => r.stage.purpose)).toEqual(['work', 'gate']);
 });
 
@@ -156,30 +156,29 @@ it('guidance accepted during the review forces one more author round and no seco
   expect(get(await ports.publishStatus(ports.now(),0)).guidance?.every(guide=>guide.state === 'delivered')).toBe(true);
 });
 
-it('a guide accepted through the clock port between the finish read and append continues before completion',async()=>{
-  const {ports,seen}=workflowFixture(f),publish=ports.publishStatus,clock=ports.now;
+/** Accepts one control intent between the journal read and the append of the engine transaction that concludes the run as `status`.
+ * It follows that transaction itself, so no other publication or clock reading (such as a cadence tick) can move it. */
+function acceptWhileConcluding(status:'complete'|'parked',intent:Parameters<typeof appendEvents>[2][number]) {
+  const commit=commits.commitDecision;
+  const accepted:{append?:ReturnType<typeof appendEvents>}={};
+  vi.spyOn(commits,'commitDecision').mockImplementation((writer,decide)=>commit(writer,async p=>{
+    const decision=await decide(p);
+    // appendEvents reaches its synchronous SQL transaction before returning the promise.
+    if(!accepted.append && decision.ok && decision.value.records.some(record=>record.type === 'lifecycle' && record.conclusion.status === status))
+      accepted.append=appendEvents(f.control,null,[intent]);
+    return decision;
+  }));
+  return accepted;
+}
+
+it('a guide accepted between the finish read and append continues before completion',async()=>{
+  const {ports,seen}=workflowFixture(f);
   const content=get(await putEvidence(f.journal,Buffer.from('Finish with the correction')));
-  let armed=false,acceptedPublications=0,submitted:ReturnType<typeof appendEvents>|undefined;
-  ports.publishStatus=async(...args)=>{
-    const status=await publish(...args);
-    // The second publication after the check is the loop's read before it finishes.
-    if(!submitted && (await f.projection()).rounds?.length)
-      armed=++acceptedPublications === 2;
-    return status;
-  };
-  ports.now=()=>{
-    const reading=clock();
-    if(armed && !submitted) {
-      armed=false;
-      // appendEvents reaches its synchronous SQL transaction before returning the promise.
-      submitted=appendEvents(f.control,null,[{type:'control_intent',intent:{id:'Guide',kind:'guide',run:'Run',unit:f.launch.unit,
-        expectedCursor:0,intervention:{kind:'guide',address:null,content}}}]);
-    }
-    return reading;
-  };
+  const accepted=acceptWhileConcluding('complete',{type:'control_intent',intent:{id:'Guide',kind:'guide',run:'Run',unit:f.launch.unit,
+    expectedCursor:0,intervention:{kind:'guide',address:null,content}}});
   const result=await runWorkflow({writer:f.execution,scope:f.scope,ports,abort:new AbortController().signal});
   expect(result,JSON.stringify(result)).toMatchObject({ok:true,value:{status:'complete'}});
-  expect(submitted).toBeDefined();get(await submitted!);
+  expect(accepted.append).toBeDefined();get(await accepted.append!);
   expect(seen.map(request=>request.stage.id)).toEqual(['work','work']);
   expect(seen[1].guidance?.map(guide=>guide.intent)).toEqual(['Guide']);
   const projection=await f.projection();
@@ -189,30 +188,18 @@ it('a guide accepted through the clock port between the finish read and append c
   expect(get(await ports.publishStatus(ports.now(),0)).activity?.find(activity=>activity.stage === 'work')?.source).toBe('author');
 });
 
-it('a cancel accepted through the clock port between a park read and append commits cancellation',async()=>{
-  const {ports}=workflowFixture(f),native=ports.attempt,clock=ports.now;
-  let receiptReturned=false,armed=false,submitted:ReturnType<typeof appendEvents>|undefined;
-  ports.attempt=async request=>{
-    const receipt=get(await native(request));receiptReturned=true;
-    return {ok:true,value:{...receipt,ending:'quota',answer:undefined,answerRef:undefined}};
+it('a cancel accepted between a park read and append commits cancellation',async()=>{
+  await resetFixture({ commands: [{ id: 'Check', argv: ['fixture'], env: {}, inputs: [], required: true }] });
+  const {ports}=workflowFixture(f),command=ports.command;
+  // With no run duration, a failed check parks the run.
+  ports.command=async request=>{
+    const receipt=get(await command(request));
+    return {ok:true,value:{...receipt,execution:{state:'complete',exit:1}}};
   };
-  const publish=ports.publishStatus;
-  ports.publishStatus=async(...args)=>{
-    const result=await publish(...args);
-    if(receiptReturned && (await f.projection()).attempts.length) armed=true;
-    return result;
-  };
-  ports.now=()=>{
-    const reading=clock();
-    if(armed && !submitted) {
-      armed=false;
-      submitted=appendEvents(f.control,null,[{type:'control_intent',intent:{id:'Cancel',kind:'cancel',run:'Run',unit:f.launch.unit,expectedCursor:0}}]);
-    }
-    return reading;
-  };
+  const accepted=acceptWhileConcluding('parked',{type:'control_intent',intent:{id:'Cancel',kind:'cancel',run:'Run',unit:f.launch.unit,expectedCursor:0}});
   const result=await runWorkflow({writer:f.execution,scope:f.scope,ports,abort:new AbortController().signal});
   expect(result,JSON.stringify(result)).toMatchObject({ok:true,value:{status:'cancelled',reason:'cancelled'}});
-  expect(submitted).toBeDefined();get(await submitted!);
+  expect(accepted.append).toBeDefined();get(await accepted.append!);
   const p=await f.projection();
   expect(p.conclusion).toMatchObject({status:'cancelled',reason:'cancelled'});
   expect(p.intervals.every(interval=>interval.spentMs !== null)).toBe(true);
@@ -238,6 +225,9 @@ it.each(['unknown','throw'] as const)('an advisory activity %s write failure lea
 });
 
 it('publication returns a stale writer epoch conflict without retrying or publishing a conclusion',async()=>{
+  // The publication count below is the engine's own sequence: the observation cadence never fires.
+  vi.useFakeTimers({toFake:['setInterval','clearInterval']});
+  try {
   const {withState}=await import('../../dist-rewrite/records/state.js');
   const {ports}=workflowFixture(f),publish=ports.publishStatus;
   let revoked=false,publications=0;
@@ -259,6 +249,7 @@ it('publication returns a stale writer epoch conflict without retrying or publis
   expect(revoked).toBe(true);
   expect(publications).toBeLessThan(30);
   expect((await f.projection()).conclusion).toBeUndefined();
+  } finally {vi.useRealTimers();}
 });
 
 it('retains a queued guide after its invocation dies before returning a receipt',async()=>{

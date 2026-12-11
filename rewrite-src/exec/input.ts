@@ -84,7 +84,7 @@ export async function composeInput(request: AttemptRequest, schema: AnswerSchema
     sections.push((declared.title ? `# ${declared.title}\n\n` : '') + body + (body.endsWith('\n') ? '' : '\n'));
     add('Criteria', list(declared.criteria, item => `${item.id}: ${item.text}`));
     if (declared.results.length) add('Results', list(declared.results, item => `${item.id}: ${item.text}`
-      + (item.continue ? ' (claiming it asks for another round once the check passes, while time remains)' : '')));
+      + (item.continue && declared.runDurationMs !== undefined ? ' (claiming it asks for another round once the check passes, while time remains)' : '')));
     if (declared.inputs.length) add('Declared inputs', list(declared.inputs, item => `${item.path} (${item.kind}${item.frozen ? ', frozen' : ''})`));
     if (declared.outputs.length) add('Declared outputs', list(declared.outputs, item => `${item.path} (${item.kind}, ${item.existing})`));
     if (declared.commands.length) add('Declared commands', list(declared.commands, item => `${item.id}${item.required ? ' (required)' : ''}: `
@@ -115,7 +115,8 @@ export async function composeInput(request: AttemptRequest, schema: AnswerSchema
         + (round.detail ? ` ${round.detail}` : '') + `\n\n${await commandLogs(checked)}`);
       else {
         const failures = reviewFailure(state);
-        if (failures.length) add('The review reported a reproducible failure', 'The check passed, then a reviewer reported this.\n\n'
+        if (failures.length) add('The review reported a reproducible failure',
+          (round?.check === 'passed' ? 'The check passed, then a reviewer reported this.' : 'A reviewer reported this.') + '\n\n'
           + failures.map(item => `${item.reason}\n\nCommand:\n\n${fenced(item.command)}\n\nOutput:\n\n${fenced(item.output)}`).join('\n\n'));
       }
     } else {

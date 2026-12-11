@@ -66,7 +66,8 @@ const conclusionSchema = z.strictObject({
   reason: z.enum(['completed', 'accepted_blocked', 'gate_irreparable', 'command_missing', 'command_nonzero', 'command_unfinished',
     'outputs_unpreserved', 'backstop', 'attempt_failed', 'contract_refused', 'isolation_refused', 'cancelled', 'run_limit', 'recovery_unknown', 'closure_unconfirmed', 'accounting_unsettled', 'claim_unreleased']),
   detail: z.string(), authoredGate: refSchema.optional(), cause: z.literal('resume_refused').optional(),
-  delivery: z.enum(['passed', 'check_not_passed', 'unverified', 'review_findings']).optional(),
+  delivery: z.strictObject({ check: z.enum(['passed', 'not_passed', 'none']),
+    review: z.enum(['none', 'clean', 'findings', 'unavailable']) }).optional(),
 }).refine(conclusion => ({
   pending: [], running: [], parked: ['backstop', 'attempt_failed', 'recovery_unknown', 'closure_unconfirmed', 'accounting_unsettled', 'claim_unreleased', 'command_unfinished'], complete: ['completed'],
   accepted_blocked: ['accepted_blocked'],
@@ -797,7 +798,8 @@ function transition(db: DatabaseSync, journal: Journal, events: readonly Journal
       if (terminal(ending.status)) {
         fenced = true;
         const facts = deliveryFacts({ stages: plan?.plan.stages ?? [], rounds: rounds.values(), attempts: attempts.values(),
-          checkpoints: checkpoints.values() }, ending.reason);
+          checkpoints: checkpoints.values(), required: !!launch?.brief.declaration.commands.some(command => command.required) },
+          ending.reason);
         if (facts.delivery) conclusion = { ...ending, delivery: facts.delivery };
       }
       if (!['running', 'parked'].includes(status)) currentStage = null;
@@ -1496,7 +1498,8 @@ export function statusView(db: DatabaseSync, journal: Journal, publishedAt: stri
   const revisions = ignoreRetired({ revisions: rows<AdmittedPlan>(db, journal.root, 'revision').values() }, 'projection').revisions as readonly AdmittedPlan[];
   const attempts = rows<AttemptReceipt>(db, journal.root, 'attempt').values();
   const facts = deliveryFacts({ stages: state.plan?.plan.stages ?? [], rounds: rows<RoundCheck>(db, journal.root, 'round').values(), attempts,
-    checkpoints: rows<Checkpoint>(db, journal.root, 'checkpoint').values() }, isFinal(state.status) ? state.conclusion?.reason : undefined);
+    checkpoints: rows<Checkpoint>(db, journal.root, 'checkpoint').values(),
+    required: brief.declaration.commands.some(command => command.required) }, isFinal(state.status) ? state.conclusion?.reason : undefined);
   const intervals = rows<ActiveInterval>(db, journal.root, 'interval').values();
   const open = intervals.filter(intervalOpen);
   const duration = intervals.some(i => i.closed === 'unmeasured') || open.length && (open.length !== 1 || activeElapsedMs === null) ? null

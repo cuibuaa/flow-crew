@@ -170,7 +170,9 @@ it.each(['complete', 'cancel', 'interrupted cancel'])('keeps improving over fres
   const prompts = { work: Buffer.from('Write the measured result.\r\n'), gate: Buffer.from('Review the measured result.\n') };
   await mkdir(template, { recursive: true });
   for (const [purpose, bytes] of Object.entries(prompts)) await writeFile(join(template, purpose + '.md'), bytes);
-  const metadata = { ...declaration, review: false, outputs: [...declaration.outputs, { path: outside, kind: 'file', existing: 'create' }],
+  // The run time only bounds the rounds here: every session claims or is cancelled long before it ends.
+  const metadata = { ...declaration, review: false, runDurationMs: publicTestTimeoutMs,
+    outputs: [...declaration.outputs, { path: outside, kind: 'file', existing: 'create' }],
     results: [{ id: 'again', text: 'Another improvement is worthwhile.', continue: true }, { id: 'done', text: 'Finish.' }],
     commands: [{ id: 'Measure', required: true, inputs: [], env: {},
       argv: [process.execPath, '-e', `process.stdout.write(require('node:fs').readFileSync(${JSON.stringify(route)}))`] }] };
@@ -189,7 +191,8 @@ await providerProtocol('claude', async message => {
   assert(message.includes('claiming it asks for another round once the check passes'));
   // A passing round hands the next session the tree and nothing else.
   assert(!process.argv.includes('--resume') && !process.argv.includes('--continue'));
-  assert.deepEqual(message.match(/^## .*$/gm), ['## Criteria', '## Results', '## Declared inputs', '## Declared outputs', '## Declared commands', '## Working copy']);
+  assert.deepEqual(message.match(/^## .*$/gm), ['## Criteria', '## Results', '## Declared inputs', '## Declared outputs', '## Declared commands',
+    '## Remaining time', '## Working copy']);
   const found = fs.readFileSync(route, 'utf8');
   const round = found === 'original page\\n' ? 1 : Number(/candidate (\\d+)/.exec(found)[1]) + 1;
   fs.writeFileSync(route, 'candidate ' + round + '\\n');
@@ -238,7 +241,7 @@ await providerProtocol('claude', async message => {
       expect(await readFile(outside, 'utf8')).toBe(`external ${round}`);
     }, { timeout: publicTestTimeoutMs, interval: 250 });
     expect((await invoke('status', run)).json()).toMatchObject({ acceptedRound: round, status,
-      ...(cancel ? {} : { delivery: 'passed', authorResult: 'done' }) });
+      ...(cancel ? {} : { delivery: { check: 'passed', review: 'none' }, authorResult: 'done' }) });
     const projection = get(await readProjection(journal));
     if (!cancel) {
       expect(projection.attempts.map(attempt => attempt.address.stage)).toEqual(['work', 'work', 'work']);
@@ -249,11 +252,11 @@ await providerProtocol('claude', async message => {
 }, 2 * publicTestTimeoutMs);
 
 // Wall-clock ends are the real wiring this case owns: the author and its detached descendant are stopped at the deadline, and the tree it
-// left reaches the command. Only the author's own start-up must fit inside the box; nothing before it, and nothing after the stop, races a
+// left is delivered; no time remains for its command, so its check does not pass. Only the author's own start-up must fit inside the box; nothing before it, and nothing after the stop, races a
 // deadline. That start-up (process launch to the stub's first files and its descendant) took 0.33-0.51 s over 10 runs on Linux; a runner
 // three times slower needs under 1.6 s, and the 16 s box is more than ten times that, on every platform. The order-sensitive run-limit
 // sequences run on the injected clock in spec/native/rewrite-core-delivery.test.ts.
-it('stops the author at the run limit, then checks and delivers the tree it left', async () => {
+it('stops the author at the run limit and delivers the tree it left, not passed because no time remains for its check', async () => {
   const box = 16_000;
   await writeFile(join(root, 'brief.md'), '---\n' + JSON.stringify({
     ...declaration, review: false, runDurationMs: box,
@@ -282,12 +285,13 @@ await providerProtocol('claude', async message => {
     const started = await invoke('start',run);
     expect(started.exit,started.stderr).toBe(0);
     await vi.waitFor(async () => {
-      expect((await invoke('status',run)).json()).toMatchObject({status:'complete',stopReason:'completed',delivery:'passed'});
+      expect((await invoke('status',run)).json()).toMatchObject({status:'incomplete',stopReason:'command_unfinished',
+        delivery:{check:'not_passed',review:'none'}});
     }, {timeout:publicTestTimeoutMs, interval:200});
     const p = get(await readProjection(journal));
     expect(p.conclusion?.detail).toContain('Run time limit reached.');
     expect(p.attempts.map(item=>item.ending)).toEqual(['time_box']);
-    expect(p.commands).toHaveLength(1);
+    expect(p.commands.map(command=>command.execution)).toEqual([{state:'unfinished',reason:'cancelled'}]);
     const stopped = get(await readEvents(journal,0)).filter(event => event.payload.type === 'process'
       && event.payload.receipt.terminationCause === 'duration');
     expect(stopped).toEqual([expect.objectContaining({payload:expect.objectContaining({receipt:expect.objectContaining({
@@ -300,6 +304,45 @@ await providerProtocol('claude', async message => {
     expect(existsSync(join(project,'partial'))).toBe(true);
   } finally { await reclaimed(run); }
   expect(await readFile(join(context.storeRoot,'deliveries',run,'project',route),'utf8')).toBe('stopped');
+}, 2 * publicTestTimeoutMs);
+
+// The command of the second round would run for a minute, far past the box; the first round's command exits at once. The wide box is for
+// two author start-ups and one command, as above.
+it('stops a required command at the run limit, counts its check as not passed and delivers the last passing tree', async () => {
+  const box = 16_000;
+  await writeFile(join(root, 'brief.md'), '---\n' + JSON.stringify({
+    ...declaration, review: false, runDurationMs: box,
+    results: [{ id: 'again', text: 'Another improvement is worthwhile.', continue: true }],
+    commands: [{id:'Measure',required:true,inputs:[],env:{},argv:[process.execPath,'-e',
+      `if (require('node:fs').readFileSync(${JSON.stringify(route)}, 'utf8') === 'candidate 2') setTimeout(() => {}, 60_000)`]}],
+  }) + '\n---\nMeasure each candidate.\n');
+  await writeFile(join(bin, 'claude'), `#!${process.execPath}
+import fs from 'node:fs';
+import { providerProtocol, nativePrompt } from './provider-protocol.mjs';
+await providerProtocol('claude', async message => {
+  const round = fs.readFileSync(${JSON.stringify(route)}, 'utf8') === 'candidate 1' ? 2 : 1;
+  fs.writeFileSync(${JSON.stringify(route)}, 'candidate ' + round);
+  const answer = {status:'delivered',summary:'Recorded candidate ' + round,caveats:[],remainingWork:[],blocks:null,result:'again'};
+  console.log(JSON.stringify({type:'result',subtype:'success',is_error:false,structured_output:{kind:nativePrompt('claude', message).kind,answer},
+    usage:{input_tokens:1,output_tokens:1},total_cost_usd:0}));
+});`, {mode:0o755});
+  const prepared = await invoke('setup',join(root,'brief.md'),'--config',join(root,'config.json'));
+  expect(prepared.exit, prepared.stderr).toBe(0);
+  const {run} = prepared.json(), project = join(context.storeRoot,'work',run,'project');
+  const journal = get(await openJournal({database:join(context.home,'state.sqlite'),storeRoot:context.storeRoot,run},'read'));
+  try {
+    const started = await invoke('start',run);
+    expect(started.exit,started.stderr).toBe(0);
+    await vi.waitFor(async () => expect(['complete','incomplete','parked','failed']).toContain(
+      get(await readProjection(journal)).status), {timeout:publicTestTimeoutMs, interval:500});
+    expect((await invoke('status',run)).json()).toMatchObject({status:'complete',acceptedRound:1,
+      delivery:{check:'passed',review:'none'}});
+    const p = get(await readProjection(journal));
+    expect(p.rounds?.map(round=>round.check)).toEqual(['passed','failed']);
+    expect(p.commands.map(command=>command.execution)).toEqual([{state:'complete',exit:0},{state:'unfinished',reason:'cancelled'}]);
+    expect(p.conclusion?.detail).toBe('Run time limit reached. Delivery is the tree of round 1, which passed the check.');
+    expect(await readFile(join(project,route),'utf8')).toBe('candidate 1');
+  } finally { await reclaimed(run); }
 }, 2 * publicTestTimeoutMs);
 
 // Package acceptance owns the dependency inventory; these cases own controller closure and final writes.

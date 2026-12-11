@@ -23,7 +23,8 @@ export function stageContext(projection: RunProjection, stage: Stage): AnswerCon
 }
 
 /** The one owner of round routing. `remainingMs` is what is left of `runDurationMs`, or null when the brief declares none. A failed
- * check without a run duration parks the run when it is recorded, so reaching this with one means the operator asked to go on. */
+ * check without a run duration parks the run when it is recorded, so reaching this with one means the operator asked to go on.
+ * Keeping on after a pass needs a run duration to bound it; without one, a pass delivers. */
 export function decideNext(projection: RunProjection, remainingMs: number | null): Result<Next> {
   if (projection.status === 'cancelled' || projection.intents.some(intent => intent.kind === 'cancel'))
     return ok({ kind: 'stop', conclusion: { status: 'cancelled', reason: 'cancelled', detail: 'cancelled' } });
@@ -40,7 +41,8 @@ export function decideNext(projection: RunProjection, remainingMs: number | null
   const run = (stage: Stage): Result<Next> => ok({ kind: 'stage', stage, context: stageContext(projection, stage) });
   if (remainingMs !== null && remainingMs <= 0) return ok({ kind: 'deliver' });
   const round = rounds.at(-1);
-  if (!round || round.check === 'failed' || pendingGuidance(projection).length || keepsImproving(projection)) return run(author);
+  if (!round || round.check === 'failed' || pendingGuidance(projection).length
+    || remainingMs !== null && keepsImproving(projection)) return run(author);
   // The review runs once: one paid invocation, whatever became of it.
   if (review && !projection.invocations.some(invocation => invocation.charge !== 'command' && invocation.address.kind === 'stage'
     && invocation.address.stage === review.id)) return run(review);
@@ -56,9 +58,10 @@ function keepsImproving(projection: RunProjection): boolean {
   return answer?.kind === 'work' && projection.brief.declaration.results.some(item => item.id === answer.answer.result && item.continue);
 }
 
-/** What a settled attempt does to the run; undefined means the rounds go on. The review never stops a run: whatever it answered,
- * the passing tree is still delivered. An author session that did not run to a checkable end parks for the operator. */
-export function attemptStop(projection: RunProjection, receipt: AttemptReceipt, purpose: Stage['purpose'],
+/** What a settled attempt does to the run; undefined means the rounds go on. How a session ended or what it answered never stops a
+ * run: an author's tree goes to the check, and after the review the passing tree is still delivered. A session whose closure or
+ * settlement is not proven parks for the operator. */
+export function attemptStop(projection: RunProjection, receipt: AttemptReceipt,
   settlement: Result<SettledFacts>): Conclusion | undefined {
   const stop = (status: Conclusion['status'], reason: Conclusion['reason'], detail: string = reason): Conclusion => ({ status, reason, detail });
   if (projection.status === 'cancelled' || projection.intents.some(intent => intent.kind === 'cancel') || receipt.ending === 'cancelled')
@@ -68,7 +71,6 @@ export function attemptStop(projection: RunProjection, receipt: AttemptReceipt, 
   if (attemptOpen(projection, receipt)) return stop('parked', 'recovery_unknown');
   if (receipt.ending === 'isolation_failure' && !projection.checkpoints.some(checkpoint => checkpoint.state === 'safe'
     && isDeepStrictEqual(checkpoint.address, receipt.address))) return stop('failed', 'isolation_refused');
-  if (purpose === 'work' && !roundEnded(receipt)) return stop('parked', 'recovery_unknown');
 }
 
 export const commandPassed = (receipt: CommandReceipt) => receipt.execution.state === 'complete' && receipt.execution.exit === 0;

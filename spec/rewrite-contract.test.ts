@@ -668,11 +668,13 @@ it('decodes fixed status graphs and their pending subsets at both wire boundarie
   }
 });
 
-it.each(['passed', 'check_not_passed', 'unverified', 'review_findings'] as const)(
-  'reads delivery %s and the author claim as optional status fields at both wire boundaries', delivery => {
+it.each([{ check: 'passed', review: 'none' }, { check: 'not_passed', review: 'unavailable' }, { check: 'none', review: 'clean' },
+  { check: 'passed', review: 'findings' }] as const)(
+  'reads delivery %j and the author claim as optional status fields at both wire boundaries', delivery => {
   const value = { ...wireStatus('Run', 'complete'), stopReason: 'completed' as const, currentStage: null, delivery, authorResult: 'delivered' };
   for (const parse of [parseRunStatusFile, parsePublicRunStatus]) {
     expect(parse(value)).toMatchObject({ ok: true, value: { delivery, authorResult: 'delivered' } });
-    expect(parse({ ...value, delivery: 'accepted' })).toMatchObject({ ok: false });
+    for (const wrong of ['passed', { check: 'passed' }, { ...delivery, check: 'failed' }, { ...delivery, review: 'passed' }])
+      expect(parse({ ...value, delivery: wrong })).toMatchObject({ ok: false });
   }
 });

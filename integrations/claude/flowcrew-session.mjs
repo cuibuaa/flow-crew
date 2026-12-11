@@ -100,7 +100,7 @@ const details = (status, now) => [
   `stage ${status.focus === null ? 'none' : status.focus === status.currentStage ? status.step.stageLabel ?? status.focus : status.focus}`,
   status.step.label ? `now ${status.step.label}` : '',
   progress(status, now),
-  status.delivery ? `delivery ${status.delivery}` : '',
+  status.delivery ? `delivery check ${status.delivery.check}, review ${status.delivery.review}` : '',
   status.usage.state === 'unknown' ? '' : `usage ${status.usage.state}`,
   status.backstop.gateSuffix || status.backstop.failureSuffix ? `gate rejections in a row ${status.backstop.gateSuffix}/3, failures in a row ${status.backstop.failureSuffix}/4` : '',
   status.attention ? `attention: ${status.attention.detail}` : '',

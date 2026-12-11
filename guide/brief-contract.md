@@ -43,42 +43,59 @@ review's reproducible failure. It resumes no earlier session and receives no oth
 | No `runDurationMs` | Deliver | The run parks with the check output. `flowcrew resume` runs another round; `flowcrew land` delivers the current tree |
 | No required command | Delivery happens when the author stops | Not applicable |
 
-There is no failure counter and no tree is discarded. Status and the run record add a `delivery` field to an ended run:
+There is no failure counter and no tree is discarded.
 
-| `delivery` | What is known about the delivered tree |
+An author session that ends without a final answer, because the provider failed or the run limit stopped it, is a round
+like any other: the tree it left is checked, and there is simply no author claim. So a failing provider does not pause
+a run. With `runDurationMs`, rounds repeat until the check passes or the time ends; with no required command, delivery
+happens when the session ends, however it ended. Only a session or command whose processes cannot be proven closed, or
+whose result cannot be recorded, waits for the operator.
+
+Status and the run record add a `delivery` field to an ended run. It holds two independent facts about the delivered
+tree:
+
+| `delivery.check` | Meaning |
 |---|---|
 | `passed` | Every required command exited 0 on it |
-| `check_not_passed` | No round passed; it is the current tree |
-| `unverified` | The brief declares no required command |
-| `review_findings` | The declared review left findings on this tree, or ended without a usable answer |
+| `not_passed` | No round passed; it is the current tree |
+| `none` | The brief declares no required command |
+
+| `delivery.review` | Meaning |
+|---|---|
+| `none` | The brief declares no review |
+| `clean` | The review reported nothing |
+| `findings` | The review reported findings; they are listed with the run, those about an earlier tree marked as not re-checked |
+| `unavailable` | The review gave no usable answer, or did not run |
 
 **A check that already passes before the work lets the loop deliver after one round, whatever that round did.** Declare
 a check that tests the outcome: one that fails on the starting tree and passes only when the goal is met.
 
-`runDurationMs` is an optional positive integer. The clock starts with the first author session. An author or review
-session still running at the limit is stopped and the tree it left is used. Commands are not stopped, so the check that
-follows the last round can finish after the limit.
+`runDurationMs` is an optional positive integer. The clock starts with the first author session, and the limit bounds
+author sessions, required commands and the review alike. A session still running then is stopped and the tree it left
+is used. A required command still running then is stopped, one whose turn comes later is not run, and that check does
+not pass. **Leave time for the check:** a session that uses all the remaining time leaves a tree the check can no longer
+verify, so the delivery is the last tree that passed, otherwise that tree with `delivery.check: not_passed`.
 
 ### Keep improving
 
-Set `continue: true` on a result to ask for another round when an author claims it and the check passes. Rounds go on
-while time remains, and the delivery is the last tree that passed the check. The engine compares no scores: a round that
-must not make things worse needs a required command that fails when it does. The next author starts from the current
-tree and receives no earlier report. A failing round is handled as in the table above. Without `runDurationMs`, rounds
-continue for as long as the author keeps claiming such a result.
+Set `continue: true` on a result to ask for another round when an author claims it and the check passes. This needs
+`runDurationMs` to bound it: without one, a pass delivers whatever result is claimed. Rounds go on while time remains,
+and the delivery is the last tree that passed the check. The engine compares no scores: a round that must not make
+things worse needs a required command that fails when it does. The next author starts from the current tree and
+receives no earlier report. A failing round is handled as in the table above.
 
 ### Review
 
-`review: true` asks for one model review. It is off by default. The review runs once, when a passing or unverified tree
-is about to be delivered, inside the run's time. It reports findings, each with a reason and, when the reviewer
-reproduced the failure, the command and its output. It never decides pass or fail.
+`review: true` asks for one model review. It is off by default. The review runs once before delivery, when the tree
+about to be delivered passed the check or the brief declares no required command, and inside the run's time. It reports
+findings, each with a reason and, when the reviewer reproduced the failure, the command and its output. It never decides
+pass or fail.
 
 A reproducible failure with time remaining starts one more round with it as input; that round is checked and the review
-does not run again. A tree that round changes and that passes is labelled by its check, with the findings still listed
-and marked as not re-checked; unchanged bytes keep the flag. Otherwise the tree is delivered with the findings attached
-and `delivery: review_findings`. A review
-that times out or gives an invalid answer delivers the tree with the same flag. A run that keeps improving until its time
-limit leaves the review no time, and is flagged too.
+does not run again. The findings stay attached to the delivery (`delivery.review: findings`), marked as not re-checked
+when the delivered tree differs from the reviewed one. A review that times out, gives an invalid answer or has no time
+left delivers the tree with `delivery.review: unavailable`. A run that keeps improving until its time limit leaves the
+review no time.
 
 ## Inputs outputs and validation
 
@@ -234,7 +251,7 @@ A research brief uses the ordinary fields:
   constant control, and the evidence that separates a supported ceiling from success.
 - **`results` name every honest ending**, including negative ones such as `no_improvement`. The label is the author's
   claim, so the check decides what a negative ending delivers: a check that requires a gain leaves it
-  `check_not_passed`, with the report as evidence. An unavailable required evaluator fails the check.
+  `delivery.check: not_passed`, with the report as evidence. An unavailable required evaluator fails the check.
 
 Frozen data the run can read is not sealed: freezing detects changes to the measurement,
 but the run can still tune against it, and the best of many candidates looks good on the
