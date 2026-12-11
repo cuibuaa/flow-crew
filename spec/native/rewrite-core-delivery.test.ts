@@ -177,6 +177,14 @@ it('lands a run parked on a failed check: the current tree, flagged as not passe
   expect(delivered).toBe('unfinished work');
 });
 
+it('lands a parked run whose declared review never ran with delivery.review none', async () => {
+  const run = await rounds({ commands: [verify], review: true }, { turns: [{ write: 'unfinished work' }], fails: () => true });
+  expect(await run.run()).toMatchObject({ status: 'parked' });
+  const { report } = await landed();
+  expect(report).toMatchObject({ state: 'reclaimed', verification: { check: 'not_passed', review: 'none' } });
+  expect(run.events).toEqual(['author unfinished work', 'Verify unfinished work exit 1']);
+});
+
 it('with no required command, delivers when the author stops, with no check to report', async () => {
   const run = await rounds({ runDurationMs: 100_000 }, { turns: [{ write: 'one' }] });
   expect(await run.run()).toMatchObject({ status: 'complete', delivery: { check: 'none', review: 'none' } });
@@ -220,6 +228,8 @@ it.each([
     ['The brief asks for a review; it ended without a usable answer (time_box).']],
   ['unavailable', 'an answer that is not one', { ending: 'invalid_answer' as const },
     ['The brief asks for a review; it ended without a usable answer (invalid_answer).']],
+  ['none', 'a provider that could not run it', { ending: 'provider_unknown' as const },
+    ['The brief asks for a review; it did not run (provider_unknown).']],
 ] as const)('delivers the passing tree with delivery.review %s when the review ends with %s', async (label, _name, review, notes) => {
   for (const commands of [[verify], []]) {
     const run = await rounds({ runDurationMs: 100_000, commands, review: true }, { turns: [{ write: 'one' }], review });
@@ -233,10 +243,11 @@ it.each([
   }
 });
 
-it('reports a declared review that never got to run as unavailable', async () => {
+it('records delivery.review none, with a note, when a declared review never got to run', async () => {
   const run = await rounds({ runDurationMs: 100, commands: [verify], review: true }, { turns: [{ write: 'one', ms: 100 }] });
-  expect(await run.run()).toMatchObject({ status: 'complete', delivery: { check: 'passed', review: 'unavailable' } });
+  expect(await run.run()).toMatchObject({ status: 'complete', delivery: { check: 'passed', review: 'none' } });
   expect(run.events).toEqual(['author one', 'Verify one exit 0']);
+  expect((await run.status()).advisoryFindings?.map(item => item.text)).toEqual(['The brief asks for a review; it did not run.']);
 });
 
 it('runs no review unless the brief declares one', async () => {

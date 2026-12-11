@@ -63,10 +63,10 @@ tree:
 
 | `delivery.review` | Meaning |
 |---|---|
-| `none` | The brief declares no review |
+| `none` | No review ran: the brief declares none, or the declared one never ran |
 | `clean` | The review reported nothing |
 | `findings` | The review reported findings; they are listed with the run, those about an earlier tree marked as not re-checked |
-| `unavailable` | The review gave no usable answer, or did not run |
+| `unavailable` | A review ran and timed out or gave an invalid answer |
 
 **A check that already passes before the work lets the loop deliver after one round, whatever that round did.** Declare
 a check that tests the outcome: one that fails on the starting tree and passes only when the goal is met.
@@ -94,9 +94,10 @@ pass or fail.
 
 A reproducible failure with time remaining starts one more round with it as input; that round is checked and the review
 does not run again. The findings stay attached to the delivery (`delivery.review: findings`), marked as not re-checked
-when the delivered tree differs from the reviewed one. A review that times out, gives an invalid answer or has no time
-left delivers the tree with `delivery.review: unavailable`. A run that keeps improving until its time limit leaves the
-review no time.
+when the delivered tree differs from the reviewed one. A review that times out or gives an invalid answer delivers the
+tree with `delivery.review: unavailable`. A review that never ran delivers it with `delivery.review: none` and a note
+saying so: no time was left, the provider could not run it, or the operator landed the run before it. A run that keeps
+improving until its time limit leaves the review no time.
 
 ## Inputs outputs and validation
 

@@ -6,7 +6,7 @@ import type { AttemptReceipt, CommandReceipt, Reservation, RunProjection, StopRe
 // Facts read from the round records. The loop, the author input, the journal reducer and status share these; none keeps its own copy.
 
 /** What the delivered tree is known to be, as two independent facts: whether it passed the required commands (`none` when the
- * brief declares none), and what the declared review said (`none` when the brief declares none; `unavailable` when it gave no usable
+ * brief declares none), and what the review said (`none` when no review ran; `unavailable` when one ran and gave no usable
  * answer). Review findings may be about an earlier tree: nothing re-checks them. */
 export interface Delivery {
   readonly check: 'passed' | 'not_passed' | 'none';
@@ -73,8 +73,9 @@ export function deliveryFacts(run: { readonly stages: readonly Stage[]; readonly
   const gate = run.stages.find(stage => stage.purpose === 'gate');
   const review = gate && run.attempts.filter(receipt => receipt.address.stage === gate.id).at(-1);
   const verdict = verdictOf(review);
+  const ran = review !== undefined && roundEnded(review);
   const delivery: Delivery = { check: !run.required ? 'none' : passing ? 'passed' : 'not_passed',
-    review: !gate ? 'none' : !verdict ? 'unavailable' : verdict.findings.length ? 'findings' : 'clean' };
+    review: verdict ? verdict.findings.length ? 'findings' : 'clean' : ran ? 'unavailable' : 'none' };
   if (!shown) return { ...(unchecked ? { delivery } : {}), notes: [] };
   const tree = run.checkpoints.find(item => item.id === shown.checkpoint)?.tree;
   const author = run.attempts.find(receipt => sameAddress(receipt.address, shown.address));
@@ -82,7 +83,7 @@ export function deliveryFacts(run: { readonly stages: readonly Stage[]; readonly
   const same = review?.before === tree;
   const notes = verdict ? verdict.findings.map(finding => `Review finding${same ? '' : ' (reported on an earlier tree; not re-checked)'}: ${finding.reason}`
     + (finding.command.trim() ? ` Command: ${finding.command} Output: ${finding.output}` : ''))
-    : gate && reason ? [review ? `The brief asks for a review; it ended without a usable answer (${review.ending}).`
-      : 'The brief asks for a review; it did not run.'] : [];
+    : gate && reason ? [`The brief asks for a review; it ${ran ? 'ended without a usable answer' : 'did not run'}`
+      + `${review ? ` (${review.ending})` : ''}.`] : [];
   return { ...(reason ? { delivery } : {}), ...(authorResult ? { authorResult } : {}), notes };
 }

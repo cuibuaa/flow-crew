@@ -128,8 +128,9 @@ it.each([
   ['a review finding with no required command', { checks: ['none'], review: [finding()] }, 'completed', 'none', 'findings'],
   ['a review timeout', { checks: ['passed'], review: 'time_box' }, 'completed', 'passed', 'unavailable'],
   ['an invalid review answer', { checks: ['passed'], review: 'invalid_answer' }, 'completed', 'passed', 'unavailable'],
-  ['a declared review that never ran', { checks: ['passed'], review: 'pending' }, 'completed', 'passed', 'unavailable'],
-  ['a failed check under a declared review', { checks: ['failed'], review: 'pending' }, 'command_nonzero', 'not_passed', 'unavailable'],
+  ['a declared review that never ran', { checks: ['passed'], review: 'pending' }, 'completed', 'passed', 'none'],
+  ['a review the provider could not run', { checks: ['passed'], review: 'quota' }, 'completed', 'passed', 'none'],
+  ['a failed check under a declared review that never ran', { checks: ['failed'], review: 'pending' }, 'command_nonzero', 'not_passed', 'none'],
 ] as const)('labels the delivery of %s', (_name, facts, reason, check, review) => {
   const p = run(facts as unknown as Facts);
   expect(deliveryFacts({ stages: p.plan.plan.stages, rounds: p.rounds!, attempts: p.attempts, checkpoints: p.checkpoints,

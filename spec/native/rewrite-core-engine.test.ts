@@ -88,14 +88,14 @@ it('runs the required commands as the check of the author attempt', async () => 
   expect(p.plan.plan.stages.map(stage => [stage.id, stage.commands])).toEqual([['work', ['Check']]]);
   expect(seen.map(r => r.stage.purpose)).toEqual(['work']);
 });
-it.each(['provider_unknown'] as const)('a review ending %s delivers the tree as unavailable and reads no answer from it', async (ending) => {
+it.each(['provider_unknown'] as const)('a review ending %s delivers the tree as not reviewed and reads no answer from it', async (ending) => {
   await resetFixture({ review: true });
   const { ports, seen } = workflowFixture(f), native = ports.attempt;
   ports.attempt = async (request) => { const r = get(await native(request)); if (request.stage.purpose !== 'gate')
     return { ok: true, value: r }; return { ok: true, value: { ...await answerReceipt(r, { kind: 'review', answer: {
      summary: 'Unaccepted terminal envelope', findings: [{ reason: 'Unread', command: 'probe', output: 'failed' }] } }), ending } }; };
   expect(get(await runWorkflow({ writer: f.execution, scope: f.scope, ports, abort: new AbortController().signal }))).toMatchObject({
-   status: 'complete', delivery: { check: 'none', review: 'unavailable' } });
+   status: 'complete', delivery: { check: 'none', review: 'none' } });
   expect(seen.map(r => r.stage.purpose)).toEqual(['work', 'gate']);
 });
 
