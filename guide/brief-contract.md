@@ -33,7 +33,7 @@ required command on the tree that session left. The check passes only when each 
 in that decision.
 
 An author session receives the brief's text, criteria and declarations; the remaining time when the brief has
-`runDurationMs`; the working copy; and, only when the round before it failed, that check's results as log files or the
+`runDurationMs`, with the note that the check must fit in it too; the working copy; and, only when the round before it failed, that check's results as log files or the
 review's reproducible failure. It resumes no earlier session and receives no other history. Queued
 [operator guidance](operations.md#inspect-guide-and-stop) is added to it.
 

@@ -101,7 +101,8 @@ const authorMessage = (workspace: string, extra: { remaining?: number; failure?:
   '## Criteria\n\n- correct: Deliver the work',
   '## Declared outputs\n\n- delivery (file, replace)',
   '## Declared commands\n\n- Verify (required): check --all',
-  ...(extra.remaining === undefined ? [] : [`## Remaining time\n\n${extra.remaining} ms of run time remain; this session is stopped when they end.`]),
+  ...(extra.remaining === undefined ? [] : [`## Remaining time\n\n${extra.remaining} ms of run time remain; this session is stopped when they end.`
+    + ' The check runs after it stops and must finish within the same time.']),
   `## Working copy\n\n\`${f.project}\`, a copy of the read-only source \`${f.launch.setup.project}\`; a source path in the task means the same`
     + ` path in the copy. Scratch files go in \`${workspace}\`.`,
   ...(extra.failure === undefined ? [] : [extra.failure])].join('\n\n');
@@ -121,6 +122,17 @@ it('gives each round a fresh author session: the brief, the remaining time, the 
   expect(await readFile(join(third.workspace, 'commands', 'Verify.log'), 'utf8')).toBe('exit: exit 1\n--- stdout ---\nVerify saw two\n\n--- stderr ---\n\n');
   expect(run.sent.map(item => item.found)).toEqual(['start', 'one', 'two']);
   expect(new Set(run.sent.map(item => item.request.address.attempt)).size).toBe(3);
+});
+
+it('tells only an author whose brief has a required command that the check shares the remaining time', async () => {
+  const line = 'The check runs after it stops';
+  const checked = await rounds({ runDurationMs: 100_000, commands: [verify], review: true }, { turns: [{ write: 'one' }] });
+  await checked.run();
+  expect(checked.sent.map(item => [item.request.stage.purpose, item.message.includes(line)])).toEqual([['work', true], ['gate', false]]);
+  const unchecked = await rounds({ runDurationMs: 100_000 }, { turns: [{ write: 'one' }] });
+  await unchecked.run();
+  expect(unchecked.sent[0].message).toContain('## Remaining time');
+  expect(unchecked.sent[0].message).not.toContain(line);
 });
 
 it('runs every required command after every author round and passes only when each exits 0, with no model deciding', async () => {

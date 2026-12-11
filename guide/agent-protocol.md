@@ -11,7 +11,8 @@ Every author invocation is a new session. The engine supplies the brief and, for
 before it failed on. All calls use the same project copy and [execution boundary](operations.md#platform-boundaries).
 
 The author's message holds, in order: the brief's title and body; its criteria, results, inputs, outputs and commands;
-the remaining run time when `runDurationMs` is declared; the working copy and scratch paths; then at most one of
+the remaining run time when `runDurationMs` is declared, saying that the check runs afterwards inside the same time when
+the brief has a required command; the working copy and scratch paths; then at most one of
 
 - **The previous check failed:** one line and one log file per required command, with exit state, stdout and stderr; or
 - **The review reported a reproducible failure:** each reproducible finding's reason, command and output;
