@@ -515,15 +515,19 @@ export async function launchInvocation(program: OwnedProgram, ports: ProcessPort
       });
       worker.done.then(() => updates.then(() => resolve({ exit: null, signal: null })));
     });
-    if (!abort.aborted && (io?.onLimit || program.durationMs === undefined || performance.now() - started < program.durationMs)) {
+    const end = program.deadline ?? Infinity;
+    if (!abort.aborted && performance.now() < end
+      && (io?.onLimit || program.durationMs === undefined || performance.now() - started < program.durationMs)) {
       if (!await send(worker.child, { exec: { argv: program.argv, env: environment, cwd: program.cwd } }
         )) return bad('unknown', 'Invocation interrupted at recorded start barrier');
       released = true; if (abort.aborted) cancel();
-      const tick = () => { if (program.durationMs === undefined) return; const remaining = program.durationMs - (performance.now() - started);
-        if (remaining > 0) { timer = setTimeout(tick, Math.min(remaining, 2147483647)); return; }
-        if (!io?.onLimit) return interrupt('duration');
-        limited = io.onLimit().catch((error: unknown) => bad('unknown', String(error))).then(recorded => {
-          if (!recorded.ok) { limitFailure = recorded; interrupt('duration'); } }); }; tick();
+      let limit = program.durationMs === undefined ? Infinity : started + program.durationMs;
+      // One timer for both: the deadline stops the invocation, its own limit asks `onLimit` once. A long wait is capped and rechecked.
+      const tick = () => { const now = performance.now(); if (now >= end) return interrupt('duration');
+        if (now >= limit) { limit = Infinity; if (!io?.onLimit) return interrupt('duration');
+          limited = io.onLimit().catch((error: unknown) => bad('unknown', String(error))).then(recorded => {
+            if (!recorded.ok) { limitFailure = recorded; interrupt('duration'); } }); }
+        const next = Math.min(end, limit); if (next < Infinity) timer = setTimeout(tick, Math.min(next - now, 2147483647)); }; tick();
       const write = (bytes: Uint8Array) => new Promise<boolean>(resolve => {
         if (worker.child.stdin!.destroyed || worker.child.stdin!.writableEnded) return resolve(false);
         worker.child.stdin!.write(bytes, error => resolve(!error));

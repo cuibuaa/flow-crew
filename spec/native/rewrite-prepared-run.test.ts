@@ -291,12 +291,13 @@ await providerProtocol('claude', async message => {
     const p = get(await readProjection(journal));
     expect(p.conclusion?.detail).toContain('Run time limit reached.');
     expect(p.attempts.map(item=>item.ending)).toEqual(['time_box']);
-    expect(p.commands.map(command=>command.execution)).toEqual([{state:'unfinished',reason:'cancelled'}]);
+    expect(p.commands.map(command=>command.execution)).toEqual([{state:'unfinished',reason:'duration'}]);
     const stopped = get(await readEvents(journal,0)).filter(event => event.payload.type === 'process'
       && event.payload.receipt.terminationCause === 'duration');
-    expect(stopped).toEqual([expect.objectContaining({payload:expect.objectContaining({receipt:expect.objectContaining({
-      state:'closed',guarantee:expect.stringMatching(/^(marker|cgroup)$/),
-    })})})]);
+    // The launch timer stops both: the running author, and the command whose turn came after the deadline, before it started.
+    expect(stopped).toEqual(['closed','not_started'].map(state=>expect.objectContaining({payload:expect.objectContaining({receipt:expect.objectContaining({
+      state,guarantee:expect.stringMatching(/^(marker|cgroup)$/),
+    })})})));
     const child = await readFile(join(project,'descendant'),'utf8');
     const alive = spawnSync('ps',['-o','stat=','-p',child],{encoding:'utf8'}).stdout.trim();
     expect(!alive || alive.startsWith('Z'), 'the time-boxed descendant is still running').toBe(true);
@@ -339,7 +340,7 @@ await providerProtocol('claude', async message => {
       delivery:{check:'passed',review:'none'}});
     const p = get(await readProjection(journal));
     expect(p.rounds?.map(round=>round.check)).toEqual(['passed','failed']);
-    expect(p.commands.map(command=>command.execution)).toEqual([{state:'complete',exit:0},{state:'unfinished',reason:'cancelled'}]);
+    expect(p.commands.map(command=>command.execution)).toEqual([{state:'complete',exit:0},{state:'unfinished',reason:'duration'}]);
     expect(p.conclusion?.detail).toBe('Run time limit reached. Delivery is the tree of round 1, which passed the check.');
     expect(await readFile(join(project,route),'utf8')).toBe('candidate 1');
   } finally { await reclaimed(run); }

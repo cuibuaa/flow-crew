@@ -79,10 +79,8 @@ export function observeActivity(live: LiveHooks | undefined, kind: ActivityKind,
 /** Launch the exact provider program once with its invocation context. */
 export async function invokeBackend(request: BackendRequest, program: OwnedProgram, context: TransportContext, stream?: ProviderStream): Promise<Result<NativeReply>> {
   const decoder = protocolDecoder(stream?.event ?? (() => {}));
-  const durationMs = request.runDeadline === undefined ? program.durationMs
-    : Math.min(program.durationMs ?? Infinity, Math.max(0, request.runDeadline - performance.now()));
   const process = await launchInvocation(
-    { ...program, durationMs, env: { TMPDIR: request.scratch, ...program.env } }, context.process, request.abort, { ...stream, onStdout: bytes => decoder.write(bytes) });
+    { ...program, deadline: request.runDeadline, env: { TMPDIR: request.scratch, ...program.env } }, context.process, request.abort, { ...stream, onStdout: bytes => decoder.write(bytes) });
   if (!process.ok) return process;
   const decoded = decoder.finish();
   // Provisional observations are unauthenticated; final acceptance authenticates both retained streams.

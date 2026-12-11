@@ -234,6 +234,8 @@ export interface OwnedProgram {
   readonly env: Readonly<Record<string, string>>;
   readonly stdin?: Ref;
   readonly durationMs?: number;
+  /** `performance.now()` reading at which the launch timer stops the invocation, whatever its own limit asks. */
+  readonly deadline?: number;
 }
 
 export interface ProcessReceipt {

@@ -78,11 +78,11 @@ const success = (backend: 'codex' | 'claude', answer: unknown = workAnswer) => b
   : [{ type: 'result', subtype: 'success', is_error: false, structured_output: answer,
       usage: { input_tokens: 3, output_tokens: 2, cache_read_input_tokens: 0, cache_creation_input_tokens: 0 }, total_cost_usd: 0 }];
 describe.each(['codex', 'claude'] as const)('%s native adapter', backend => {
-  it('caps the native invocation at the run deadline and reports a time box from the process receipt', async () => {
+  it('bounds the native invocation by the run deadline and reports a time box from the process receipt', async () => {
     request = {...request, runDeadline:performance.now() - 1};
     await stream([], {terminationCause:'duration', exit:null, state:'not_started'});
     expect(get(await adapter(backend).invoke(request))).toMatchObject({ending:'time_box',closure:'dead'});
-    expect(vi.mocked(launchInvocation).mock.calls[0][0].durationMs).toBe(0);
+    expect(vi.mocked(launchInvocation).mock.calls[0][0].deadline).toBe(request.runDeadline);
   });
   it('makes exactly one call with immutable settings and binds answer/input/schema/raw streams', async () => {
     await stream(success(backend));

@@ -15,7 +15,7 @@ export interface CommandRequest {
   readonly command: DeclaredCommand;
   readonly key: CommandKey;
   readonly reservation: Reservation;
-  /** `performance.now()` reading at which the run's time ends; the command is cancelled then. Absent when the brief bounds no run. */
+  /** `performance.now()` reading at which the run's time ends; the command is stopped then. Absent when the brief bounds no run. */
   readonly runDeadline?: number;
 }
 /** Execution resources without retry or publication policy. */
@@ -105,15 +105,10 @@ export async function runDeclaredCommand(request: CommandRequest, context: Comma
   let limit: Promise<Result<number>> | undefined;
   const io = { onLimit: () => limit ??= context.process.recordProcess({ type: 'command_limit', key: request.key }) };
   const before = request.key.tree;
-  // Unlike the command's own limit, the end of the run's time stops it, as a cancellation does.
-  const deadline = new AbortController();
-  const left = request.runDeadline === undefined ? undefined : request.runDeadline - performance.now();
-  if (left !== undefined && left <= 0) deadline.abort();
-  const timer = left === undefined ? undefined : setTimeout(() => deadline.abort(), Math.min(Math.max(0, left), 2147483647));
   const measured = await measure(launchInvocation({
     argv: request.command.argv, cwd: scope.layout.project,
-    env: request.key.execution!.env, durationMs: request.command.durationMs
-  }, context.process, AbortSignal.any([context.abort, deadline.signal]), io), context).finally(() => clearTimeout(timer));
+    env: request.key.execution!.env, durationMs: request.command.durationMs, deadline: request.runDeadline
+  }, context.process, context.abort, io), context);
   if (!measured.ok) return measured;
   const { execution, stdout, stderr, refusal } = measured.value;
   // The main command's tree and receipt facts are fixed here, before anything else runs. An output that changed while the tree was
