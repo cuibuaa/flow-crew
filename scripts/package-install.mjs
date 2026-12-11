@@ -88,7 +88,7 @@ try {
   const project = join(root, 'project'); await fs.mkdir(project);
   const brief = join(project, 'brief.md');
   await fs.writeFile(brief, '---\n' + JSON.stringify({ criteria: [{ id: 'reviewed', text: 'Synthetic package acceptance' }],
-    inputs: [], outputs: [], commands: [{ id: 'DeclaredOutside', argv: [process.execPath, '-e', 'process.exit(0)'], env: {}, inputs: [], required: false, unconfined: true }], results: [], allowBlocked: false }) + '\n---\nNo provider call.\n');
+    inputs: [], outputs: [], commands: [{ id: 'DeclaredOutside', argv: [process.execPath, '-e', 'process.exit(0)'], env: {}, inputs: [], required: false, unconfined: true }], results: [], allowBlocked: false, review: true }) + '\n---\nNo provider call.\n');
   const home = join(root, 'home'); await fs.mkdir(home); await fs.mkdir(join(home, '.codex'));
   const entry = join(prefix, 'node_modules', '.bin', 'flowcrew');
   const driver = join(root, 'installed-driver.mjs');
@@ -138,7 +138,7 @@ const bin=join(dirname(brief),'bin');await fs.mkdir(bin);
 // Inert executable only; it never invokes a model or a provider CLI.
 await fs.copyFile(new URL('./provider-protocol.mjs',import.meta.url),join(bin,'provider-protocol.mjs'));
 await fs.writeFile(join(bin,'package.json'),'{"type":"module"}\n');
-const fake=join(bin,'claude');await fs.writeFile(fake,"#!NODE\nimport {providerProtocol} from './provider-protocol.mjs';\nconst schema=JSON.parse(process.argv[process.argv.indexOf('--json-schema')+1]);\nconst kind=schema.properties.kind.const;\nawait providerProtocol('claude',async ()=>{\n if(kind==='gate'){process.stdout.write('synthetic gate waiting; no model call\\n');await new Promise(()=>{});}\n else {\n  const answer={status:'delivered',summary:'Synthetic work',caveats:[],remainingWork:[],blocks:null};\n  console.log(JSON.stringify({type:'result',subtype:'success',is_error:false,structured_output:{kind,answer},\n   usage:{input_tokens:1,output_tokens:1,cache_read_input_tokens:0,cache_creation_input_tokens:0},total_cost_usd:0}));\n }\n});\n".replace('NODE',process.execPath),{mode:0o755});
+const fake=join(bin,'claude');await fs.writeFile(fake,"#!NODE\nimport {providerProtocol} from './provider-protocol.mjs';\nconst schema=JSON.parse(process.argv[process.argv.indexOf('--json-schema')+1]);\nconst kind=schema.properties.kind.const;\nawait providerProtocol('claude',async ()=>{\n if(kind==='review'){process.stdout.write('synthetic review waiting; no model call\\n');await new Promise(()=>{});}\n else {\n  const answer={status:'delivered',summary:'Synthetic work',caveats:[],remainingWork:[],blocks:null};\n  console.log(JSON.stringify({type:'result',subtype:'success',is_error:false,structured_output:{kind,answer},\n   usage:{input_tokens:1,output_tokens:1,cache_read_input_tokens:0,cache_creation_input_tokens:0},total_cost_usd:0}));\n }\n});\n".replace('NODE',process.execPath),{mode:0o755});
 const custom=join(dirname(brief),'runtime.json');
 await fs.writeFile(custom,JSON.stringify({...config,providerHomes:{codex:[],claude:[]},roles:config.roles.map(role=>({...role,backend:'claude',model:'synthetic',effort:'low'}))}));
 const humanEnv={PATH:bin+':'+process.env.PATH};
@@ -172,8 +172,8 @@ try {
  await fs.writeFile(main,replacement.replace('export async function execute(', 'export async function replacedExecute(')
    +'\nexport async function execute() { throw Error("replacement executor selected"); }\n');
  await waitFor(async()=>{const current=(await state.readProjection(journal)).value;
- assert(['pending','running'].includes(current.status),'Synthetic work did not reach its gate: '+JSON.stringify({status:current.status,attempts:current.attempts.map(a=>a.ending),checkpoints:current.checkpoints.map(c=>c.state)}));
- return current.checkpoints.some(c=>c.state==='safe')&&current.invocations.some(i=>i.address.stage==='gate');},'waiting independent gate');
+ assert(['pending','running'].includes(current.status),'Synthetic work did not reach its review: '+JSON.stringify({status:current.status,attempts:current.attempts.map(a=>a.ending),checkpoints:current.checkpoints.map(c=>c.state)}));
+ return current.checkpoints.some(c=>c.state==='safe')&&current.invocations.some(i=>i.address.stage==='gate');},'waiting independent review');
  const guidance=JSON.parse(invoke(['guide',run,'Pinned runtime after installation replacement'],0,humanEnv).stdout);
  assert.equal(guidance.state,'acknowledged');
  const after=(await state.readProjection(journal)).value;

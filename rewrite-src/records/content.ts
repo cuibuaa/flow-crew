@@ -739,7 +739,7 @@ export interface AcceptedUnmetCriterion {
   readonly at: string;
 }
 export interface DeliveryManifest {
-  /** What the delivered tree is known to be; absent for a run that checked nothing. */
+  /** What the delivered tree is known to be, as the run's conclusion records it; absent for a run an earlier version ended. */
   readonly delivery?: Delivery;
   readonly outputs: readonly { path: string; archive: string; ref: Ref; absent?: true }[];
   readonly acceptedUnmet: readonly AcceptedUnmetCriterion[];

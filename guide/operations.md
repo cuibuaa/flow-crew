@@ -346,7 +346,7 @@ deliveries/<run-id>/
   changes.patch   # Selected Git-representable project changes against the setup base
 ```
 
-In `manifest.json`, `delivery` is the [delivery object](brief-contract.md#rounds-and-delivery) of a run that checked a round, and `outputs` lists each declared `path`, `archive` slot and retained artifact `ref`.
+In `manifest.json`, `delivery` is the [delivery object](brief-contract.md#rounds-and-delivery) of the ended run (a run an earlier version ended has no such field), and `outputs` lists each declared `path`, `archive` slot and retained artifact `ref`.
 An entry with `absent: true` had no bytes to archive. Land preserves that fact for both project and absolute outputs.
 `acceptedUnmet` records the criterion, status, evidence, reason and time of each human acceptance.
 The complete manifest is published with the archive before reclaim. Once a delivery

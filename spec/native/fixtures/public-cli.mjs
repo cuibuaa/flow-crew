@@ -539,7 +539,10 @@ assert.equal(git('-C',${JSON.stringify(other)},'rev-parse','HEAD'),${JSON.string
         // The provider failed the first author, which changed nothing; its tree was checked and with no passing tree the run parks.
         assert.equal(before.conclusion?.reason,'attempt_failed');
         assert.deepEqual(before.attempts.map(/** @param {any} attempt */ attempt=>attempt.ending),['provider_unknown']);
-        assert.deepEqual(before.rounds?.map(/** @param {any} round */ round=>[round.check,round.unchanged]),[['failed',true]]);
+        assert.deepEqual(before.rounds?.map(/** @param {any} round */ round=>round.check),['failed']);
+        // Unchanged is not recorded: the first checkpoint of the attempt still holds the tree the author started from.
+        const [author]=before.attempts;
+        assert.equal(before.checkpoints.find(/** @param {any} item */ item=>item.address.attempt===author.address.attempt)?.tree,author.before);
         await until(async()=>await nativeIdentity.observeController(activationOwner)==='inactive','matrix parked controller exits');
         before=await projection(); // Claim-release attention is committed while the controller closes.
         assert.equal((await invoke(['status',run])).json().status,'parked');
