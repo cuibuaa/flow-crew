@@ -430,8 +430,10 @@ console.log(JSON.stringify({type:'turn.failed',error:{message:'synthetic'}}));
 }, 2 * publicTestTimeoutMs);
 
 // The whole chain of the launch record: the adapter names the attempt, the host records it, the journal labels the delivery.
+// The author's round and the review's launch must fit in the run time on the slowest CI runner (macOS took over 15 s); the
+// review then hangs until the run limit.
 it('labels a declared review that a real launch ran past the run limit delivery.review unavailable', async () => {
-  await writeFile(join(root, 'brief.md'), '---\n' + JSON.stringify({ ...declaration, review: true, runDurationMs: 15_000 })
+  await writeFile(join(root, 'brief.md'), '---\n' + JSON.stringify({ ...declaration, review: true, runDurationMs: 60_000 })
     + '\n---\nRewrite the page.\n');
   await writeFile(join(bin, 'codex'), `#!${process.execPath}
 import fs from 'node:fs';
