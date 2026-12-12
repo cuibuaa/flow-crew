@@ -77,33 +77,35 @@ should be approved to run unsandboxed.
 
 ## Installation boundary
 
-The skill installer bundles linked guides into each skill's `references/` directory. For Claude Code it also installs the
-session hooks as a plugin that the FlowCrew package folder declares, through Claude Code's own commands:
+The skill installer bundles linked guides into each skill's `references/` directory. For Claude Code it also installs and
+refreshes the session plugin from the FlowCrew package using Claude Code's own commands.
 
 ```bash
 claude plugin marketplace add <package-root> --scope user
 claude plugin install flowcrew@flowcrew --scope user
+claude plugin marketplace update flowcrew
+claude plugin update flowcrew@flowcrew --scope user
 ```
 
 `<package-root>` is the installed package folder (`echo "$(npm root -g)/flowcrew"` for a global npm install).
-`--project` installs the plugin at project scope; the marketplace, which names a folder on this machine, is always added
-at user scope, so the project's Claude settings carry no local path. Claude Code owns enabling, updating and removing
-the plugin (`claude plugin list`, `disable`, `enable`). The installer neither reads nor edits your Claude settings.
+`--project` installs and updates the plugin at project scope. The marketplace, which names a folder on this machine, is
+always added at user scope, so the project's Claude settings carry no local path. Claude Code owns enabling, updating
+and removing the plugin (`claude plugin list`, `disable`, `enable`). The installer neither reads nor edits your Claude
+settings.
 
-The plugin registers Stop and SessionStart hooks that run `dist-rewrite/flowcrew-session.mjs` under
-`${CLAUDE_PLUGIN_ROOT}`, which is the package folder itself. A package upgrade in the same folder takes effect at the next
-session start, and running the installer from another folder re-points the plugin there. Claude Code also keeps a copy of
-the folder under its configuration directory. The hooks run `node` from the session's `PATH`.
+Claude Code runs the plugin from its own copy under its configuration directory and sets `${CLAUDE_PLUGIN_ROOT}` to that
+copy. The Stop and SessionStart hooks run `dist-rewrite/flowcrew-session.mjs` there using `node` from the session's
+`PATH`. After upgrading the FlowCrew package, rerun the installer at the same scope to refresh the copy. Start a new
+Claude Code session or run `/reload-plugins` to load it.
 
 The hooks read `flowcrew-session.json` in Claude's configuration directory (`CLAUDE_CONFIG_DIR`, otherwise `~/.claude`),
 at either scope. It declares `storeRoots` and `tasksRoot`. The installer writes it only when it is absent, so operator
 edits survive reinstalls, upgrades and removal. Each Claude configuration directory owns its own store and task
 selection.
 
-`install.sh --uninstall` (add `--project` for a project install) uninstalls the plugin at that scope. The `flowcrew`
-marketplace entry stays, because removing a marketplace also uninstalls its plugin everywhere; remove it yourself with
-`claude plugin marketplace remove flowcrew` when no project uses FlowCrew. Uninstall before removing the package: the
-plugin reads its hooks from that folder.
+Before removing the package, run `install.sh --uninstall` (add `--project` for a project install) to uninstall the
+plugin at that scope. The `flowcrew` marketplace entry stays because removing a marketplace also uninstalls its plugin
+everywhere. When no project uses FlowCrew, remove it with `claude plugin marketplace remove flowcrew`.
 
 The Wake hook under Stop and SessionStart has an explicit 86,400-second (24-hour) timeout. If a run ends after that window
 while the session stays idle, the session wakes for the result only at its next Stop or SessionStart. Binding is

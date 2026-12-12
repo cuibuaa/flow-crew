@@ -60,6 +60,7 @@ Why: in small trials made for this change, a further fresh session helped more t
   longer sets a status line; add the [documented command](guide/session-push.md#status-line) yourself if you want it.
   Hooks run `node` from the session's `PATH` and read `flowcrew-session.json` from Claude's configuration directory,
   also for project installs.
+- `install.sh` refreshes Claude Code's installed FlowCrew plugin on every install. Rerun it after a package upgrade, then start a new session or run `/reload-plugins`.
 - A work or review answer is not refused for the content of what it only reports, such as a path like `dir/` or an unusual ID. Only the fields the engine acts on are checked. Reported text is kept as sent; anything that is not text is left in the saved answer and shown as `(not sent as text)`.
 
 ## [0.12.4] - 2026-12-06

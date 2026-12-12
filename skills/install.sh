@@ -157,10 +157,12 @@ mkdirSync(root, { recursive: true });
 try { writeFileSync(join(root, 'flowcrew-session.json'), JSON.stringify(config, null, 2) + '\n', { flag: 'wx', mode: 0o600 }); }
 catch (error) { if (error.code !== 'EEXIST') throw error; }
 NODE
-  # Both commands succeed when already done; adding another package folder re-points the marketplace.
-  # The marketplace names a folder on this machine, so it is always a user setting; only the plugin follows --project.
+  # The marketplace names a local folder and is always a user setting.
   "$CLAUDE_BIN" plugin marketplace add "$PACKAGE_ROOT" --scope user
   "$CLAUDE_BIN" plugin install "$PLUGIN" --scope "$SCOPE"
+  # Add and install can leave Claude Code's existing plugin copy in place.
+  "$CLAUDE_BIN" plugin marketplace update flowcrew
+  "$CLAUDE_BIN" plugin update "$PLUGIN" --scope "$SCOPE"
 }
 
 uninstall_claude_plugin() {

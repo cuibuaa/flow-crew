@@ -13,10 +13,10 @@ npm install -g flowcrew
 bash "$(npm root -g)/flowcrew/skills/install.sh"
 ```
 
-For Claude Code the installer also installs the `flowcrew@flowcrew` plugin, which carries the session hooks; it does not
-edit your Claude settings. Install globally because Claude Code loads the plugin from the package folder, and its hooks
-stop working when a temporary `npx` cache path disappears. Before `npm uninstall -g flowcrew`, run the same script with
-`--uninstall`. The [installation boundary](session-push.md#installation-boundary) covers project scope, the optional
+For Claude Code the installer also installs the `flowcrew@flowcrew` plugin. Claude Code runs the session hooks from its
+own copy of the plugin. After upgrading FlowCrew, rerun the installer to refresh that copy, then start a new session or
+run `/reload-plugins`. Before `npm uninstall -g flowcrew`, run the same script with `--uninstall`.
+The [installation boundary](session-push.md#installation-boundary) covers project scope, the optional
 status line and [upgrading from 0.12.4 or earlier](session-push.md#upgrading-from-the-settings-based-installer).
 
 ## Prepare a run

@@ -1,5 +1,5 @@
 import { spawnSync } from 'node:child_process';
-import { chmodSync, cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { appendFileSync, chmodSync, cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { delimiter, dirname, join } from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
@@ -99,7 +99,12 @@ it.each([['--global', 'user'], ['--project', 'project']])('installs the %s Claud
     writeFileSync(join(directory, 'settings.json'), '{not json');
     return join(directory, 'settings.json');
   });
-  const expected = [`plugin marketplace add ${packageRoot} --scope user`, `plugin install flowcrew@flowcrew --scope ${scope}`];
+  const expected = [
+    `plugin marketplace add ${packageRoot} --scope user`,
+    `plugin install flowcrew@flowcrew --scope ${scope}`,
+    'plugin marketplace update flowcrew',
+    `plugin update flowcrew@flowcrew --scope ${scope}`,
+  ];
   const first = claude(f, [flag]);
   expect(first.status, first.stderr).toBe(0);
   expect(first.calls).toEqual(expected);
@@ -128,9 +133,12 @@ it('uninstalls only the plugin, tolerates only an absent installation, and stops
   const refused = claude(f, ['--uninstall'], { uninstall: absent('something_else') });
   expect(refused.status).not.toBe(0);
   expect(refused.stdout).not.toContain('integration removed');
-  for (const failing of ['marketplace add', 'install']) {
-    const failed = claude(f, [], { [failing]: { code: 1 } });
-    expect(failed.status, failing).not.toBe(0);
+  for (const [index, failing] of ['marketplace add', 'install', 'marketplace update', 'update'].entries()) {
+    const message = `Claude Code failed during ${failing}`;
+    const failed = claude(f, [], { [failing]: { code: 7, out: `${message}\n` } });
+    expect(failed.status, failing).toBe(7);
+    expect(failed.calls).toHaveLength(index + 1);
+    expect(failed.stdout).toContain(message);
     expect(failed.stdout).not.toContain('plugin installed');
   }
 });
@@ -153,6 +161,21 @@ function packagedCopy(f: ReturnType<typeof fixture>) {
   writeFileSync(join(copy, 'dist-rewrite/cli.js'), 'throw Error("must not run the CLI")');
   return copy;
 }
+
+it('refreshes the Claude plugin when reinstalling a changed package in the same folder', () => {
+  const f = fixture(), copy = packagedCopy(f);
+  const first = claude(f, ['--global'], {}, copy);
+  expect(first.status, first.stderr).toBe(0);
+  appendFileSync(join(copy, 'dist-rewrite/flowcrew-session.mjs'), '\n// Updated package build\n');
+
+  const reinstalled = claude(f, ['--global'], {}, copy);
+  expect(reinstalled.status, reinstalled.stderr).toBe(0);
+  expect(reinstalled.calls.slice(2)).toEqual([
+    'plugin marketplace update flowcrew',
+    'plugin update flowcrew@flowcrew --scope user',
+  ]);
+});
+
 const shell = (command: string, env: NodeJS.ProcessEnv, session: string) => spawnSync('/bin/sh', ['-c', command],
   { encoding: 'utf8', env: { ...env, PATH: `${env.PATH}${delimiter}/usr/bin${delimiter}/bin` }, input: JSON.stringify({ session_id: session }) });
 
