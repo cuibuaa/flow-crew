@@ -2,6 +2,7 @@ import { existsSync,mkdirSync,readFileSync,readdirSync,renameSync,rmSync,statSyn
 import { join } from 'node:path';
 import { describe,expect,it,vi } from 'vitest';
 import { decideWake,observe,runHook,waitForWake } from '../integrations/claude/flowcrew-session.mjs';
+import { withDelivery } from '../rewrite-src/host/session-push.mjs';
 import { type RunStatus,type RunStatusFile } from '../rewrite-src/contract/runtime.js';
 import { fixture,status } from './fixtures/rewrite-hooks.js';
 describe('Claude session hooks',()=>{
@@ -9,7 +10,7 @@ it('final preparation refusal reports once and ends every consumer display with 
   const { ended, runCard } = await import('../rewrite-monitor/view.js');
   const { statusLine } = await import('../integrations/claude/flowcrew-session.mjs');
   const value = { ...status('Refusal', 'refused'), version: 4 as const, host: { interpretation: [] }, preparationReason: 'Declared input is absent',
-    attention:{reason:'claim_unreleased' as const,detail:'Claim cleanup is still owed',condition:null,
+    attention:{reason:'claim_unreleased' as const,detail:'Claim cleanup is still owed',
       obligations:[{kind:'claim-unreleased' as const,detail:'Claim cleanup is still owed',members:[]}]} };
   const item = { key: 'refusal', run: value.run, status: value, closed: false };
   const first = decideWake([item], {});
@@ -40,6 +41,38 @@ it('projects the seven fields and updates the same task idempotently', async () 
     f.publish({ ...status(), currentStage: 'NextStage', focus: 'NextStage', journalCursor: 8, statusSince: 8 });
     await f.invoke(); expect(f.entries()).toHaveLength(1); expect(f.entries()[0].id).toBe(entry.id);
     expect(f.entries()[0].activeForm).toContain('stage NextStage');
+  });
+it('records where the session runs and its Remote Control link for its own runs at each stop', async () => {
+    const f = fixture(), run = join(f.store, 'runs/RunOne'); f.publish(status('RunOne', 'parked'));
+    const record = () => withDelivery(status('RunOne', 'parked'), run).reopen;
+    const config = { storeRoots: [f.store], tasksRoot: f.tasksRoot }, stop = (env: NodeJS.ProcessEnv) => runHook({ session_id: 'session-one', cwd: '/cwd' }, config, 'Stop', Date.now(), env);
+    await stop({ CLAUDE_PROJECT_DIR: '/launched here', CLAUDE_CODE_BRIDGE_SESSION_ID: 'session_x' });
+    expect(record()).toEqual({ remote: 'https://claude.ai/code/session_x', command: "cd '/launched here' && claude --resume session-one" });
+    await stop({}); expect(record()).toEqual({ command: 'cd /cwd && claude --resume session-one' });
+  });
+it('a new session is told once about the project runs of other sessions that are not landed or need the user', async () => {
+    const f = fixture(), other = (run: string, state: RunStatus, extra = {}) => f.publish({ ...status(run, state, 'claude:session-two'), title: `About ${run}`, sourceProject: '/project', ...extra });
+    other('Ended', 'complete'); other('Parked', 'parked'); other('Live', 'running');
+    other('Landed', 'complete', { reclaimed: { at: '2026-01-01T00:00:00.000Z', delivery: '/d' } });
+    other('Elsewhere', 'complete', { sourceProject: '/project-two' });
+    f.publish({ ...status('Own', 'parked'), sourceProject: '/project' });
+    const begin = (source: string, folder = '/project/sub') => runHook({ session_id: 'session-one', source }, { storeRoots: [f.store], tasksRoot: f.tasksRoot }, 'SessionStart', Date.now(), { CLAUDE_PROJECT_DIR: folder });
+    expect((await begin('startup')).stdout).toBe(['FlowCrew runs of this project that another session launched. Tell the user; do not act on them unless the user asks.',
+      'Ended "About Ended": complete; reopen its session: claude --resume session-two', 'Parked "About Parked": parked; reopen its session: claude --resume session-two', ''].join('\n'));
+    for (const source of ['resume', 'compact']) expect((await begin(source)).stdout).toBe('');
+    expect((await begin('startup', '/elsewhere')).stdout).toBe('');
+  });
+it('a run landed before its end was reported does not wake the session; a later run still does', async () => {
+    const f = fixture();
+    f.publish({ ...status('Landed', 'complete'), reclaimed: { at: '2026-01-01T00:00:00.000Z', delivery: '/d' } });
+    expect(await f.invoke('Wake')).toMatchObject({ code: 0, stderr: '' });
+    f.publish(status('Ended', 'complete'));
+    expect((await f.invoke('Wake')).stderr.match(/^FlowCrew \w+/gm)).toEqual(['FlowCrew Ended']);
+  });
+it('reports several runs in the order they ended', async () => {
+    const f = fixture();
+    f.publish({ ...status('A', 'complete'), endedAt: '2026-01-02T00:00:00.000Z' }); f.publish({ ...status('B', 'complete'), endedAt: '2026-01-01T00:00:00.000Z' });
+    expect((await f.invoke('Wake')).stderr.match(/^FlowCrew \w+/gm)).toEqual(['FlowCrew B', 'FlowCrew A']);
   });
 it('names the published parked stage in the session entry and statusline', async () => {
     const f = fixture();
@@ -261,7 +294,7 @@ it('running command inactivity wakes once across hook restarts, clears on progre
 // episode is the journal cursor of the fact, so a second limit of a command that reads the same is a new wake.
 it('a running command past its limit wakes once with its attention, again for a new episode, and clears when the command ends', async () => {
   const f = fixture();
-  const limit = (cursor: number) => ({ reason: 'command_limit' as const, cursor, condition: null, detail: 'command Wait passed its time limit (600000 ms) and is still running; leave it to finish, or flowcrew cancel RunOne' });
+  const limit = (cursor: number) => ({ reason: 'command_limit' as const, cursor, detail: 'command Wait passed its time limit (600000 ms) and is still running; leave it to finish, or flowcrew cancel RunOne' });
   const value = { ...status(), journalCursor: 8, attention: limit(8) };
   f.publish(value);
   // `observe` answers at once; the blocking `invoke` would wait for a report that a reader ignoring the limit never makes.
@@ -277,9 +310,9 @@ it('a running command past its limit wakes once with its attention, again for a 
 });
 
 it('non-limit attention keeps its pre-upgrade transition identity and ignores additive cursor', () => {
-  const value = { ...status('RunOne', 'parked'), attention: { reason: 'attempt_failed' as const, detail: 'Review needed', condition: null } };
+  const value = { ...status('RunOne', 'parked'), attention: { reason: 'attempt_failed' as const, detail: 'Review needed' } };
   const first = { key: 'run', run: 'RunOne', closed: true, status: value };
-  const oldIdentity = [[value.attention.reason, value.attention.detail, value.attention.condition, []], null];
+  const oldIdentity = [[value.attention.reason, value.attention.detail, null, []], null];
   const oldTransition = JSON.stringify(['run', 'parked', value.statusSince, oldIdentity]);
   const recorded = decideWake([first], {});
   expect(recorded.runs.run.reported).toBe(oldTransition);
@@ -328,7 +361,7 @@ it('delivers attention detail and each new obligation once without timestamp wak
   f.publish(initial); expect((await f.invoke('Wake')).code).toBe(2);
   const owner = { pid: 42, start: 'birth', boot: 'boot', group: 42, authority: 'same-obligation', checkedAt: '2026-11-18T01:00:00Z' };
   const members = [{pid:10,state:'unknown',parent:null},{pid:11,state:'unknown',parent:10}];
-  const attention = { reason: 'closure_unconfirmed' as const, condition: null,
+  const attention = { reason: 'closure_unconfirmed' as const,
     detail: 'Exact closure refusal; diagnostic git/objects/123',
     obligations: [{ kind: 'closure-unconfirmed' as const, detail: 'Group still unresolved', members, owner }] };
   const changed = { ...initial, attention };
@@ -341,7 +374,7 @@ it('delivers attention detail and each new obligation once without timestamp wak
   expect((await f.invoke('Wake')).code).toBe(0);
   const reordered = { ...changed, attention: { obligations: [{ owner: { checkedAt:'2026-11-18T02:00:00Z',authority:owner.authority,group:42,boot:'boot',start:'birth',pid:42 },
     members:[{parent:10,state:'unknown',pid:11},{parent:null,state:'unknown',pid:10}],detail:'Group still unresolved',kind:'closure-unconfirmed' as const }],
-    condition:null,detail:attention.detail,reason:attention.reason } };
+   detail:attention.detail,reason:attention.reason } };
   f.publish(reordered); expect((await f.invoke('Wake')).code).toBe(0);
   f.publish({ ...changed, attention: { ...attention, obligations:[{...attention.obligations[0],owner:{...owner,authority:'new-obligation'}}] } });
   expect((await f.invoke('Wake')).code).toBe(2); expect((await f.invoke('Wake')).code).toBe(0);
@@ -356,7 +389,7 @@ it('attention changes during a quiet episode change the wake identity', async ()
   const value={...status(),journalCursor:8,commandActivity:[{command:'Wait',stage:'WorkStage',state:'quiet' as const,
     notice:{cursor:8,message:'no observed progress for 10 min' as const}}]};
   f.publish(value); expect((await observe(f.config,'session-one','Wake')).reports).toHaveLength(1);
-  const attention={reason:'closure_unconfirmed' as const,condition:null,detail:'Child closure unresolved',
+  const attention={reason:'closure_unconfirmed' as const,detail:'Child closure unresolved',
     obligations:[{kind:'closure-unconfirmed' as const,detail:'Child closure unresolved',members:[]}]};
   f.publish({...value,journalCursor:9,attention});
   expect((await observe(f.config,'session-one','Wake')).reports).toHaveLength(1);

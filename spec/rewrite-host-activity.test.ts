@@ -33,7 +33,9 @@ it('a silent author tool stays quiet through unrelated chatter and clears on its
   expect(quietObservation(chatter,at+INACTIVITY_WINDOW_MS)).toBe('quiet');
   const ended=authorActivity(chatter,{kind:'tool-end',at:new Date(at+INACTIVITY_WINDOW_MS+1).toISOString(),tool:'Bash',summary:'passed'});
   expect(quietObservation(ended,at+2*INACTIVITY_WINDOW_MS)).toBe('progress');
-  expect(authorActivity(ended,{kind:'turn-end',at:start})).toMatchObject({state:'ended',lastEventAt:ended.lastEventAt});
+  // A provider's turn end is recorded without refreshing progress, and ends nothing: the engine owns that after settlement.
+  expect(authorActivity(ended,{kind:'turn-end',at:start,summary:'Turn ended'})).toMatchObject({state:'current',toolRunning:false,
+    summary:'Turn ended',lastEventAt:ended.lastEventAt});
 });
 it('stream samples require the same owner birth and both files; no CPU/PID liveness establishes progress',async()=>{
   const owner={pid:42,group:42,start:'birth',boot:'boot',authority:'recorded',streams:{stdout:'out',stderr:'err'}};

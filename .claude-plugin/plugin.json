@@ -1,0 +1,7 @@
+{
+  "name": "flowcrew",
+  "description": "Wakes a Claude Code session for its FlowCrew runs and keeps their checklist entries.",
+  "author": { "name": "cuibuaa" },
+  "license": "MIT",
+  "homepage": "https://github.com/cuibuaa/flow-crew#readme"
+}

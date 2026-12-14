@@ -20,13 +20,12 @@ const recoveryCases = [
   {reason:'dead',phase:'command',control:'resume',scenario:'matrix-dead-command-resume'},
 ];
 export const acceptanceCases = ['host-claude', 'host-codex', 'fixed-graph', 'fixed-repair', 'fixed-mixed', 'run-repo', 'frozen-copy',
-  'dependency-reuse', 'many-command-later-gate', 'stale-source', 'mutable-input', 'frozen-input',
+  'many-command-check', 'mutable-input', 'frozen-input',
   'dead-controller', 'external-signal', 'reconcile', 'fresh-request', 'inactivity', 'inactivity-unknown', 'fatal-result', 'cancel-stage-start', 'resume-guide', 'resume-direct', 'command-preparation', 'gate-tree',
   ...recoveryCases.map(cell=>cell.scenario),
-  ...['staging','artifact','published','evidence','user-directory'].map(phase=>'reclaim-'+phase),
-  'terminal-accepted_blocked','terminal-failed'];
+  ...['staging','artifact','published','evidence','user-directory'].map(phase=>'reclaim-'+phase)];
 // Passing public history: maximum 418,624 ms for a current scenario
-// (step-9-G1/logs/specs.log, many-command-later-gate). 50% margin, rounded up.
+// (step-9-G1/logs/specs.log, the sixteen-command scenario). 50% margin, rounded up.
 export const publicTestTimeoutMs = 11 * 60_000;
 const backstop = publicTestTimeoutMs;
 /** @param {import('node:crypto').BinaryLike} bytes */
@@ -58,7 +57,8 @@ export async function provider() {
   const backend = process.argv.includes('--output-schema') ? 'codex' : 'claude';
   await providerProtocol(backend, async (message, turn) => {
   const prompt = /** @type {any} */ (nativePrompt(backend, message));
-  const kind = prompt.stage.purpose;
+  // The review is the plan's gate stage; its answer grammar is `review`.
+  const kind = prompt.kind === 'review' ? 'review' : 'work';
   const recovery = fixture.recovery;
   const target = recovery && recovery.reason !== 'dead' && kind === 'work';
   /** @param {string[]} argv @param {Partial<import('node:child_process').SpawnSyncOptionsWithStringEncoding>} [options] */
@@ -86,10 +86,10 @@ export async function provider() {
     /** @param {string[]} args */
     const git = (...args) => { const result = call(['git', ...args]); assert.equal(result.status, 0, result.stderr); return result.stdout; };
     const actual = { head: git('rev-parse', 'HEAD'), index: git('ls-files', '--stage', '-z') };
-    const expected = kind === 'work' && prompt.section('Findings to address') === undefined ? fixture.gitBase
+    const expected = kind === 'work' && prompt.section(reviewFailureHeading) === undefined ? fixture.gitBase
       : JSON.parse(fs.readFileSync(join(fixture.root, 'author-git'), 'utf8'));
-    assert.deepEqual(actual, expected, 'author, command and repair share the author’s HEAD and index');
-    if (prompt.section('Findings to address') !== undefined)
+    assert.deepEqual(actual, expected, 'every round and command share the author’s HEAD and index');
+    if (prompt.section(reviewFailureHeading) !== undefined)
       assert(!fs.existsSync(join(prompt.project, 'gate-byproduct')), 'restored work excludes the gate write');
   }
   assert.equal(process.env.PRIVATE_ONLY, 'adapter-only');
@@ -101,15 +101,15 @@ export async function provider() {
   if (fixture.scenario === 'fixed-mixed') assert(!process.argv.includes('--model'));
   fs.writeFileSync(join(String(process.env.TMPDIR), 'provider-scratch'), 'native context');
   trace({ event: 'entered', pid: process.pid, parent: process.ppid, project: prompt.project });
-  // Four actual malformed author answers exercise C2 through the native adapter.
+  // One actual malformed author answer on an unfinished tree: the check fails and the run parks.
   let failAuthor = false;
   if (['resume-guide','resume-direct'].includes(fixture.scenario) && kind === 'work') {
     const counter = join(fixture.root, 'authors');
     const count = fs.existsSync(counter) ? Number(fs.readFileSync(counter, 'utf8')) : 0;
     fs.writeFileSync(counter, String(count + 1));
-    trace({ event: 'author-invocation', number: count + 1, guidance: prompt.guidance });
-    failAuthor = count < 4;
-
+    trace({ event: 'author-invocation', number: count + 1, guidance: prompt.guidance,
+      previousCheck: prompt.section('The previous check failed') ?? null });
+    failAuthor = count < 1;
   }
   if (target) {
     const counter = join(fixture.root, 'recovery-count');
@@ -123,11 +123,15 @@ export async function provider() {
       return;
     }
   }
+  // A first author that fails before it writes anything: the run parks on an unchanged tree.
+  if (fixture.scenario === 'reconcile' && kind === 'work' && !fs.existsSync(join(fixture.root,'reconciled-once'))) {
+    fs.writeFileSync(join(fixture.root,'reconciled-once'),'yes');
+    emit({type:'result',subtype:'error',is_error:true});return;
+  }
   const correctionText = prompt.correction ?? '';
   trace({ event: 'input-contract', purpose: prompt.instruction, correction: prompt.correction });
   // The role text arrives through the provider's instruction option, the task as Markdown, the schema only natively.
   if (fixture.scenario.startsWith('fixed-')) assert.notEqual(kind, 'plan', 'a brief that does not declare decomposition never reaches a planner');
-  if (kind === 'gate') assert.equal(prompt.section('This stage'), undefined, 'a gate input carries no planner-written instruction');
   assert(!prompt.text.includes(prompt.instruction.slice(0, 40)), 'role text is not repeated in the user message');
   assert(!prompt.text.includes('"baseRevision"') && !prompt.text.includes('"oneOf"') && !prompt.text.includes('"properties"'), 'no schema copy in the user message');
   // The message names the copy the model works in, the read-only source it was made from, and the invocation workspace.
@@ -137,19 +141,15 @@ export async function provider() {
   let answer;
   if (failAuthor) answer = {};
   else if (kind === 'work') {
-    if (['fixed-repair','run-repo'].includes(fixture.scenario) && prompt.section('Findings to address') !== undefined) {
-      // The repair author (the only work stage that follows a rejection) receives the gate's findings only through its actual input.
-      const found = prompt.section('Findings to address');
-      assert(found.includes('Synthetic finding to repair'), 'repair author receives the rejecting gate findings through its actual input');
-      assert(!found.includes('Synthetic first rejection.'), 'repair author is not sent the gate\'s overall reason');
+    if (['fixed-repair','run-repo'].includes(fixture.scenario) && prompt.section(reviewFailureHeading) !== undefined) {
+      // The round after the review receives its reproducible failure only through its actual input.
+      const found = prompt.section(reviewFailureHeading);
+      for (const part of ['Synthetic finding to repair', 'node check.mjs', 'Synthetic failing output.'])
+        assert(found.includes(part), 'the next round receives the reported failure: ' + part);
+      assert(!found.includes('Synthetic review summary.'), 'the next round is not sent the review\'s summary');
       trace({ event: 'repair-findings', finding: found });
+      fs.writeFileSync(join(prompt.project, 'repair.txt'), 'Changed after the review.\n');
       answer = {status:'delivered',summary:'Addressed the finding.',caveats:[],remainingWork:[],blocks:null};
-    } else if (fixture.scenario === 'dependency-reuse' && prompt.section('Findings to address') !== undefined) {
-      fs.writeFileSync(join(prompt.project,'a','input.txt'),'repaired');
-      answer = {status:'delivered',summary:'Changed only a/.',caveats:[],remainingWork:[],blocks:null};
-    } else if (fixture.scenario === 'stale-source' && prompt.section('Findings to address') !== undefined) {
-      fs.writeFileSync(join(prompt.project,'a','input.txt'),'7');
-      answer = { status: 'delivered', summary: 'Changed source after the first review.', caveats: [], remainingWork: [], blocks: null };
     } else {
       await wait(fixture.release); // Launcher shell has exited before any author work can complete.
       const run = () => call([process.execPath, 'check.mjs', fixture.socket]);
@@ -164,7 +164,7 @@ export async function provider() {
       fs.writeFileSync(join(prompt.project, 'sum.mjs'), repaired);
       } else assert.equal(measured.actual, measured.expected);
       fs.writeFileSync(join(prompt.project, 'future.txt'), 'Created after plan admission.\n');
-      if(fixture.scenario==='many-command-later-gate')fs.writeFileSync(join(prompt.project,'phase.txt'),'0');
+      if(fixture.scenario==='many-command-check')fs.writeFileSync(join(prompt.project,'phase.txt'),'0');
       const after = run(); tool(after); trace({ event: 'after', exit: after.status, stdout: after.stdout, stderr: after.stderr });
       assert.equal(after.status, 0, after.stdout + after.stderr);
       fs.writeFileSync(join(prompt.project, 'product.json'), after.stdout);
@@ -193,11 +193,16 @@ export async function provider() {
     const change = prompt.section('Change under review');
     const patch = join(prompt.workspace, 'change.patch');
     assert(change?.includes(patch), 'gate input names the change file');
-    assert(fs.readFileSync(patch, 'utf8').includes('future.txt'), 'the change file holds the author change');
+    // A later review gets the previous findings and only the change since the tree that review saw.
+    const previous = prompt.section('Findings of the previous review');
+    assert.equal(previous !== undefined, fs.existsSync(join(prompt.project, 'repair.txt')), 'only the review after the repair has previous findings');
+    assert(!previous || previous.includes('Synthetic finding to repair'), 'the previous finding is given');
+    assert(fs.readFileSync(patch, 'utf8').includes(previous ? 'repair.txt' : 'future.txt'), 'the change file holds the author change');
+    assert(!previous || !fs.readFileSync(patch, 'utf8').includes('future.txt'), 'what was already reviewed is not in the change file');
     if (fixture.scenario === 'run-repo') {
       assert(!fs.readFileSync(patch, 'utf8').includes('.fcrw-2e676974/'), 'gate patch excludes encoded root metadata');
       assert(!change.includes('.fcrw-2e676974/'), 'gate stat excludes encoded root metadata');
-      assert(fs.readFileSync(patch, 'utf8').includes('a * b'), 'author commit remains in gate patch');
+      assert(previous || fs.readFileSync(patch, 'utf8').includes('a * b'), 'author commit remains in gate patch');
     }
     if (fixture.scenario === 'fixed-graph') {
       assert(!fs.readFileSync(patch, 'utf8').includes('command-residue'), 'gate patch excludes ignored command bytes');
@@ -207,51 +212,31 @@ export async function provider() {
     assert(baseCommand, 'gate input gives a command that extracts the base');
     const extracted = spawnSync('sh', ['-c', baseCommand], { encoding: 'utf8', env: { ...process.env, PATH: `${process.env.PATH}:/usr/bin:/bin` } });
     assert.equal(extracted.status, 0, extracted.stderr);
-    assert(!fs.existsSync(join(prompt.workspace, 'base', 'future.txt')) && fs.existsSync(join(prompt.workspace, 'base', 'sum.mjs')),
-      'the extracted base is the project before the author ran');
+    assert(fs.existsSync(join(prompt.workspace, 'base', 'future.txt')) === !!previous && fs.existsSync(join(prompt.workspace, 'base', 'sum.mjs')),
+      'the extracted base is the project before the author ran, or the tree the previous review saw');
     for (const command of prompt.commands) assert(fs.existsSync(command.log) && fs.readFileSync(command.log, 'utf8').startsWith('exit: '), 'command log is a file');
     trace({ event: 'gate-input', commands: prompt.commands.length, patchBytes: fs.statSync(patch).size });
-    answer = { outcome: fixture.scenario==='terminal-accepted_blocked'?'accepted_blocked':fixture.scenario==='terminal-failed'?'rejected_irreparable':'accepted', reason: 'Independent real subprocess and source evidence passed.',
-      criteria: { correct: { status: 'pass', evidence: checked.stdout } }, findings: [], remainingWork: [] };
-    if (['fixed-repair','run-repo','dependency-reuse','stale-source'].includes(fixture.scenario)) {
-      const counter = join(fixture.root,'reviews');
-      const count = fs.existsSync(counter) ? Number(fs.readFileSync(counter,'utf8')) : 0;
-      fs.writeFileSync(counter,String(count+1));
-      if (count === 0 && fixture.scenario === 'run-repo') fs.writeFileSync(join(prompt.project, 'gate-byproduct'), 'restore this write away');
-      if (count === 0) answer = { outcome: 'rejected_repairable', reason: 'Synthetic first rejection.',
-        criteria: { correct: { status: 'fail', evidence: 'Synthetic failing evidence.' } },
-        findings: [{ id: 'finding_one', paths: [], reason: 'Synthetic finding to repair', criterionIds: ['correct'], class: 'criterion_unmet' }], remainingWork: ['Repair'] };
-    }
-    if (fixture.scenario === 'dependency-reuse') {
-      if (answer.outcome === 'accepted') {
-        assert.deepEqual(prompt.commands.map(/** @param {any} item */ item=>item.command).sort(),['A','B']);
-        const fresh = prompt.commands.find(/** @param {any} item */ item=>item.command==='A');
-        const reused = prompt.commands.find(/** @param {any} item */ item=>item.command==='B');
-        assert.equal(fresh.earlierStage,undefined,'a result produced for this gate is not labelled reused');
-        assert.equal(reused.earlierStage,'gate','a satisfied earlier result names the stage that produced it');
-      }
-      trace({event:'reuse-evidence',reused:prompt.commands});
-    }
-
+    answer = { summary: 'Synthetic review summary.', findings: ['fixed-repair','run-repo'].includes(fixture.scenario)
+      && !fs.existsSync(join(prompt.project, 'repair.txt')) ? [{ reason: 'Synthetic finding to repair', command: 'node check.mjs', output: 'Synthetic failing output.' }] : [] };
+    if (fixture.scenario === 'run-repo') fs.writeFileSync(join(prompt.project, 'gate-byproduct'), 'restore this write away');
   }
   assert(!JSON.stringify({schema:prompt.schema,answer}).includes('observations'),'only the real generation grammar is used');
-  if (fixture.scenario === 'gate-tree' && kind === 'gate') {
-    // The reviewer accepts, and its tools leave a byproduct in the project it reviewed.
+  if (fixture.scenario === 'gate-tree' && kind === 'review') {
+    // The reviewer reports nothing, and its tools leave a byproduct in the project it reviewed.
     fs.writeFileSync(join(prompt.project, 'gate-write.txt'), 'byproduct of the reviewer\'s tools');
     trace({ event: 'gate-wrote', project: prompt.project });
   }
   trace({ event: 'answer', stage:kind, answer, correctionText });
-  if (fixture.scenario === 'reconcile' && kind === 'work' && !fs.existsSync(join(fixture.root,'reconciled-once'))) {
-    fs.writeFileSync(join(fixture.root,'reconciled-once'),'yes');
-    emit({type:'result',subtype:'error',is_error:true});return;
-  }
+  const envelope = { kind: prompt.kind, answer };
   if (backend === 'codex') {
-    emit({ type: 'item.completed', item: { type: 'agent_message', text: JSON.stringify({ kind, answer }) } });
+    emit({ type: 'item.completed', item: { type: 'agent_message', text: JSON.stringify(envelope) } });
     emit({ type: 'turn.completed', usage: { input_tokens: 12, output_tokens: 7, cached_input_tokens: 0 } });
-  } else emit({ type: 'result', subtype: 'success', is_error: false, structured_output: { kind, answer },
+  } else emit({ type: 'result', subtype: 'success', is_error: false, structured_output: envelope,
     usage: { input_tokens: 12, output_tokens: 7, cache_read_input_tokens: 0, cache_creation_input_tokens: 0 }, total_cost_usd: 0 });
   });
 }
+
+const reviewFailureHeading = 'The review reported a reproducible failure';
 
 /** @param {{packageRoot:string,scenario:string,evidenceDirectory?:string,signal?:AbortSignal}} options */
 export async function publicAcceptance({ packageRoot, scenario, evidenceDirectory, signal }) {
@@ -320,12 +305,9 @@ export async function publicAcceptance({ packageRoot, scenario, evidenceDirector
   /** @type {Record<string,any>} */
   let report = { scenario, packageRoot, root, platform: process.platform };
   for (const path of [source, home, bin, fcHome]) await fs.mkdir(path);
-  // The role text the engine must hand each stage: the shipped file composed with the role's own prompt by the engine's one composer.
-  /** @param {string} purpose */
-  const rolePrompt = purpose => 'Return the typed ' + purpose + ' result.';
-  const { roleInstruction } = await load('exec/input.js');
-  const roleText = Object.fromEntries(await Promise.all(['work', 'gate'].map(async purpose =>
-    [purpose, roleInstruction(await fs.readFile(join(packageRoot, 'config/roles', purpose + '.md'), 'utf8'), rolePrompt(purpose))])));
+  // The provider must receive the selected template's text in its own instruction channel.
+  const roleText = Object.fromEntries(await Promise.all(['work', 'review'].map(async purpose =>
+    [purpose, (await fs.readFile(join(packageRoot, 'config/templates/engineering', purpose + '.md'), 'utf8')).trim()])));
   const fixture = { gitBase: { head: '', index: '' }, root, scenario, recovery, trace, socket, release, roleText, input:join(root,'external-input.txt'), preload: '', ca: join(root, 'explicit-ca'), nativeTmp: join(root, 'explicit-native-tmp') };
   await fs.writeFile(join(root, 'fixture.json'), JSON.stringify(fixture));
   // Copy raw module bytes: a test runner may transform imported functions, so
@@ -435,7 +417,7 @@ console.log(JSON.stringify({...challenge,actual}));process.exitCode=actual===cha
     const measurementCode = `const result=cp.spawnSync('nice',['-n','19',process.execPath,'check.mjs',${JSON.stringify(socket)}],{env:{},encoding:'utf8'});
 if(result.status===0)fs.writeFileSync('product.json',result.stdout);
 ${scenario === 'fixed-graph' ? "fs.mkdirSync('command-residue',{recursive:true});fs.writeFileSync('command-residue/unreadable','ignored command bytes',{mode:0});" : ''}
-${scenario==='many-command-later-gate'?"const prior=Number(fs.readFileSync('phase.txt','utf8'));fs.writeFileSync('phase.txt',String(prior+1));":''}
+${scenario==='many-command-check'?"const prior=Number(fs.readFileSync('phase.txt','utf8'));fs.writeFileSync('phase.txt',String(prior+1));":''}
 process.stdout.write(result.stdout);process.stderr.write(result.stderr);process.exit(result.status??1);`;
     const commandEnvironment = `const fs=require('node:fs'),cp=require('node:child_process'),assert=require('node:assert/strict');
 assert.equal(process.env.DECLARED_ONLY,'yes');assert.equal(process.env.EMPTY,'');
@@ -458,26 +440,17 @@ fs.appendFileSync(${JSON.stringify(join(root,'command-dispatches'))},process.env
     }
     const declaration = { criteria: [{ id: 'correct', text: 'Match the host measurement.' }], inputs: [
       { id: 'specification', path: 'spec.txt', kind: 'file', frozen: true },
-      ...(['mutable-input','frozen-input'].includes(scenario)?[{id:'external',path:fixture.input,kind:'file',frozen:scenario==='frozen-input'}]:[])], outputs: [{path:'product.json',kind:'file',existing:'create'}], results: [], allowBlocked: scenario==='terminal-accepted_blocked',
+      ...(['mutable-input','frozen-input'].includes(scenario)?[{id:'external',path:fixture.input,kind:'file',frozen:scenario==='frozen-input'}]:[])], outputs: [{path:'product.json',kind:'file',existing:'create'}], results: [], review: true,
       ...(scenario === 'host-claude' ? {bounds:{actions:908172635}} : {}),
+      // A review that found a reproducible failure reviews the fixed tree again only within a run duration.
+      ...(['fixed-repair','run-repo'].includes(scenario) ? {runDurationMs:publicTestTimeoutMs} : {}),
       commands: [{ id: 'Verify', argv: [nice, '-n', '19', process.execPath, '-e', commandCode.replace("spawnSync('nice'", `spawnSync(${JSON.stringify(nice)}`)],
         env: { DECLARED_ONLY: 'yes', EMPTY: '' }, inputs: ['specification'], required: true, unconfined: true }] };
     if (scenario === 'dead-controller' || recovery?.phase === 'command' || scenario === 'fresh-request') {
       declaration.commands.push({...declaration.commands[0],id:'Independent',inputs:[],
         argv:[nice,'-n','19',process.execPath,'-e',(commandEnvironment+measurementCode).replace("spawnSync('nice'", `spawnSync(${JSON.stringify(nice)}`)]});
     }
-    if(scenario==='many-command-later-gate')declaration.commands=Array.from({length:16},(_,i)=>({...declaration.commands[0],id:'Verify'+i}));
-    if(scenario==='stale-source')declaration.commands[0].argv[declaration.commands[0].argv.length-1]=
-      String(declaration.commands[0].argv.at(-1)).replace('process.exit(result.status??1);',
-        "process.exit(Number(fs.readFileSync('a/input.txt','utf8')));");
-    if (['dependency-reuse','stale-source'].includes(scenario)) {
-      for (const directory of scenario === 'stale-source' ? ['a'] : ['a','b']) {
-        await fs.mkdir(join(source,directory));
-        await fs.writeFile(join(source,directory,'input.txt'),scenario==='stale-source'?'0':'original');
-      }
-      if (scenario === 'dependency-reuse') declaration.commands = ['A','B'].map(id => ({...declaration.commands[0],id,argv:[process.execPath,'-e',
-        `console.log(require('node:fs').readFileSync('${id.toLowerCase()}/input.txt','utf8'))`],inputs:[],required:true,dependsOn:[id.toLowerCase()+'/']}));
-    }
+    if(scenario==='many-command-check')declaration.commands=Array.from({length:16},(_,i)=>({...declaration.commands[0],id:'Verify'+i}));
     if (scenario === 'run-repo') {
       /** @param {string} cwd @param {string[]} args */
       const git = (cwd, ...args) => { const result = spawnSync('git', ['-C', cwd, ...args], { env, encoding: 'utf8' }); assert.equal(result.status, 0, result.stderr); return result.stdout; };
@@ -508,7 +481,7 @@ assert.equal(git('-C',${JSON.stringify(other)},'rev-parse','HEAD'),${JSON.string
     const backend = scenario === 'host-codex' ? 'codex' : 'claude';
     await fs.writeFile(custom, JSON.stringify({ ...config,
       ...(scenario === 'host-claude' ? {bounds:{actions:908172635},adapterInputLimitChars:{codex:908172636,claude:908172637}} : {}), sharedCaches: [source], devices: ['missing'], providerHomes: { ignored: true },
-      roles: ['work', 'gate'].map(purpose => ({ id: purpose, description: purpose, prompt: rolePrompt(purpose),
+      roles: ['work', 'review'].map(purpose => ({ id: purpose, description: purpose,
         // fixed-mixed: work runs on Codex, review on Claude, each with its own backend's default model and effort.
         ...scenario === 'fixed-mixed' ? { backend: purpose === 'work' ? 'codex' : 'claude', model: 'default', effort: 'default' }
           : { backend, model: 'synthetic-model', effort: 'low' } })) }));
@@ -570,7 +543,13 @@ assert.equal(git('-C',${JSON.stringify(other)},'rev-parse','HEAD'),${JSON.string
       } else {
         before = await settled();
         assert.equal(before.status,'parked');
-        assert.equal(before.conclusion?.reason,'recovery_unknown');
+        // The provider failed the first author, which changed nothing; its tree was checked and with no passing tree the run parks.
+        assert.equal(before.conclusion?.reason,'attempt_failed');
+        assert.deepEqual(before.attempts.map(/** @param {any} attempt */ attempt=>attempt.ending),['provider_unknown']);
+        assert.deepEqual(before.rounds?.map(/** @param {any} round */ round=>round.check),['failed']);
+        // Unchanged is not recorded: the first checkpoint of the attempt still holds the tree the author started from.
+        const [author]=before.attempts;
+        assert.equal(before.checkpoints.find(/** @param {any} item */ item=>item.address.attempt===author.address.attempt)?.tree,author.before);
         await until(async()=>await nativeIdentity.observeController(activationOwner)==='inactive','matrix parked controller exits');
         before=await projection(); // Claim-release attention is committed while the controller closes.
         assert.equal((await invoke(['status',run])).json().status,'parked');
@@ -609,7 +588,7 @@ assert.equal(git('-C',${JSON.stringify(other)},'rev-parse','HEAD'),${JSON.string
       if (recovery.control === 'text') await invoke(['guide',run,'Inspect retained uncertainty and continue from the recovered base.']);
       await invoke(['resume',run]);
       const completed=await settled();
-      assert.equal(completed.status,'complete','fixed workflow continuation settles through independent delivery: '+JSON.stringify(completed.conclusion));
+      assert.equal(completed.status,'complete','continuation settles through the check and review to delivery: '+JSON.stringify(completed.conclusion));
       assert(completed.attempts.some(receipt=>!oldAttempts.includes(JSON.stringify(receipt.address))&&receipt.ending==='delivered'),
         'matrix continuation settles a new native invocation');
       for (const raw of before.received) assert.deepEqual(completed.received.find(receipt=>JSON.stringify(receipt.address)===JSON.stringify(raw.address)),raw,'original native receipt is retained even if the operator retires its request');
@@ -618,17 +597,17 @@ assert.equal(git('-C',${JSON.stringify(other)},'rev-parse','HEAD'),${JSON.string
         completed.attempts.some(receipt=>JSON.stringify(invocation.address)===JSON.stringify({kind:'stage',...receipt.address}))
         || completed.closedInvocations.some(closed=>JSON.stringify(closed)===JSON.stringify(invocation))),
         'every author invocation is settled or explicitly closed unmeasured');
-      assert(completed.attempts.some(receipt=>receipt.address.stage==='gate'&&receipt.ending==='delivered'),'independent review actually settled');
+      assert(completed.attempts.some(receipt=>receipt.address.stage==='review'&&receipt.ending==='delivered'),'independent review actually settled');
       assert.deepEqual(completed.launch.runtime,before.launch.runtime,'original runtime pin retained');
       if (recovery.phase === 'command') {
         const interrupted=completed.reservations.filter(r=>r.identity==='Verify');
-        assert.equal(interrupted.length,2,'each gate attempt owns its command request');
+        assert.equal(interrupted.length,2,'the interrupted request and its replacement');
         assert.deepEqual(interrupted[0],{...oldReservations.find(r=>r.identity==='Verify'),state:'closed-unmeasured'},'original request remains spent');
         assert.equal(interrupted[1].state,'committed');
         assert(interrupted[0].invocation.address.kind==='stage' && interrupted[1].invocation.address.kind==='stage');
-        assert.notEqual(interrupted[1].invocation.address.attempt,interrupted[0].invocation.address.attempt,'new attempt requests afresh');
+        assert.equal(interrupted[1].invocation.address.attempt,interrupted[0].invocation.address.attempt,'the same round is checked again');
         assert.equal(interrupted[0].state,'closed-unmeasured');
-        assert.equal(completed.commands.length,2,'the fresh gate requests are measured');
+        assert.equal(completed.commands.length,2,'the fresh check requests are measured');
         assert.equal((await fs.readFile(join(root,'command-dispatches'),'utf8')).trim().split('\n').length,3,'one interrupted request and two fresh declared requests');
         assert.equal(oldReservations.filter(r=>r.identity==='Verify').length,1);
       }
@@ -636,23 +615,6 @@ assert.equal(git('-C',${JSON.stringify(other)},'rev-parse','HEAD'),${JSON.string
       report.matrix={...recovery,status:completed.status,wallMs:performance.now()-matrixStart,
         beforeAttempts:before.attempts.length,afterAttempts:completed.attempts.length,
         reservations:completed.reservations.map(r=>({state:r.state,invocation:r.invocation}))};
-    } else if(scenario.startsWith('terminal-')){
-      const completed=await settled();const expected=scenario.slice('terminal-'.length);
-      assert.equal(completed.status,expected);
-      await until(async()=>await nativeIdentity.observeController(activationOwner)==='inactive','terminal controller exits');
-      await invoke(['status',run]);
-      for(const args of [['guide',run,'Continue'],['resume',run]])
-        assert.notEqual((await invoke(args,null)).code,0,'terminal state refuses continuation');
-      assert.equal((await projection()).invocations.length,completed.invocations.length,'terminal state admits no work');
-      assert.equal((await invoke(['status',run])).json().status,expected);
-      if(expected==='accepted_blocked'){
-        const product=await fs.readFile(join(copied,'product.json'));
-        assert.equal((await invoke(['land',run])).json().state,'reclaimed');
-        assert.equal((await invoke(['land',run])).json().state,'reclaimed');
-        assert.deepEqual(await fs.readFile(join(storeRoot,'deliveries',run,'project','product.json')),product);
-        assert.notEqual((await invoke(['resume',run],null)).code,0);
-      }
-      report.terminal={status:expected,invocations:completed.invocations.length};
     } else if (scenario.startsWith('reclaim-')) {
       const completed=await settled();assertComplete(completed);
       await until(async()=>await nativeIdentity.observeController(activationOwner)==='inactive','complete controller exits before reclaim');
@@ -698,7 +660,7 @@ assert.equal(git('-C',${JSON.stringify(other)},'rev-parse','HEAD'),${JSON.string
       await until(async()=>{const current=await projection();assert(['pending','running'].includes(current.status),JSON.stringify(current.conclusion));
         try{return Number(await fs.readFile(join(root,'command-ready'),'utf8'));}catch{return false;}},'stage-start command ready');
       const before=await projection();
-      assert.equal(before.currentStage,'gate');
+      assert.equal(before.currentStage,'work','the check runs inside the author round');
       const started=performance.now();
       const cancel=await invoke(['cancel',run]);
       const operation=cancel.json();
@@ -711,13 +673,13 @@ assert.equal(git('-C',${JSON.stringify(other)},'rev-parse','HEAD'),${JSON.string
       assert.equal(await host.probeOwner(activationOwner),'dead','cancel confirms controller closure');
       assert.deepEqual(cancelledProjection.commands.at(-1)?.execution,{state:'unfinished',reason:'cancelled'});
       assert.equal(cancelledProjection.obligations.length,0);
-      assert(!cancelledProjection.attempts.some(attempt=>attempt.address.stage==='gate'),'cancel fence admits no reviewer after the command');
+      assert(!cancelledProjection.attempts.some(attempt=>attempt.address.stage==='review'),'cancel fence admits no reviewer after the command');
       report.cancel={wallMs:performance.now()-started,operation};
       assert.equal((await projection()).status,'cancelled');
     } else if (['resume-guide','resume-direct'].includes(scenario)) {
       const parked=await settled();
-      assert.equal(parked.status,'parked');assert.equal(parked.conclusion?.reason,'backstop');
-      assert.equal(parked.backstop.failureSuffix,4);
+      assert.equal(parked.status,'parked');assert.equal(parked.conclusion?.reason,'attempt_failed');
+      assert.deepEqual(parked.rounds?.map(round=>round.check),['failed']);
       await until(async()=>await host.probeOwner(activationOwner)==='dead','parked controller exits before resume');
       if (scenario === 'resume-guide') {
         const publicStatus = (await invoke(['status', run])).json();
@@ -727,21 +689,23 @@ assert.equal(git('-C',${JSON.stringify(other)},'rev-parse','HEAD'),${JSON.string
       }
       await invoke(['status', run]);
       await invoke(['resume', run]);
-        const resumed=await settled();
-        const delivered=resumed.attempts.filter(attempt=>attempt.address.stage==='work' && attempt.ending==='delivered');
-        assert.equal(delivered.length,1,'resume dispatches and settles the next actual author invocation');
-        assert(resumed.attempts.some(attempt=>attempt.address.stage==='gate' && attempt.ending==='delivered'),'resume proceeds through the next stage');
-        assert.equal(resumed.backstop.segment,parked.backstop.segment+1);
-        assert.equal(resumed.attempts.filter(attempt=>attempt.ending==='invalid_answer').length,4,'historical failures remain retained');
-        assertComplete(resumed);
-        assert.equal(resumed.commands.length,1,'next-stage declared command also executes after the historical park');
-        const rows=(await fs.readFile(trace,'utf8')).trim().split('\n').map(row=>JSON.parse(row));
-        const authors=rows.filter(row=>row.event==='author-invocation');
-        assert.equal(authors.length,5);
-        assert.equal(authors.at(-1).guidance.length,scenario==='resume-guide'?1:0,'guidance is consumed only by the resumed author');
-        assert.equal(rows.filter(row=>row.kind==='gate' && row.event==='entered').length,1,'independent native gate actually runs');
-        report.resumed={status:resumed.status,segment:resumed.backstop.segment,authorAttempts:5,nextStage:'gate',guidance:authors.at(-1).guidance.length};
-      report.parked={status:parked.status,reason:parked.conclusion?.reason,segment:parked.backstop.segment,failureSuffix:parked.backstop.failureSuffix};
+      const resumed=await settled();
+      assert.equal(resumed.status,'complete',JSON.stringify(resumed.conclusion));
+      assert.deepEqual(resumed.conclusion?.delivery,{check:'passed',review:resumed.attempts.some(attempt=>attempt.address.stage==='review')?'no_failure':'none'});
+      assert.deepEqual(resumed.rounds?.map(round=>round.check),['failed','passed']);
+      assert.equal(resumed.attempts.filter(attempt=>attempt.address.stage==='work' && attempt.ending==='delivered').length,1,'resume runs another author round');
+      assert(resumed.attempts.some(attempt=>attempt.address.stage==='review' && attempt.ending==='delivered'),'the passing tree is reviewed');
+      assert.equal(resumed.attempts.filter(attempt=>attempt.ending==='invalid_answer').length,1,'the first round remains retained');
+      assert.equal(resumed.commands.length,2,'one check per round');
+      const rows=(await fs.readFile(trace,'utf8')).trim().split('\n').map(row=>JSON.parse(row));
+      const authors=rows.filter(row=>row.event==='author-invocation');
+      assert.equal(authors.length,2);
+      assert.equal(authors[0].previousCheck,null);
+      assert.match(authors[1].previousCheck,/Verify: exit 1, log /,'the new round is told what the check printed');
+      assert.equal(authors[1].guidance.length,scenario==='resume-guide'?1:0,'guidance is consumed only by the resumed author');
+      assert.equal(rows.filter(row=>row.kind==='review' && row.event==='entered').length,1,'independent native review runs once');
+      report.resumed={status:resumed.status,authorAttempts:2,guidance:authors[1].guidance.length};
+      report.parked={status:parked.status,reason:parked.conclusion?.reason};
     } else if (scenario === 'dead-controller') {
       const held = {pid:await until(async () => {try {return Number(await fs.readFile(join(root, 'command-ready'),'utf8'));}catch{return false;}}, 'live declared command')};
       const interrupted = await projection();
@@ -783,19 +747,19 @@ assert.equal(git('-C',${JSON.stringify(other)},'rev-parse','HEAD'),${JSON.string
       assert(!page.includes('data-status="running"'), 'monitor must reflect controller interruption');
       const originalPin = (await projection()).launch.runtime;
       report.operator = [{argv:['status',run],result:single}];
-      await fs.writeFile(join(root,'command-continue'),'The interrupted request is closed; independent review will measure a new request.');
+      await fs.writeFile(join(root,'command-continue'),'The interrupted request is closed; the resumed check will measure a new request.');
       const resumed = await invoke(['resume', run]);
       report.operator.push({argv:['resume',run],result:resumed.json()});
       const completed = await settled();
-      assert.equal(completed.status,'complete','dead command continuation settles fresh gate requests and independent review: '+JSON.stringify(completed.conclusion));
+      assert.equal(completed.status,'complete','dead command continuation checks the round again and reviews it: '+JSON.stringify(completed.conclusion));
       assert.deepEqual(completed.launch.runtime,originalPin);
       assert.equal(await host.probeOwner(observedOwner),'dead','resume closes owned survivors');
       const stageCommands=completed.reservations.filter(r=>r.identity==='Verify');
-      assert.equal(stageCommands.length,2,'each gate attempt owns its command request');
+      assert.equal(stageCommands.length,2,'the interrupted request and its replacement');
       assert.deepEqual(stageCommands[0],{...interrupted.reservations.find(r=>r.identity==='Verify'),state:'closed-unmeasured'},'interrupted request remains spent in its reserving attempt');
       assert.equal(stageCommands[1].state,'committed');
       assert(stageCommands[0].invocation.address.kind==='stage' && stageCommands[1].invocation.address.kind==='stage');
-      assert.notEqual(stageCommands[1].invocation.address.attempt,stageCommands[0].invocation.address.attempt,'new attempt requests afresh');
+      assert.equal(stageCommands[1].invocation.address.attempt,stageCommands[0].invocation.address.attempt,'the same round is checked again');
       assert.equal((await fs.readFile(join(root,'command-dispatches'),'utf8')).trim().split('\n').length,3,'one interrupted dispatch and two fresh declared requests');
       assert.equal(await fs.readFile(join(root,'command-effects'),'utf8'),'effect\n');
       assert.equal(completed.invocations.filter(invocation=>invocation.charge==='command').length,commandReservations+2);
@@ -806,7 +770,7 @@ assert.equal(git('-C',${JSON.stringify(other)},'rev-parse','HEAD'),${JSON.string
       const streams=await Promise.all(oldProcesses.map(receipt=>evidence.readEvidence(journal,receipt.stdout)));
       assert(streams.some(item=>item.ok&&Buffer.from(item.value).toString().includes('external effect recorded')),'unknown command streams survive');
       assert(completed.attempts.some(a=>a.address.stage==='work'&&a.ending==='delivered'));
-      assert(completed.attempts.some(a=>a.address.stage==='gate'&&a.ending==='delivered'));
+      assert(completed.attempts.some(a=>a.address.stage==='review'&&a.ending==='delivered'));
       report.recovery={status:completed.status,reservations:completed.reservations};
     } else if (scenario === 'external-signal' || scenario.startsWith('inactivity')) {
       const pid = await until(async () => { try { return Number(await fs.readFile(join(root, 'command-ready'), 'utf8')); } catch { return false; } }, 'idle real command');
@@ -816,9 +780,14 @@ assert.equal(git('-C',${JSON.stringify(other)},'rev-parse','HEAD'),${JSON.string
         assert.deepEqual(p.commands.at(-1)?.execution, { state: 'unfinished', reason: 'signalled', signal:'SIGTERM' }, 'external SIGTERM remains known signalled');
         const receipt = (await events()).flatMap(e=>e.payload.type==='process'&&e.payload.receipt.signal==='SIGTERM'?[e.payload.receipt]:[]).at(-1);
         assert(receipt?.owner); assert.equal(await host.probeOwner(receipt.owner), 'dead');
-        const terminal = await settled();
-        assert.equal(terminal.status, 'incomplete', 'required signalled command cannot become a successful delivery');
-        assert.equal(terminal.conclusion?.reason, 'command_unfinished');
+        const parked = await settled();
+        assert.equal(parked.status, 'parked', 'required signalled command cannot become a successful delivery');
+        assert.equal(parked.conclusion?.reason, 'attempt_failed');
+        await until(async()=>await host.probeOwner(activationOwner)==='dead','parked controller exits before landing');
+        const landed = (await invoke(['land', run])).json();
+        assert.equal(landed.state, 'reclaimed');
+        assert.equal(landed.verification?.check, 'not_passed');
+        assert.equal((await projection()).status, 'incomplete');
       } else {
         // Virtual time is a Node preload in this test's disposable process tree;
         // there is no production timeout option or production source edit.
@@ -849,7 +818,7 @@ assert.equal(git('-C',${JSON.stringify(other)},'rev-parse','HEAD'),${JSON.string
         }
       }
     } else if (scenario === 'reconcile') {
-      const p = await settled();assert.equal(p.status, 'parked');
+      const p = await settled();assert.equal(p.status, 'parked');assert.equal(p.conclusion?.reason, 'attempt_failed');
       await until(async()=>await host.probeOwner(activationOwner)==='dead','parked controller exits before reconciliation');
       const selected = async () => (await events()).filter(e => ['owner_closed', 'accounting_interrupted'].includes(e.payload.type)).map(e => e.payload);
       await invoke(['guide', run, 'First reconciliation of the parked run']);
@@ -884,16 +853,16 @@ assert.equal(git('-C',${JSON.stringify(other)},'rev-parse','HEAD'),${JSON.string
       await invoke(['resume',run]);
       assert.equal((await settled()).status,'complete','resolved fatal boundary allows actual continuation');
     } else if (scenario === 'gate-tree') {
-      // A reviewer that accepts and leaves bytes behind completes the run; what is delivered is the tree it reviewed.
+      // A reviewer that leaves bytes behind does not change the delivery; what is delivered is the tree it reviewed.
       const p = await settled();
       assertComplete(p);
       const wrote = (await fs.readFile(trace, 'utf8')).trim().split('\n').map(row => JSON.parse(row)).filter(row => row.event === 'gate-wrote');
       assert.equal(wrote.length, 1, 'the reviewer wrote once');
-      const gate = p.attempts.find(attempt => attempt.address.stage === 'gate');
-      assert(gate && gate.ending === 'delivered', 'the accepting gate is delivered');
+      const gate = p.attempts.find(attempt => attempt.address.stage === 'review');
+      assert(gate && gate.ending === 'delivered', 'the review answered');
       const content = await load('records/content.js');
       assert.deepEqual(value(await content.changedTreePaths(journal, gate.before, gate.after)), ['gate-write.txt'], 'the reviewer left exactly the byproduct');
-      assert.equal(p.checkpoints.at(-1)?.tree, gate.before, 'the delivered tree is the tree the gate reviewed');
+      assert.equal(p.checkpoints.at(-1)?.tree, gate.before, 'the delivered tree is the tree the review read');
       assert.equal(p.checkpoints.at(-1)?.state, 'safe');
       await assert.rejects(fs.access(join(wrote[0].project, 'gate-write.txt')), { code: 'ENOENT' }, 'the byproduct is not delivered');
       report.status = p.status; report.conclusion = p.conclusion;
@@ -909,72 +878,49 @@ assert.equal(git('-C',${JSON.stringify(other)},'rev-parse','HEAD'),${JSON.string
         {refusal:{ok:false,kind:'unavailable',detail:diagnostic}}, 'preparation Result retained exactly in diagnostic stderr');
       const status = (await invoke(['status', run])).json();
       assert(status.attention?.detail.includes(diagnostic), 'operator attention retains exact preparation Result detail');
-      assert(status.attention?.detail.includes('diagnostic git/objects/'), 'operator receives diagnostic locator');
       const hook = await import(pathToFileURL(join(packageRoot, 'dist-rewrite/flowcrew-session.mjs')).href);
       const wake = await hook.runHook({session_id:'synthetic-acceptance'}, {storeRoots:[storeRoot],tasksRoot:join(root,'tasks')}, 'Wake');
       assert(wake.stderr.includes(diagnostic), 'hook text retains preparation refusal');
       report.status = p.status; report.conclusion = p.conclusion;
     } else {
       const p = await settled();
-      if (scenario === 'dependency-reuse') {
-        assertComplete(p);
-        assert.match(p.conclusion?.detail ?? '',/B: reused from gate\//);
-        assert.deepEqual(p.commands.map(receipt=>receipt.command),['A','B','A']);
-        const reviews = p.attempts.filter(attempt=>attempt.address.stage==='gate');
-        assert.equal(reviews.length,2);
-        assert.equal(reviews[1]?.reusedCommands?.find(/** @param {any} item */ item=>item.receipt.command==='B')?.receipt.command,'B');
-        const status = (await invoke(['status',run])).json();
-        const progress = status.stages.find(/** @param {any} stage */ stage=>stage.id==='gate').commandProgress;
-        assert.equal(progress.find(/** @param {any} command */ command=>command.command==='B').reused,`reused from gate/${reviews[0].address.attempt}`);
-        assert.match(progress.find(/** @param {any} command */ command=>command.command==='A').source,/^from gate\//);
-        assert.equal(progress.find(/** @param {any} command */ command=>command.command==='A').reused,undefined);
-        for (const command of progress) assert.match(command.source,/tree [a-f0-9]{64}/);
-        report.reuseStatus = progress;
-      }
       if (scenario.startsWith('fixed-') || scenario === 'run-repo') {
         assertComplete(p);
-        assert.deepEqual(p.attempts.map(/** @param {any} attempt */ attempt=>attempt.address.stage), ['fixed-graph','fixed-mixed'].includes(scenario) ? ['work','gate'] : ['work','gate','repair','gate'],
-          'the fixed graph runs work, then the gate, and after a rejection repair, then the gate again');
+        assert.deepEqual(p.attempts.map(/** @param {any} attempt */ attempt=>attempt.address.stage), ['fixed-graph','fixed-mixed'].includes(scenario) ? ['work','review'] : ['work','review','work','review'],
+          'an author round, its check, a review, and after a reproducible failure another round and a review of its tree');
+        assert.deepEqual(p.rounds?.map(round=>round.check), ['fixed-graph','fixed-mixed'].includes(scenario) ? ['passed'] : ['passed','passed']);
+        assert.deepEqual(p.conclusion?.delivery, { check: 'passed', review: 'no_failure' });
+        assert.equal((await invoke(['status', run])).json().lastReview?.round, p.rounds?.length);
         assert.equal(p.revisions.length, 1, 'no planner ever revised the graph');
-        assert(p.attempts.every(/** @param {any} attempt */ attempt=>['work','gate'].includes(attempt.answer?.kind ?? '')));
-        const gate = p.plan.plan.stages.find(/** @param {any} stage */ stage=>stage.purpose==='gate');
-        assert(gate && !Object.hasOwn(gate, 'instruction'), 'the admitted gate stage has no instruction');
+        assert(p.attempts.every(/** @param {any} attempt */ attempt=>['work','review'].includes(attempt.answer?.kind ?? '')));
+        const gate = p.plan.plan.stages.find(/** @param {any} stage */ stage=>stage.purpose==='review');
+        assert(gate && !Object.hasOwn(gate, 'instruction'), 'the admitted review stage has no instruction');
         const rows = (await fs.readFile(trace,'utf8')).trim().split('\n').map(row=>JSON.parse(row));
         assert(!rows.some(row=>row.kind==='plan'), 'no planner provider call');
         if (scenario === 'fixed-mixed') {
-          assert.deepEqual(rows.filter(row=>row.event==='entered').map(row=>[row.kind,row.backend]), [['work','codex'],['gate','claude']]);
-          assert(setup.json().interpretation.some(/** @param {string} line */ line=>/^Role gate: backend=claude, model=provider default \(builtin\)/.test(line)));
+          assert.deepEqual(rows.filter(row=>row.event==='entered').map(row=>[row.kind,row.backend]), [['work','codex'],['review','claude']]);
+          assert(setup.json().interpretation.some(/** @param {string} line */ line=>/^Role review: backend=claude, model=provider default \(builtin\)/.test(line)));
           assert(setup.json().interpretation.some(/** @param {string} line */ line=>/^Role work: backend=codex, model=provider default \(builtin\)/.test(line)));
         }
-        if (['fixed-repair','run-repo'].includes(scenario)) {
+        if (['fixed-repair','run-repo'].includes(scenario))
           assert.equal(rows.filter(row=>row.event==='repair-findings').length, 1);
-          assert.deepEqual(p.transitions.map(item=>item.outcome),['rejected_repairable','accepted']);
-        }
       }
       if (scenario === 'fresh-request') assert.equal(p.commands.length, 2, 'two distinct declarations execute on unchanged source bytes');
       if (scenario === 'frozen-copy') {
         assert.equal(await fs.readFile(join(root, 'mutated'), 'utf8'), 'yes');
         assert.equal(await fs.readFile(join(copied, 'spec.txt'), 'utf8'), 'Synthetic frozen specification.\n', 'copied frozen mutation restored');
         assert(p.attempts.some(a => a.ending === 'isolation_failure'), 'copied frozen mutation causes isolation_failure');
-        assert.equal(p.status,'complete', 'retry succeeds after frozen copy restoration');
-        assert(!p.attempts.some(a=>a.ending==='provider_unknown'), 'fake provider succeeds on retry');
-      } else if(scenario==='stale-source') {
-        assert.equal(p.status,'incomplete','earlier-tree pass cannot satisfy final delivery');
-        assert.equal(p.conclusion?.reason,'command_nonzero');
-        assert.match(p.conclusion?.detail??'',/Verify.*exit 7/);
-        assert.deepEqual(p.commands.map(c=>c.execution),[{state:'complete',exit:0},{state:'complete',exit:7}]);
-        assert.notEqual(p.commands[0].before,p.commands[1].before,'source changed after earlier pass');
-        const status=(await invoke(['status',run])).json();
-        assert(JSON.stringify(status.attention).includes('Verify'),'attention names the failed command');
+        assert.equal(p.status,'complete', 'the check runs on the restored tree');
+        assert(!p.attempts.some(a=>a.ending==='provider_unknown'), 'fake provider succeeds');
       } else if(scenario==='frozen-input') {
         assert(p.attempts.some(a=>a.ending==='isolation_failure'),'frozen external change retains isolation_failure');
         assert(p.checkpoints.some(c=>c.state==='quarantined'));
       } else assertComplete(p);
-      if(scenario==='many-command-later-gate') {
-        assert.equal(p.commands.length,16,'the fixed gate runs every required command');
+      if(scenario==='many-command-check') {
+        assert.equal(p.commands.length,16,'the check runs every required command');
         assert(p.commands.every(c=>c.before!==c.after),'read-and-produced writes belong to the delivered command phase');
         assert.equal(await fs.readFile(join(copied,'phase.txt'),'utf8'),'16');
-        const gate=p.plan.plan.stages.find(s=>s.id==='gate');assert(gate?.commands);assert.equal(gate.commands.length,16);
+        const work=p.plan.plan.stages.find(s=>s.id==='work');assert(work?.commands);assert.equal(work.commands.length,16);
         assert(p.attempts.every(a=>a.ending==='delivered'),'later commands never rewrite the first safe work answer');
         assert(!JSON.stringify(p.plan.plan).includes('observations'));
       }
@@ -1002,7 +948,7 @@ assert.equal(git('-C',${JSON.stringify(other)},'rev-parse','HEAD'),${JSON.string
         absent(input);assert(input.includes('Use measured host feedback.\n') && !input.startsWith('{'), 'the brief body arrives unescaped in a Markdown message');
       }
       const workPid=rows.find(row=>row.kind==='work'&&row.event==='entered')?.pid;
-      const gatePid=rows.find(row=>row.kind==='gate'&&row.event==='entered')?.pid;
+      const gatePid=rows.find(row=>row.kind==='review'&&row.event==='entered')?.pid;
       if (!['frozen-copy','frozen-input'].includes(scenario)) assert(workPid && gatePid && workPid !== gatePid, 'independent gate is a separate native invocation');
       const streams = await Promise.all((await events()).flatMap(e=>e.payload.type==='process'?[e.payload.receipt]:[]).map(async receipt => ({
         stdout: Buffer.from(value(await evidence.readEvidence(journal, receipt.stdout))).toString(),
@@ -1014,12 +960,11 @@ assert.equal(git('-C',${JSON.stringify(other)},'rev-parse','HEAD'),${JSON.string
     }
     if (scenario === 'run-repo') {
       const p = await projection();
-      const work = p.attempts.find(a => a.address.stage === 'work');
-      const gate = p.attempts.find(a => a.address.stage === 'gate');
-      const repair = p.attempts.find(a => a.address.stage === 'repair');
+      const [work, repair] = p.attempts.filter(a => a.address.stage === 'work');
+      const gate = p.attempts.find(a => a.address.stage === 'review');
       assert(work && gate && repair);
-      assert.notEqual(gate.before, gate.after, 'gate perturbed working bytes before restore');
-      assert.equal(repair.before, gate.before, 'repair begins from the restored checkpoint');
+      assert.notEqual(gate.before, gate.after, 'the review perturbed working bytes before restore');
+      assert.equal(repair.before, gate.before, 'the next round begins from the restored tree');
       const landed = (await invoke(['land', run])).json();
       assert.equal(landed.state, 'reclaimed');
       const delivery = join(storeRoot, 'deliveries', run), patch = await fs.readFile(join(delivery, 'changes.patch'), 'utf8');

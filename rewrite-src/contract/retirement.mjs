@@ -1,14 +1,23 @@
 // All compatibility retirement belongs here; decoders retain their own live-field validation.
 // Recorded fixed graphs may carry obsolete gate instructions; live writes remain strict.
+// `renamed` reads a recorded value under its current name.
+const renamedReason = { gate_irreparable: 'review_irreparable' };
 const inventory = {
   journalPayload: { fields: [], children: { launch: 'launch', plan: 'admittedPlan', checkpoint: 'checkpoint',
-    receipt: 'commandReceipt', reservation: 'reservation', measured: 'setupEvidence',
+    receipt: 'commandReceipt', reservation: 'reservation', measured: 'setupEvidence', conclusion: 'conclusion',
     invocation: 'invocation', intent: 'intent', operation: 'operation' } },
   projection: { fields: [], children: { launch: 'launch', plan: 'admittedPlan', revisions: 'admittedPlan',
     received: 'attempt', attempts: 'attempt', commands: 'commandReceipt', reservations: 'reservation',
     checkpoints: 'checkpoint', lineage: 'lineage', timeline: 'timeline', invocations: 'invocation',
-    closedInvocations: 'invocation', intents: 'intent', operations: 'operation', transitions: 'gateTransition' } },
-  launch: { fields: [], children: { plan: 'recordedPlan', setup: 'setupEvidence' } },
+    closedInvocations: 'invocation', intents: 'intent', operations: 'operation', transitions: 'gateTransition', conclusion: 'conclusion' } },
+  conclusion: { fields: [], renamed: { reason: renamedReason } },
+  status: { fields: ['gates', 'backstop'], renamed: { stopReason: renamedReason },
+    children: { attention: 'attention', stages: 'recordedStage', plan: 'statusPlan', activity: 'activity' } },
+  attention: { fields: ['condition'], renamed: { reason: renamedReason } },
+  statusPlan: { fields: [], children: { pending: 'recordedPlan' } },
+  activity: { fields: [], renamed: { source: { gate: 'review' } } },
+  launch: { fields: [], children: { plan: 'recordedPlan', setup: 'setupEvidence', roles: 'recordedRole' } },
+  recordedRole: { fields: ['prompt'] },
   admittedPlan: { fields: [], children: { plan: 'recordedPlan' } },
   reservation: { fields: [], children: { key: 'commandKey', receipt: 'commandReceipt', invocation: 'invocation' } },
   timeline: { fields: [], children: { stages: 'stageHistory' } },
@@ -23,7 +32,7 @@ const inventory = {
   plan: { fields: ['observations'], children: { stages: 'stage' } },
   recordedPlan: { fields: ['observations'], children: { stages: 'recordedStage' } },
   stage: { fields: ['skills'] },
-  recordedStage: { fields: ['skills'], gateFields: ['instruction'] },
+  recordedStage: { fields: ['skills'], gateFields: ['instruction'], renamed: { purpose: { gate: 'review' } } },
   attempt: { fields: [], children: { answer: 'stageAnswer' } },
   stageAnswer: { fields: [], children: { answer: 'answer' } },
   answer: { fields: ['observations'] },
@@ -40,7 +49,7 @@ const inventory = {
   commandContext: { fields: ['grant'] },
   output: { fields: ['provision', 'mutation'] },
 };
-/** Discard retired keys without interpreting their values; unknown keys reach the receiving schema.
+/** Discard retired keys without interpreting their values and give renamed values their current name; unknown keys reach the receiving schema.
  * @param {unknown} value @param {keyof typeof inventory} scope @param {(line:string)=>void} [advisory]
  * @param {(value:any, scope:keyof typeof inventory)=>any} [decode]
  * @returns {any}
@@ -53,6 +62,7 @@ export function ignoreRetired(value, scope, advisory, decode) {
     if (value === null || typeof value !== 'object' || Array.isArray(value)) return value;
     const entry = inventory[scope];
     const gateFields = /** @type {readonly string[]} */ ('gateFields' in entry && value.purpose === 'gate' ? entry.gateFields : []);
+    const renamed = /** @type {Record<string,Record<string,string>>} */ ('renamed' in entry ? entry.renamed : {});
     const valueType = value.type;
     const result = Object.fromEntries(Object.entries(value).flatMap(([key, value]) => {
       if (entry.fields.some(field => field === key) || gateFields.includes(key)) { removed.push(prefix + key); return []; }
@@ -61,6 +71,7 @@ export function ignoreRetired(value, scope, advisory, decode) {
         ? 'attempt' : Object.hasOwn(children, key) ? children[key] : undefined;
       if (child) value = Array.isArray(value) ? value.map((item, index) => visit(item, child, `${prefix}${key}[${index}].`))
         : visit(value, child, `${prefix}${key}.`);
+      else if (Object.hasOwn(renamed, key) && typeof value === 'string' && Object.hasOwn(renamed[key], value)) value = renamed[key][value];
       return [[key, value]];
     }));
     return decode ? decode(result, scope) : result;

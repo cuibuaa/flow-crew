@@ -344,7 +344,9 @@ describe('FlowCrew skill installer', () => {
     expect(existsSync(join(fixture.project, '.agents', 'skills', 'fc-ship', 'SKILL.md'))).toBe(true);
     expect(existsSync(join(fixture.project, '.claude', 'skills', 'fc-ship', 'SKILL.md'))).toBe(true);
     expect(existsSync(join(fixture.home, '.agents'))).toBe(false);
-    expect(existsSync(join(fixture.home, '.claude'))).toBe(false);
+    // The hooks' per-user file is the one thing a project install puts in Claude's configuration directory.
+    expect(readdirSync(join(fixture.home, '.claude'))).toEqual(['flowcrew-session.json']);
+    expect(existsSync(join(fixture.project, '.claude', 'flowcrew-session.json'))).toBe(false);
   });
 
   it('installs self-contained bundles with every relative link resolving and idempotently retires legacy Claude commands', () => {

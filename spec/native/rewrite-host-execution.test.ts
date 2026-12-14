@@ -3,6 +3,7 @@ import { createServer } from 'node:net';
 import { mkdir, writeFile, readFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { fixture, known } from '../fixtures/rewrite-host.js';
+import { launchInvocation } from '../../dist-rewrite/host/process.js';
 
 it('P7 A7 declared TMPDIR is exact, undeclared TMPDIR is private scratch; all declared env keys apply last', async () => {
   const f = await fixture();
@@ -24,6 +25,25 @@ it('P7 A7 declared TMPDIR is exact, undeclared TMPDIR is private scratch; all de
   finally {
     await f.close();
   }
+});
+
+// Spawn reports some failures by event and throws others; a missing directory fails before it. None of them created a process.
+it('a program that cannot start is recorded as not started, with the reason on stderr, without waiting on its stdin', async () => {
+  const f = await fixture();
+  try {
+    const plain = join(f.work, 'not-executable');
+    await writeFile(plain, '', { mode: 0o644 });
+    // More than a pipe holds: nothing will ever read it.
+    const stdin = known(await f.ports.putEvidence(Buffer.alloc(1024 * 1024)));
+    for (const [program, cwd, code] of [[join(f.work, 'missing'), f.work, 'ENOENT'], [plain, f.work, 'EACCES'],
+      [join(plain, 'under-a-file'), f.work, 'ENOTDIR'], [process.execPath, join(f.work, 'no-such-directory'), 'ENOENT']]) {
+      const backstop = AbortSignal.timeout(60_000);
+      const receipt = known(await launchInvocation({ argv: [program], cwd, env: {}, stdin }, f.ports, backstop));
+      expect(backstop.aborted, 'the invocation ends without being interrupted').toBe(false);
+      expect(receipt).toMatchObject({ state: 'not_started', exit: null, signal: null });
+      expect(await f.text(receipt.stderr)).toMatch(new RegExp(`^Could not start ${program.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}: Error: .*\\b${code}\\b`));
+    }
+  } finally { await f.close(); }
 });
 
 it('A9 absolute host helpers preserve a declared PATH without env or sh', async () => {

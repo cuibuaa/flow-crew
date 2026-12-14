@@ -44,6 +44,8 @@ const outputSchema = z.strictObject({
   path: declaredPathSchema, kind: z.enum(['file', 'directory']),
   existing: z.enum(['create', 'update', 'append', 'replace']),
 });
+const positiveInteger = z.number({ error: 'Expected a positive integer' }).int({ error: 'Expected a positive integer' })
+  .positive({ error: 'Expected a positive integer' });
 const commandSchema = z.strictObject({
   id: idSchema, argv: z.array(z.string().refine((v) => !v.includes('\0'))).min(1),
   env: z.record(z.string().regex(/^[A-Za-z_][A-Za-z0-9_]*$/), z.string().refine((v) => !v.includes('\0'))),
@@ -51,22 +53,25 @@ const commandSchema = z.strictObject({
   dependsOn: z.array(z.string().transform(path => path.endsWith('/') ? path.slice(0, -1) : path).pipe(pathSchema)).min(1).optional(),
   durationMs: z.number().int().positive().max(Number.MAX_SAFE_INTEGER).optional(),
 }).refine((v) => v.argv[0].length > 0, 'Command executable must not be empty');
-const resultSchema = z.strictObject({ id: idSchema, text: z.string().min(1) });
+const resultSchema = z.strictObject({ id: idSchema, text: z.string().min(1), continue: z.boolean().optional() });
 /** Declare input path, kind and optional frozen identity; content measures bytes. */
 export type Input = Immutable<z.infer<typeof inputSchema>>;
 /** Declare final output kind and original create/update/append/replace disposition; preservation is content authority. */
 export type Output = Immutable<z.infer<typeof outputSchema>>;
 /** Carry exact operator argv/env, input IDs and required flag; planners cannot redefine commands or their exit meaning. */
 export type DeclaredCommand = Immutable<z.infer<typeof commandSchema>>;
-/** Declare one opaque finite result label; membership is checked without interpreting its text or ID. */
+/** Declare a finite result label and whether an author claiming it asks for another round. */
 export type DeclaredResult = Immutable<z.infer<typeof resultSchema>>;
 const metadataSchema = z.strictObject({
   title: z.string().optional(),
   criteria: z.array(z.strictObject({ id: idSchema, text: z.string().min(1) })).min(1),
   inputs: z.array(inputSchema), outputs: z.array(outputSchema),
   commands: z.array(commandSchema), results: z.array(resultSchema),
-  allowBlocked: z.boolean(),
+  /** Parsed for briefs written for the former gate verdict; nothing reads it. */
+  allowBlocked: z.boolean().optional(),
   decompose: z.boolean().optional(),
+  review: z.boolean().optional(),
+  runDurationMs: positiveInteger.optional(),
 }).superRefine((brief, ctx) => {
   const unique = (values: string[], label: string) => {
     if (new Set(values).size !== values.length)

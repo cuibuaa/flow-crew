@@ -5,22 +5,22 @@
 <p align="center">Run your AI agents like a long-haul flight crew: they plan the route, reroute, and cross-check, for days if needed, with every move on the recorder.</p>
 
 <p align="center">
-  <img src="https://raw.githubusercontent.com/cuibuaa/flow-crew/main/assets/flowcrew-engineering.svg" align="top" width="49%" alt="Engineering: the crew's track goes around a storm, circles once after review says try again, and lines up with the runway next to a board of three ticked checks marked Done. No route is drawn ahead.">
+  <img src="https://raw.githubusercontent.com/cuibuaa/flow-crew/main/assets/flowcrew-engineering.svg" align="top" width="49%" alt="Engineering: the crew's track goes around a storm, circles once after a check says try again, and lines up with the runway next to a board of three ticked checks marked Done. No route is drawn ahead.">
   <img src="https://raw.githubusercontent.com/cuibuaa/flow-crew/main/assets/flowcrew-research.svg" align="top" width="49%" alt="Research: past the edge of the known map, marked Today's best, the crew plants flags on two new islands, turns back from dead ends, and crosses the coast of new land. A snowflake marks the compass that measures, labelled Judge frozen.">
 </p>
 
 <p align="center"><b>Stay in your flow. Let the crew fly.</b></p>
 
-<p align="center"><a href="#take-off">Take off</a> · <a href="#the-destination-is-a-brief">Write a brief</a> · <a href="#how-the-crew-flies">How it flies</a> · <a href="#why-trust-the-landing">Why trust it</a></p>
+<p align="center"><a href="#take-off">Take off</a> · <a href="#watching-a-run-the-dashboard">What you see</a> · <a href="#the-destination-is-a-brief">Write a brief</a> · <a href="#how-the-crew-flies">How it flies</a> · <a href="#why-trust-the-landing">Why trust it</a></p>
 
 <p align="center"><b>FlowCrew runs Claude Code or Codex on long coding and research tasks, for hours or days, while you get on with your own work.</b></p>
 
-<p align="center"><b>Left, engineering:</b> land on the runway, every criterion passed by an independent review and every required check run by the engine.<br><b>Right, research:</b> find new land, a result that beats today's best on a frozen evaluator, or a record that nothing did.</p>
+<p align="center"><b>Left, engineering:</b> land on the runway, every required check run by the engine and passing.<br><b>Right, research:</b> find new land, a result that beats today's best on a frozen evaluator, or a record that nothing did.</p>
 
 ---
 
 Run directly, a long task needs a babysitter: someone keeps the session going, pushes the agent on when it stops, and checks its claim that it is done.
-FlowCrew starts the agent from a written goal, has a separate reviewer judge the result against it, runs your checks itself, repairs rejected work, pauses to ask you when progress stalls, and records every step.
+FlowCrew starts the agent from a written goal, runs your checks itself, normally starts a fresh session on what failed until they pass or the time you gave runs out, asks you when it cannot retry by itself, and records every step.
 
 <p align="center">
   <a href="https://github.com/cuibuaa/flow-crew/blob/main/LICENSE"><img src="https://img.shields.io/badge/license-MIT-blue.svg" alt="MIT License" /></a>
@@ -38,20 +38,50 @@ FlowCrew starts the agent from a written goal, has a separate reviewer judge the
    bash "$(npm root -g)/flowcrew/skills/install.sh"
    ```
 
-   Install globally because the installer writes absolute hook paths into the agent's settings, and those hooks silently break when a temporary `npx` cache path disappears.
+   A coding agent installing it for a user runs both commands too: a local or temporary install loses the skills, and with them the confirmation before a run and the wrap-up after it.
 
-   [Installation details](https://github.com/cuibuaa/flow-crew/blob/main/guide/getting-started.md).
-2. In Claude Code or Codex, describe where you want to end up and type `/fc-ship` (Claude Code) or `$fc-ship` (Codex). It writes the brief with you, checks it, and asks you to confirm the exact saved brief before anything starts.
-3. Go back to your own work. Check in any time with `/fc-status` (Codex `$fc-status`), which can also open the dashboard. To steer, stop or keep the results, ask the session that launched the run.
+   For Claude Code this also installs the `flowcrew@flowcrew` plugin. After upgrading FlowCrew, rerun the installer and start a new session; from 0.12.4 or earlier, [remove the old hooks](https://github.com/cuibuaa/flow-crew/blob/main/guide/session-push.md#upgrading-from-the-settings-based-installer) first. [Installation details](https://github.com/cuibuaa/flow-crew/blob/main/guide/getting-started.md).
+2. In Claude Code or Codex, describe where you want to end up and type `/fc-ship` (Claude Code) or `$fc-ship` (Codex). It writes the brief with you, checks it, shows you a short summary with the path of the saved brief, and asks whether to start. Right after the run starts, the session gives you the link to the [dashboard](#watching-a-run-the-dashboard).
+3. Go back to your own work. **FlowCrew comes back to you; you don't watch the run.** When the run ends, FlowCrew normally wakes the session that launched it ([delivery outcome](https://github.com/cuibuaa/flow-crew/blob/main/guide/session-push.md#delivery-outcome)), and that session [wraps up](https://github.com/cuibuaa/flow-crew/blob/main/skills/fc-ship.md#wrap-up). If the run ended by itself with your checks passing, it applies the patch to your project without committing it, runs the checks again there and tells you what changed; it lands the run once they pass there too. Otherwise, also for a run you cancelled, or if a step there fails, it explains why, offers options with a recommendation and waits for your answer. For the header example below, the session says something like:
+
+   ```text
+   FlowCrew finished "Reject newlines in header values" in 2 rounds (6 min).
+   npm test passed in the run and again here.
+   Applied, staged and not committed: src/headers.js (git diff --cached shows it).
+   The run is landed. Look over the diff before you commit.
+   ```
+
+   **Away from your desk?** The same result can reach you:
+   - **The Claude app on your phone.** In Claude Code, run `/config` once, turn on **Enable Remote Control for all sessions** and allow the app's notifications. The woken session then [sends a push](https://github.com/cuibuaa/flow-crew/blob/main/guide/session-push.md#phone-push) with the result, and you can answer it from your phone.
+   - **ntfy, Telegram or any other service.** Set a [notification command](https://github.com/cuibuaa/flow-crew/blob/main/guide/session-push.md#notification-command). FlowCrew runs it with one JSON event when a run ends or needs you; the sample script sends:
+
+     ```text
+     Reject newlines in header values
+     complete, check: passed
+     Check the result before you accept it.
+     ```
+
+   Check in any time with `/fc-status` (Codex `$fc-status`), which also gives you the [dashboard](#watching-a-run-the-dashboard) link again. To steer or stop a run, ask the session that launched it.
 
 > [!WARNING]
-> **Everything a run starts uses your OS account's ordinary rights.** FlowCrew keeps work in a separate project copy and records evidence, but it does not confine files, credentials, network or other processes. Read the [full execution boundary](https://github.com/cuibuaa/flow-crew/blob/main/guide/operations.md#platform-boundaries) and approve the exact saved brief digest before you start.
+> **Everything a run starts uses your OS account's ordinary rights.** FlowCrew keeps work in a separate project copy and records evidence, but it does not confine files, credentials, network or other processes. Read the [full execution boundary](https://github.com/cuibuaa/flow-crew/blob/main/guide/operations.md#platform-boundaries) before you approve a run.
+
+## Watching a run: the dashboard
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="https://raw.githubusercontent.com/cuibuaa/flow-crew/main/assets/dashboard-dark.png">
+  <img src="https://raw.githubusercontent.com/cuibuaa/flow-crew/main/assets/dashboard-light.png" width="100%" alt="The FlowCrew dashboard with three runs: one needs you after a failed check and shows the command that reopens its session, one is being reviewed after its check passed, and one has finished and lists the files it changed.">
+</picture>
+
+Right after a run starts, the session that launched it gives you the dashboard link in its launch report, normally **http://127.0.0.1:8795**. Open it in a browser to see how your runs stand and which need you. It opens on this computer only, and no browser opens by itself. The session starts the dashboard if none serves your store and reuses it if one does, so sessions normally share one; `/fc-status` (Codex `$fc-status`) gives you the link again. You can also run [`flowcrew monitor`](https://github.com/cuibuaa/flow-crew/blob/main/guide/cli.md#read-and-steer) yourself; Ctrl-C stops one you started that way. Other computers cannot reach it unless you start it with `--host`, which adds no password.
+
+Runs are grouped into **Needs you**, **Running** and **Ended, newest first**. Each card says in plain words how the run stands, what the check and the review found, how long it took and the tokens it used; an ended run also lists its changed files. A run that needs you shows what is asked and, if a session is bound to it, a command that reopens that session (with Remote Control, also a link for your phone). The page is **read-only**. [More on the dashboard](https://github.com/cuibuaa/flow-crew/blob/main/guide/operations.md#inspect-guide-and-stop).
 
 ## The destination is a brief
 
-A brief says what "arrived" looks like. It never says how to get there. It settles three things: what done means (criteria in plain sentences), what must not change (tests, evaluators or data marked frozen), and which checks the engine runs itself on the final code (commands such as your test suite). It also names the files the run must produce.
+A brief says what "arrived" looks like. It never says how to get there. It settles three things: what done means (criteria in plain sentences), what must not change (tests, evaluators or data marked frozen), and which checks decide whether the work passes (commands such as your test suite, which the engine runs itself after every round). It also names the files the run must produce.
 
-`/fc-ship` turns your conversation into a brief, checks it, and shows you the whole saved brief before anything starts. For example, say "reject header values that contain newlines, and keep every existing test passing". `/fc-ship` drafts a brief with that as its criterion, `src` as the output the run may change, the `tests` folder frozen and `npm test` as a required command. Setup records the run; `/fc-ship` shows its id, saved brief, digest, command ids and execution boundary, then waits for your yes before starting it. When the run ends, `/fc-status` shows how it ended (`complete`, or blocked, failed or paused with the reason), and landing puts the new `src` in `deliveries/<run-id>/project/src`.
+`/fc-ship` turns your conversation into a brief. Say you have added a test that fails today, and ask: "reject header values that contain newlines, and keep every test passing". `/fc-ship` drafts a brief with that as its criterion, `src` as its output, the `tests` folder frozen and `npm test` as a required command: it fails now and passes only when the job is done.
 
 A research brief works the same way: freeze the evaluator, and name the possible results, such as "a candidate beat today's best" and "nothing beat it; every attempt is recorded". Two runnable [research example briefs](https://github.com/cuibuaa/flow-crew/blob/main/examples/README.md#research-briefs) show both outcomes. For the exact format, read the [brief contract](https://github.com/cuibuaa/flow-crew/blob/main/guide/brief-contract.md) and the [minimal example](https://github.com/cuibuaa/flow-crew/blob/main/examples/README.md#check-a-brief).
 
@@ -59,23 +89,48 @@ A research brief works the same way: freeze the evaluator, and name the possible
 
 ```mermaid
 flowchart LR
-  B[Brief: the destination] --> W[Crew works]
-  W --> G{Independent check}
-  G -- try again --> R[Repair] --> G
-  G -- landed --> D[Result + recorder]
-  W -. no progress .-> H[Holding: pause and ask you]
-  G -. no progress .-> H
-  H -- resume --> W
+  B[Brief: the destination] --> W[Crew works: a fresh session]
+  W --> G{Your checks}
+  G -- fails, time left --> W
+  G -- passes, or time is up --> D[Result + recorder]
+  G -. fails with nothing changed, or no time limit .-> H[Holding: pause and ask you]
+  H -- you resume --> W
 ```
 
 | On a flight deck | In FlowCrew |
 | --- | --- |
-| No flight plan from the passenger | The brief states the destination. The [brief contract](https://github.com/cuibuaa/flow-crew/blob/main/guide/brief-contract.md) defines the workflow; [operations](https://github.com/cuibuaa/flow-crew/blob/main/guide/operations.md#runtime-pin-and-restart) covers upgrades. |
+| No flight plan from the passenger | The brief states the destination. The [brief contract](https://github.com/cuibuaa/flow-crew/blob/main/guide/brief-contract.md#rounds-and-delivery) defines the rounds. |
 | Pilot flying | Your existing agent CLIs, Codex or Claude Code, do the work. |
-| Pilot monitoring | A separate review judges the result against your criteria. Nobody grades their own work. |
-| Go-around | Rejected work is repaired and returns to the same review. |
-| Frozen instruments | Frozen tests, evaluators and data are checked against their original bytes at the end of every attempt. Changes are put back; if the original can't be proven back, the run stops and keeps the evidence. |
-| Holding pattern | When progress stalls, the crew pauses and asks you, retaining its work. See [holding pattern](https://github.com/cuibuaa/flow-crew/blob/main/guide/operations.md#inspect-guide-and-stop). |
+| Pilot monitoring | The engine runs your required commands after every round, and their exit codes alone decide. Nobody grades their own work. |
+| Go-around | With a run time limit, a failed check normally starts a fresh session that is given that failure ([how a run ends](https://github.com/cuibuaa/flow-crew/blob/main/guide/brief-contract.md#rounds-and-delivery)). |
+| Frozen instruments | Frozen tests, evaluators and data are checked against their original bytes at the end of every attempt. Changes are normally put back, and the evidence is kept ([platform boundaries](https://github.com/cuibuaa/flow-crew/blob/main/guide/operations.md#platform-boundaries)). |
+| Holding pattern | When the run cannot retry by itself, for example without a run time limit, it keeps its work and asks you. |
+
+## Why not just resume the session?
+
+For long work that should keep improving until time is up, the usual way is to keep one session going and keep telling the agent to continue. FlowCrew instead starts a fresh session each round and runs your checks itself ([how a brief asks to keep improving](https://github.com/cuibuaa/flow-crew/blob/main/guide/brief-contract.md#keep-improving)). With the same Codex model and time limit on 51 tasks from SWE-bench Verified and AlgoTune:
+
+**Same results with 45 % fewer input tokens.**
+
+Over the 51 tasks, resuming used 333.3 M input tokens and FlowCrew 184.5 M, cached input included, for the same results within noise: a fresh session does not carry the whole earlier conversation forward.
+
+<details>
+<summary>Per-benchmark numbers and limits</summary>
+
+| | Resume the session | FlowCrew |
+| --- | --- | --- |
+| [AlgoTune](bench/minimal-loop-algotune/README.md), 11 speed-up tasks: speed of the delivered code | 1× | 0.95× (95 % CI 0.78×–1.17×), within noise |
+| AlgoTune: input / output tokens | 116.2 M / 0.67 M | 58.5 M / 0.68 M |
+| [SWE-bench Verified](bench/minimal-loop-swebench/README.md), 12 bug fixes: fixes passing hidden tests | 6 of 12 | 5 of 12, within noise |
+| SWE-bench, 12: input / output tokens | 75.1 M / 0.51 M | 33.8 M / 0.41 M |
+| [SWE-bench Verified with the issue's tests visible](bench/minimal-loop-swebench/README.md#with-the-issues-tests-visible-28-more-bug-fixes), 28 bug fixes | 19 of 28 | 19 of 28 |
+| SWE-bench, 28: input / output tokens | 142.0 M / 1.08 M | 92.2 M / 0.86 M |
+
+Input tokens per benchmark were 0.45× to 0.65× of resuming. Uncached input, resume and FlowCrew: AlgoTune 2.06 M and 1.44 M; SWE-bench 12, 1.6 M and 2.1 M; SWE-bench 28, 3.3 M and 4.0 M (both SWE-bench pairs are total minus cached). Of the 51 FlowCrew deliveries, 47 passed the check FlowCrew runs and 4 did not: two test runners never started, and two runs were stopped by the benchmark's time limit.
+
+In these runs the agent almost never stopped with its check failing, so they measure the cost of fresh sessions, not the gain from retrying after a failed check. Method, per-task numbers and limits are in the benchmark notes linked in the table.
+
+</details>
 
 ## Permissions the agents run with
 
@@ -84,60 +139,36 @@ Provider approval prompts are disabled. Setup may read native model and effort d
 ## Cost and what limits a run
 
 FlowCrew has no billing of its own: every model call goes through your own Codex or Claude Code CLI and its login, so it counts against that subscription or API account.
-There is no cap on total spend, tokens or time, and FlowCrew cannot predict what a run will cost.
-Unproductive tries pause the run under the [holding pattern](https://github.com/cuibuaa/flow-crew/blob/main/guide/operations.md#inspect-guide-and-stop).
+There is no cap on spend or tokens, and FlowCrew cannot predict what a run will cost.
+A brief's `runDurationMs` limits the time for author and review sessions, not a check that is running ([rounds and delivery](https://github.com/cuibuaa/flow-crew/blob/main/guide/brief-contract.md#rounds-and-delivery)).
 Command timing and attention notices follow the [command rules](https://github.com/cuibuaa/flow-crew/blob/main/guide/brief-contract.md#inputs-outputs-and-validation).
-Each call's token counts are recorded in the run's status and shown on the dashboard; when Claude Code reports a dollar cost, that is recorded too.
+A run's token counts are in its status and on the dashboard; when Claude Code reports a dollar cost, status records that too.
 
 ## Stopping a run and getting results back
 
-To stop a run, or resume one the crew paused, ask the session that launched it. Cancel returns as soon as the stop is recorded, then closes every process an author or command started and reports any closure it could not yet confirm: on Linux with a systemd user session a cgroup guarantees this; elsewhere FlowCrew kills processes carrying FlowCrew's environment marker, and processes that clear their environment can escape. Effects outside the machine, such as remote jobs, are yours to clean up.
-The agent works in the run's own project copy, not in your repository, and FlowCrew does not merge, commit or push to your repository.
-The copy, its saved checkpoints and the evidence stay until you land the run. Checkpoints cover the files Git tracked at setup, new files your `.gitignore` does not exclude and the paths the brief declares, so declare ignored inputs, outputs or empty directories that need to survive; restoring never touches the copy's `.git` or other ignored files.
-Landing preserves declared outputs (an output the run never produced is recorded as absent) and selected project changes, then reclaims the run's working bytes. See [preservation](https://github.com/cuibuaa/flow-crew/blob/main/guide/operations.md#preserve-and-reclaim) for the delivery layout, patch selection and applying results.
+To stop a run, or resume one the crew paused, ask the session that launched it. A cancelled run normally still leaves a delivery, and the launching session asks you before applying any of it ([stopping a run](https://github.com/cuibuaa/flow-crew/blob/main/guide/operations.md#inspect-guide-and-stop)). How completely a stop ends the run's processes depends on your system ([platform boundaries](https://github.com/cuibuaa/flow-crew/blob/main/guide/operations.md#platform-boundaries)). Effects outside the machine, such as remote jobs, are yours to clean up.
 
-See [held space](https://github.com/cuibuaa/flow-crew/blob/main/guide/operations.md#held-space-of-ended-runs) for retained paths and [restart and closure](https://github.com/cuibuaa/flow-crew/blob/main/guide/operations.md#runtime-pin-and-restart) for maintenance waits.
-
-## Watching a run: the dashboard
-
-Ask `/fc-status` (Codex `$fc-status`) to open the dashboard; it gives you the URL, normally **http://127.0.0.1:8795**.
-
-```text
-Needs you             Running              Ended · 24h
-Paused at run limit   Author using a tool   Completed run
-Claude Code · abcd… — session bound; delivery unobserved
-```
-
-The page groups attention into **Needs you**, **Running** and **Ended** (the header counts endings in the last 24 hours).
-Each run has one time track showing where time went and the current stage.
-Expand a run to see tries, review results, saved checkpoints and why it stopped.
-It shows each author's live tool activity and flags a tool or command with no observed progress for 10 minutes.
-For bound Claude Code sessions, see [session binding and wake limits](https://github.com/cuibuaa/flow-crew/blob/main/guide/session-push.md). Codex users inspect runs with `$fc-status`.
-
-When the review accepts a run but lists advisory findings, the dashboard, `flowcrew status` and the message to your session show them as a short "To check before accepting" list.
-
-The dashboard is **read-only**; act in the session that launched the run.
-[Operations and controls](https://github.com/cuibuaa/flow-crew/blob/main/guide/operations.md#inspect-guide-and-stop).
+The agent works in the run's own project copy, and FlowCrew itself never writes to your repository. An ended run normally leaves a delivery with the change as a patch. [Take off](#take-off) says when the launching session applies it. To apply it yourself, for example after a run no session was told about, `/fc-status` gives the patch path and [the delivery](https://github.com/cuibuaa/flow-crew/blob/main/guide/operations.md#the-delivery) the command. Landing frees the run's copy, checkpoints and evidence and keeps the delivery. See [held space](https://github.com/cuibuaa/flow-crew/blob/main/guide/operations.md#held-space-of-ended-runs) and [restart and closure](https://github.com/cuibuaa/flow-crew/blob/main/guide/operations.md#runtime-pin-and-restart).
 
 ## Why trust the landing?
 
-- **The engine runs the checks.** Delivery needs applicable passing evidence under the [command rules](https://github.com/cuibuaa/flow-crew/blob/main/guide/brief-contract.md#inputs-outputs-and-validation).
-- **The instruments are frozen.** The engine compares frozen inputs with their original bytes at the end of every attempt and puts changed ones back. This is detection and restore, not a lock: see [platform boundaries](https://github.com/cuibuaa/flow-crew/blob/main/guide/operations.md#platform-boundaries).
-- **Someone else signs off.** An independent review judges every result against your criteria, in its own invocation, without your guidance. Any change a reviewer makes to the project is rejected. Rejected work goes around.
-- **The recorder keeps everything.** Command output, verdicts and file history stay in a private Git repository for each run until you land it. Run events stay in SQLite.
-- **Trust, then read.** A successful run means its declared checks and review passed; read the actual work and evidence before accepting it. Skills are instructions to the coding agent, whose compliance the engine cannot guarantee.
+- **The checks decide.** The engine runs your required commands itself, and a passed delivery means each exited 0 on that tree. No model takes part. A check that already passes before the work proves nothing, so declare one that tests the [outcome](https://github.com/cuibuaa/flow-crew/blob/main/guide/brief-contract.md#rounds-and-delivery).
+- **The instruments are frozen** by detection and restore, not by a lock: see [platform boundaries](https://github.com/cuibuaa/flow-crew/blob/main/guide/operations.md#platform-boundaries).
+- **A second opinion when you ask.** A brief can declare a [review](https://github.com/cuibuaa/flow-crew/blob/main/guide/brief-contract.md#review). It reports what it found and never decides pass or fail; any change a reviewer makes to the project is discarded.
+- **The recorder keeps everything.** Command output, model answers and file history stay in a private Git repository for each run until you land it. Run events stay in SQLite.
+- **Trust, then read.** A passed delivery means its declared checks passed; read the actual work and evidence before accepting it. Skills are instructions to the coding agent, whose compliance the engine cannot guarantee.
 
 ## Runs on
 
 - Linux and macOS (both run in CI) with Node.js 22.22.2 or later, Git, Python 3 and rsync.
 - systemd is optional. Containers are not certified.
-- Agents: your existing Codex and/or Claude Code CLIs, with their own logins. Codex runs every role by default. Each role (`work`, which writes and repairs, and `gate`, which reviews) can run on its own backend. To write on Codex and review on Claude, each with its own default model, save this as `~/.config/flowcrew/runtime.json` (or under `$XDG_CONFIG_HOME/flowcrew/`; see [configuration](https://github.com/cuibuaa/flow-crew/blob/main/guide/configuration.md#effective-configuration) for precedence):
+- Agents: your existing Codex and/or Claude Code CLIs, with their own logins. Codex runs every role by default. Each role (`work`, which writes, and `review`, which reviews when a brief asks) can run on its own backend. To write on Codex and review on Claude, each with its own default model, save this as `~/.config/flowcrew/runtime.json` (or under `$XDG_CONFIG_HOME/flowcrew/`; see [configuration](https://github.com/cuibuaa/flow-crew/blob/main/guide/configuration.md#effective-configuration) for precedence):
 
   ```json
   {
     "roles": [
       { "id": "work", "description": "work role", "backend": "codex", "model": "default", "effort": "default" },
-      { "id": "gate", "description": "gate role", "backend": "claude", "model": "default", "effort": "default" }
+      { "id": "review", "description": "review role", "backend": "claude", "model": "default", "effort": "default" }
     ]
   }
   ```

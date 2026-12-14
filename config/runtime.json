@@ -8,8 +8,8 @@
       "effort": "default"
     },
     {
-      "id": "gate",
-      "description": "gate role",
+      "id": "review",
+      "description": "review role",
       "backend": "codex",
       "model": "default",
       "effort": "default"

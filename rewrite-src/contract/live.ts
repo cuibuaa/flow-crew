@@ -39,7 +39,7 @@ export interface ActivitySample { readonly stdout: number; readonly stderr: numb
 export type ActivityState = 'observing' | 'progress' | 'quiet' | 'unknown';
 export interface ExecutionActivity {
   readonly invocation: Invocation;
-  readonly source: 'author' | 'gate' | 'command';
+  readonly source: 'author' | 'review' | 'command';
   readonly command?: string;
   readonly stage: string | null;
   readonly state: 'current' | 'ended';

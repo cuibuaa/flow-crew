@@ -16,7 +16,7 @@ it.each([['pending',false],['running',false],['parked',false],['cancelled',true]
   ['complete',true],['accepted_blocked',true],['escalated',true]] as const)('resource eligibility %s => %s', (status,terminal)=>{
   expect(isFinal(status)).toBe(terminal);
 });
-it('unknown closure and failed capture hold the extent; closed capture releases it without reclaim and retains A after B writes',async()=>{
+it('unknown closure and failed capture hold the extent; closed capture releases it without reclaim and leaves the bytes of B alone',async()=>{
   const root=await mkdtemp(join(tmpdir(),'resource-transition-')),external=join(root,'external'),retained=join(root,'retained-external');await mkdir(external);
   const f=await stateFixture({outputs:[{path:'delivery',kind:'file',existing:'replace'},{path:external,kind:'directory',existing:'replace'}]});
   const next={database:f.database,holder:join(f.location.storeRoot,'runs','Next')};
@@ -35,13 +35,10 @@ it('unknown closure and failed capture hold the extent; closed capture releases 
     get(await release(held));
     const db=new DatabaseSync(f.database);
     try{expect(db.prepare('SELECT owner FROM resources WHERE holder=? AND path=?').get(f.journal.root,held.resource)).toMatchObject({owner:null});}finally{db.close();}
-    vi.mocked(host.observeRun).mockResolvedValue({ok:true,value:observation});
-    const partial=get(await land(f.location,runServices(f).process,f.unitContext));
-    expect(partial).toMatchObject({state:'partial',outputs:{disposition:'unreviewed'}});
-    expect(partial.outputs.artifacts).toHaveLength(1);
-    const {materializeDelivery}=await import('../../dist-rewrite/records/content.js');
-    get(await materializeDelivery(f.journal,partial.outputs.artifacts,join(root,'partial')));
-    expect(await readFile(join(root,'partial','project','delivery'),'utf8')).toBe('project bytes');
+    // The unreadable output is named; the delivery holds everything else and stays as it is when the output can be read again.
+    const {delivery:written}=(await f.projection()).delivery!;
+    expect(JSON.parse(await readFile(join(written,'manifest.json'),'utf8'))).toMatchObject({outputs:[{path:'delivery'}],unreadable:[external]});
+    expect(await readFile(join(written,'project','delivery'),'utf8')).toBe('project bytes');
     expect(await readFile(join(f.project,'delivery'),'utf8')).toBe('project bytes');
     expect(await claim(retained,null,next)).toMatchObject({ok:false,kind:'conflict'});
     const retry=get(await claim(join(f.journal.root,'control'),f.launch.unit,{database:f.database,holder:f.journal.root}));
@@ -60,7 +57,7 @@ it('unknown closure and failed capture hold the extent; closed capture releases 
     get(await reconcileRun(retryWriter,runServices(f).process(retryWriter),f.unitContext,[retry],false));
     expect((await f.projection()).obligations).toMatchObject([{kind:'claim-unreleased',detail:'Execution resource epoch changed'}]);
     raced.mockRestore();
-    expect((await f.projection()).outputs).toHaveLength(1); // only partial land, no raced release receipt
+    expect((await f.projection()).outputs.filter(receipt=>receipt.released)).toEqual([]); // no raced release receipt
     expect(await claim(external,null,next)).toMatchObject({ok:false,kind:'conflict'});
     // Advancing the journal during capture invalidates this reconciliation's result.
     const {appendEvents}=await import('../../dist-rewrite/records/state.js');
@@ -72,7 +69,7 @@ it('unknown closure and failed capture hold the extent; closed capture releases 
     get(await reconcileRun(retryWriter,runServices(f).process(retryWriter),f.unitContext,[retry],false));
     moved.mockRestore();
     expect((await f.projection()).obligations).toMatchObject([{kind:'claim-unreleased',detail:'Run changed during execution resource retirement'}]);
-    expect((await f.projection()).outputs).toHaveLength(1);
+    expect((await f.projection()).outputs.filter(receipt=>receipt.released)).toEqual([]);
     expect(await claim(external,null,next)).toMatchObject({ok:false,kind:'conflict'});
     get(await reconcileRun(retryWriter,runServices(f).process(retryWriter),f.unitContext,[retry],false));
     get(await release(retry));
@@ -80,8 +77,8 @@ it('unknown closure and failed capture hold the extent; closed capture releases 
     await writeFile(join(external,'result'),'B bytes');get(await release(b));
     vi.mocked(host.observeRun).mockResolvedValue({ok:true,value:observation});
     const delivery=get(await land(f.location,runServices(f).process,f.unitContext));
-    expect(delivery.outputs.detail).toBe('Unreviewed retained observation');
-    expect(await readFile(join(delivery.delivery!,'external','1','result'),'utf8')).toBe('A bytes');
+    expect(delivery.outputs.detail).toMatch(/^Retained observation, not an accepted delivery\nOutput preservation failed: /);
+    expect(delivery).toMatchObject({state:'reclaimed',delivery:written});
     expect(await readFile(join(external,'result'),'utf8')).toBe('B bytes');
     expect((await f.projection()).status).toBe('cancelled');
     const reclaimedDb=new DatabaseSync(f.database);

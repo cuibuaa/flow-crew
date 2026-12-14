@@ -996,6 +996,27 @@ it.each([['refuses', async () => ({ ok: false as const, kind: 'unavailable' as c
     expect(recorded.filter(p => (p as { type: string }).type === 'process').at(-1)).toMatchObject({ receipt: { state: 'closed', terminationCause: 'duration' } });
   } finally { await f.close(); }
 }, 30_000);
+it.each(['no limit of its own', 'a limit of its own that only reports'])(
+  'a deadline further than one timer can wait stops the invocation only when it is reached, with %s', async own => {
+  const f = await fixture();
+  const now = performance.now.bind(performance), wait = globalThis.setTimeout;
+  let passed = 0, capped = 0;
+  const reached: number[] = [];
+  vi.spyOn(performance, 'now').mockImplementation(() => now() + passed);
+  // The longest wait one timer takes goes by at once, together with that much of the clock; every other timer is real.
+  vi.spyOn(globalThis, 'setTimeout').mockImplementation(((callback: (...args: unknown[]) => void, ms?: number, ...args: unknown[]) =>
+    ms === 2147483647 ? (capped++, wait(() => { passed += ms; callback(); }, 50)) : wait(callback, ms, ...args)) as typeof setTimeout);
+  try {
+    const receipt = await f.launch(`setTimeout(()=>{},20000)`, { program: { deadline: performance.now() + 2147483647 + 3000,
+      ...(own === 'no limit of its own' ? {} : { durationMs: 100 }) },
+      ...(own === 'no limit of its own' ? {} : { io: { onLimit: async () => { reached.push(1); return { ok: true, value: true }; } } }) });
+    expect(receipt).toMatchObject({ state: 'closed', exit: null, signal: null, terminationCause: 'duration' });
+    expect(receipt.durationMs).toBeGreaterThan(2147483647 + 2000);
+    expect(capped).toBe(1);
+    expect(reached).toEqual(own === 'no limit of its own' ? [] : [1]);
+    expect(await f.launch('', { program: { deadline: performance.now() } })).toMatchObject({ state: 'not_started', terminationCause: 'duration' });
+  } finally { vi.restoreAllMocks(); await f.close(); }
+}, 30_000);
 it('a limit without a callback still stops the invocation', async () => {
   const f = await fixture();
   try {

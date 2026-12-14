@@ -1,9 +1,11 @@
 import {observeStatus} from '../../rewrite-src/host/identity.mjs';
-// Standalone Claude Code hook. The explicit configuration file argument declares
-// Exactly { storeRoots: [nonempty unique absolute paths], tasksRoot: absolute path to Claude's tasks }.
+// Standalone Claude Code hook. Its configuration file is the optional second argument, otherwise
+// flowcrew-session.json in Claude's configuration directory. It declares
+// exactly { storeRoots: [nonempty unique absolute paths], tasksRoot: absolute path to Claude's tasks }.
 import { createHash, randomUUID } from 'node:crypto';
 import { closeSync, fsyncSync, linkSync, mkdirSync, readFileSync, readdirSync,
   renameSync, unlinkSync, writeFileSync, openSync, realpathSync, statSync } from 'node:fs';
+import { homedir } from 'node:os';
 import { dirname, isAbsolute, join } from 'node:path';
 import { setTimeout as sleep } from 'node:timers/promises';
 import { pathToFileURL } from 'node:url';
@@ -13,9 +15,9 @@ import { pathToFileURL } from 'node:url';
 /** @typedef {{storeRoot: string, run: string, id: string, created: boolean, closed: boolean, reported?: string}} Slot */
 /** @typedef {{key: string, storeRoot?: string, run: string, status?: RunStatusFile, unavailable?: string, closed: boolean}} Observation */
 
-import { parseRunStatusFile, parsePublicRunStatus, statusLabel, activityNotices as notices, consumerDisposition, claudeRequester, reportable, wakeIdentity, advisoryLines } from '../../rewrite-src/contract/status.mjs';
+import { parseRunStatusFile, parsePublicRunStatus, statusLabel, activityDetails, consumerDisposition, claudeRequester, reportable, wakeIdentity, advisoryLines, advisoryList, reviewLine } from '../../rewrite-src/contract/status.mjs';
 import { progressLine } from '../../rewrite-src/contract/progress.mjs';
-import { recordDelivery } from '../../rewrite-src/host/session-push.mjs';
+import { message, recordDelivery, recordSession, withDelivery } from '../../rewrite-src/host/session-push.mjs';
 /** @param {unknown} value */
 export const valid = value => parsePublicRunStatus(value).ok;
 /** @param {any} value */
@@ -88,21 +90,19 @@ function entries(directory) {
   catch (error) { if ((/** @type {NodeJS.ErrnoException} */ (error)).code === 'ENOENT') return []; throw error; }
 }
 
-/** @param {RunStatusFile} status */
-const activityDetails = status => notices(status).map(item => `${'source' in item ? `${item.source} ${item.lastTool ?? 'execution'}` : `command ${item.command}`}; stage ${item.stage ?? 'none'}: ${item.notice?.message}`).join('; ');
 /** The one progress line: elapsed time and stage. @param {RunStatusFile} status @param {number} now */
 const progress = (status, now) => progressLine(status.run, status, now);
-/** Plain words only: no cursor, publication time, raw counters or provider tool events. @param {RunStatusFile} status @param {number} now */
-const details = (status, now) => [
+/** Plain words only: no cursor, publication time, raw counters or provider tool events. What to check before accepting follows, one item to a line. @param {RunStatusFile} status @param {number} now */
+const details = (status, now) => [[
   `${statusLabel(status)}${status.preparationReason ? `: ${status.preparationReason}` : ''}${status.stopReason === null ? '' : ` (${status.stopReason})`}`,
   `stage ${status.focus === null ? 'none' : status.focus === status.currentStage ? status.step.stageLabel ?? status.focus : status.focus}`,
   status.step.label ? `now ${status.step.label}` : '',
   progress(status, now),
+  status.delivery ? `delivery check ${status.delivery.check}` : '',
+  reviewLine(status) ? `review: ${reviewLine(status)}` : '',
   status.usage.state === 'unknown' ? '' : `usage ${status.usage.state}`,
-  status.backstop.gateSuffix || status.backstop.failureSuffix ? `gate rejections in a row ${status.backstop.gateSuffix}/3, failures in a row ${status.backstop.failureSuffix}/4` : '',
   status.attention ? `attention: ${status.attention.detail}` : '',
-  activityDetails(status),
-  advisoryLines(status).length ? `to check before accepting: ${advisoryLines(status).join('; ')}` : ''].filter(Boolean).join('; ');
+  activityDetails(status)].filter(Boolean).join('; '), ...(advisoryLines(status).length ? [advisoryList(status)] : [])].join('\n');
 
 /** @param {Observation} observation */
 const transition = ({ key, status }) => status ? JSON.stringify([key, ...wakeIdentity(status)]) : '';
@@ -174,7 +174,7 @@ async function sync(config, session, now) {
     const closed = read(join(root, 'closed')) === true;
     const text = status ? details(status, now) : `unavailable; ${source.unavailable ?? 'status.json missing, invalid or unreadable'}`;
     /** @param {string} taskId */
-    const entry = taskId => ({ id: taskId, subject: `FlowCrew ${run}`, description: text, activeForm: `FlowCrew ${run}: ${text}`,
+    const entry = taskId => ({ id: taskId, subject: `FlowCrew ${run}`, description: text, activeForm: `FlowCrew ${run}: ${text.split('\n', 1)[0]}`,
       status: !status ? 'in_progress' : consumerDisposition(status).task,
       blocks: [], blockedBy: [] });
     const generations = entries(root).filter(file => /^slot-[0-9]+$/.test(file.name)).map(file => Number(file.name.slice(5)));
@@ -260,6 +260,9 @@ export async function observe(config, session, event, now = Date.now()) {
       }
     }
     decision.reports = reports;
+    // Arrival order: several runs can end while no waiter is looking.
+    const arrived = (/** @type {Observation} */ { status }) => Date.parse(status?.endedAt ?? status?.lastActivityAt ?? '') || 0;
+    reports.sort((a, b) => arrived(a) - arrived(b));
     decision.kind = reports.length ? 'report' : decideWake(observed, decision.runs).kind;
   }
   return { ...decision, observed, line: statusLine(observed, now) };
@@ -279,15 +282,31 @@ export async function waitForWake(config, session, pause = () => sleep(1000)) {
     // A claimed report must be returned even if ownership changes afterwards.
     if (snapshot.kind !== 'wait') return {
       code: snapshot.kind === 'report' ? 2 : 0,
-      stderr: snapshot.reports.length ? `${snapshot.reports.map(({ run, status }) => `FlowCrew ${run}: ${details(/** @type {RunStatusFile} */ (status), Date.now())}`).join('\n')}\nHandle these FlowCrew results or requests for attention in this session.\n` : '',
+      stderr: snapshot.reports.map(({ status }) => `${message(/** @type {RunStatusFile} */ (status))}\n`).join('\n'),
     };
     await pause(); // Cadence only; never an age, duration or deadline verdict.
   }
   return { code: 0, stderr: '' };
 }
 
-/** @param {any} payload @param {any} config @param {string} event @param {number} [now] */
-export async function runHook(payload, config, event = 'Stop', now = Date.now()) {
+/** Runs of this project that another session launched and that are not landed or need the user: a notice for a new session.
+ * @param {Config} config @param {string} session @param {string} folder */
+async function othersRuns(config, session, folder) {
+  const lines = [];
+  for (const storeRoot of config.storeRoots) for (const run of entries(join(storeRoot, 'runs'))) {
+    const directory = join(storeRoot, 'runs', run.name);
+    let parsed;
+    try { parsed = parseRunStatusFile(read(join(directory, 'status.json'))); } catch { continue; /* unavailable */ }
+    if (!parsed.ok || !parsed.value.requester || parsed.value.requester === `claude:${session}`
+      || !parsed.value.sourceProject || !`${folder}/`.startsWith(`${parsed.value.sourceProject}/`)) continue;
+    const status = withDelivery(await observeStatus(parsed.value), directory);
+    if (reportable(status)) lines.push(`${status.run} "${status.title ?? ''}": ${statusLabel(status)}; reopen its session: ${status.reopen?.remote ?? status.reopen?.command ?? status.requester}\n`);
+  }
+  return lines.length ? `FlowCrew runs of this project that another session launched. Tell the user; do not act on them unless the user asks.\n${lines.join('')}` : '';
+}
+
+/** @param {any} payload @param {any} config @param {string} event @param {number} [now] @param {NodeJS.ProcessEnv} [env] */
+export async function runHook(payload, config, event = 'Stop', now = Date.now(), env = process.env) {
   try {
     const session = payload?.session_id;
     if (claudeRequester(session) === undefined) throw new Error('Invalid Claude session_id');
@@ -299,7 +318,13 @@ export async function runHook(payload, config, event = 'Stop', now = Date.now())
     if (!['Stop', 'SessionStart', 'Wake', '--statusline'].includes(event)) throw new Error('Unknown hook event');
     if (event === 'Wake') return { ...await waitForWake(config, session), stdout: '' };
     const snapshot = await observe(config, session, event, now);
-    return { code: 0, stderr: '', stdout: event === '--statusline' ? snapshot.line : '' };
+    if (event === '--statusline') return { code: 0, stderr: '', stdout: snapshot.line };
+    // The folder this session was launched in, and its Remote Control id while connected; Claude Code documents both for hook commands only.
+    const folder = env.CLAUDE_PROJECT_DIR ?? payload.cwd, remote = env.CLAUDE_CODE_BRIDGE_SESSION_ID;
+    for (const { storeRoot, run, status } of snapshot.observed) if (storeRoot && status)
+      recordSession(join(storeRoot, 'runs', run), { ...(folder ? { folder } : {}), ...(remote ? { remote } : {}) });
+    return { code: 0, stderr: '', stdout: event === 'SessionStart' && folder && !['resume', 'compact'].includes(payload.source)
+      ? await othersRuns(config, session, folder) : '' };
   } catch (error) {
     return { code: 0, stderr: `FlowCrew hook unavailable: ${(/** @type {Error} */ (error)).message}\n`, stdout: event === '--statusline' ? 'FlowCrew: unavailable\n' : '' };
   }
@@ -309,8 +334,10 @@ if (process.argv[1] && import.meta.url === pathToFileURL(realpathSync(process.ar
   let input = '';
   for await (const chunk of process.stdin) input += chunk;
   try {
-    if (process.argv.length !== 4) throw new Error('Expected hook event and configuration file');
-    const result = await runHook(JSON.parse(input), read(process.argv[3]), process.argv[2]);
+    if (process.argv.length !== 3 && process.argv.length !== 4) throw new Error('Expected hook event and optional configuration file');
+    // The plugin's hooks pass no path: its folder is shared package code, while Claude's configuration directory belongs to the user.
+    const configPath = process.argv[3] ?? join(process.env.CLAUDE_CONFIG_DIR || join(homedir(), '.claude'), 'flowcrew-session.json');
+    const result = await runHook(JSON.parse(input), read(configPath), process.argv[2]);
     process.stdout.write(result.stdout); process.stderr.write(result.stderr); process.exitCode = result.code;
   } catch (error) {
     process.stderr.write(`FlowCrew hook unavailable: ${(/** @type {Error} */ (error)).message}\n`);

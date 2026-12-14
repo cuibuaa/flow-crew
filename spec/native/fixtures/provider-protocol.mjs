@@ -18,8 +18,8 @@ export function nativePrompt(backend, text) {
   /** @param {string} heading */
   const section = heading => text.split(/\n\n(?=## )/).find(part => part.startsWith(`## ${heading}\n`))?.slice(heading.length + 5);
   const results = (section('Command results') ?? '').split('\n').filter(Boolean).flatMap(line => {
-    const match = /^- (\S+): (.+?), log (\S+?)(?: \(result of an earlier stage, (\S+)\))?$/.exec(line);
-    return match ? [{ command: match[1], execution: match[2], log: match[3], earlierStage: match[4] }] : [];
+    const match = /^- (\S+): (.+?), log (\S+)$/.exec(line);
+    return match ? [{ command: match[1], execution: match[2], log: match[3] }] : [];
   });
   const guidance = section('Operator guidance');
   return { text, instruction, schema, kind: schema.properties.kind.const,

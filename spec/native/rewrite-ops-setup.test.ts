@@ -343,7 +343,7 @@ it('public setup records, and start launches, a run whose authority keeps source
       stderr: async (bytes: Uint8Array) => { errors.push(Buffer.from(bytes).toString()); } };
     // Setup admits the run, so the config must name the roles the fixed graph binds (work, gate).
     const config = join(s.f.root, 'roles.json');
-    await writeFile(config, JSON.stringify({ roles: ['plan', 'work', 'gate'].map(id => ({ ...s.f.configuration.roles[0], id })) }));
+    await writeFile(config, JSON.stringify({ roles: ['plan', 'work', 'review'].map(id => ({ ...s.f.configuration.roles[0], id })) }));
     const args = [brief, '--project', s.source, '--config', config];
     const expected = [
       { path: s.source, access: 'stable-read' },

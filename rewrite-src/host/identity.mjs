@@ -9,6 +9,12 @@ import {join} from 'node:path';
 const execute = promisify(execFile);
 /** @type {Map<string,string>} */
 const tools = new Map();
+/** The only loader of node:sqlite. Node announces the module as experimental on stderr when it loads, which tells a FlowCrew user nothing. */
+export function sqlite() {
+  const emitWarning = process.emitWarning;
+  process.emitWarning = () => undefined;
+  try { return process.getBuiltinModule('node:sqlite'); } finally { process.emitWarning = emitWarning; }
+}
 /** The one reader of the current boot id; every boot comparison and recorded owner boot comes from here.
  * @returns {Promise<string>} */
 export async function currentBoot() {
@@ -89,6 +95,11 @@ export async function observeController(owner, boot, probe = controllerIdentity)
  * @param {typeof controllerIdentity} [probe] @returns {Promise<RunStatusFile>}
  */
 export async function observeStatus(status, boot, probe = controllerIdentity) {
+  if (status.deliveryPending) {
+    const {deliveryPending,...rest} = status, states = await Promise.all(deliveryPending.map(owner => observeController(owner,boot,probe)));
+    const writing = deliveryPending.filter((_,index) => states[index] === 'active');
+    status = {...rest,...(writing.length ? {deliveryPending:writing} : {})};
+  }
   if (status.reclaimed || nextLifecycle(/** @type {import('../contract/runtime.js').RunStatus} */ (status.journalStatus ?? status.status),'resume') === null) return withCurrentBoot(status,boot);
   if (!boot) try { boot = (await probe()).boot; } catch { /* Unavailable native identity remains unknown. */ }
   const owner = status.host.activation?.owner ?? null;

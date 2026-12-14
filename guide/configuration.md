@@ -10,13 +10,24 @@ do not select configuration.
 
 | Field | Declaration |
 |---|---|
-| `roles` | Required nonempty list of `{id, description, backend, model, effort, prompt?}` |
+| `roles` | Required nonempty list of `{id, description, backend, model, effort}` |
+| `notify` | Optional [notification command](session-push.md#notification-command), as a nonempty list: the program and its arguments. Setup records it with the run, so a change applies to runs prepared after it |
 
-Role IDs must be unique. Backend is `codex` or `claude`; model and effort are nonempty strings. New runs require roles with ids `work` and `gate`. Work and repair use `roles/work.md`; review uses `roles/gate.md`. A role's optional `prompt` is appended to the shipped instruction. Unrelated unknown configuration and role fields are refused.
+Role IDs must be unique. Backend is `codex` or `claude`. Model and effort are nonempty strings. A new run needs a role with ID `work` (the author) and, when its brief declares [`review`](brief-contract.md#review), one with ID `review` (the reviewer). Unknown configuration and role fields are refused, and so is a role with the ID `gate`, the reviewer's name up to 0.12.4: rename it to `review`.
 
 The retired runtime keys `sharedCaches`, `devices` and `providerHomes` are accepted and
 ignored; omit them. Setup prints an advisory on stderr. Retired brief keys are listed in
 the [brief contract](brief-contract.md#inputs-outputs-and-validation).
+
+## Role templates
+
+`flowcrew setup <brief> --template <name>` uses the named directory under `$XDG_CONFIG_HOME/flowcrew/templates/`
+(`~/.config/flowcrew/templates/` by default), or the same name under the installed package's `config/templates/`.
+Copy a built-in directory to the user location, keep or rename it, and edit `work.md` for the author and
+`review.md` for the review (up to 0.12.4 it was `gate.md`: rename yours). Both UTF-8 files are required. An empty file supplies no instruction.
+The engine tells every review what to report as a failure and what as a note, so `review.md` need not.
+Setup defaults to `engineering`. The built-in `research` template has an empty work prompt.
+Setup shows the selected template's name, source, path and digest and pins the prompt bytes for the run.
 
 ## Precedence and adapters
 
@@ -47,6 +58,6 @@ SQLite WAL support. `FLOWCREW_RUNTIME_ROOT` overrides the installed package used
 new runs; it does not redirect existing pins.
 
 Under the store, `runs/<run-id>/` holds raw evidence and `status.json`,
-`pins/<run-id>/` holds the runtime copy, and `work/<run-id>/` holds isolated work.
+`pins/<run-id>/` holds the runtime copy, `work/<run-id>/` holds isolated work and `deliveries/<run-id>/` the delivery.
 For delivery layout and reclaim behavior, see [preservation](operations.md#preserve-and-reclaim).
 For retention reporting see [held space](operations.md#held-space-of-ended-runs); maintenance waits are documented in [runtime pin and restart](operations.md#runtime-pin-and-restart).

@@ -1,0 +1,45 @@
+{
+  "description": "FlowCrew session checklist and wake-up. Wake may run for 24 hours.",
+  "hooks": {
+    "Stop": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "nice -n 19 node \"${CLAUDE_PLUGIN_ROOT}/dist-rewrite/flowcrew-session.mjs\" Stop"
+          }
+        ]
+      },
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "nice -n 19 node \"${CLAUDE_PLUGIN_ROOT}/dist-rewrite/flowcrew-session.mjs\" Wake",
+            "asyncRewake": true,
+            "timeout": 86400
+          }
+        ]
+      }
+    ],
+    "SessionStart": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "nice -n 19 node \"${CLAUDE_PLUGIN_ROOT}/dist-rewrite/flowcrew-session.mjs\" SessionStart"
+          }
+        ]
+      },
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "nice -n 19 node \"${CLAUDE_PLUGIN_ROOT}/dist-rewrite/flowcrew-session.mjs\" Wake",
+            "asyncRewake": true,
+            "timeout": 86400
+          }
+        ]
+      }
+    ]
+  }
+}

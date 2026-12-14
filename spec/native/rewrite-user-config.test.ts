@@ -6,7 +6,7 @@ import { main, type MainContext } from '../../dist-rewrite/ops/main.js';
 
 // Which runtime configuration `flowcrew setup` reads: --config, then the user default file, then the installed package's.
 let root: string, source: string, environment: Record<string, string>;
-const roles = (model: string) => ({ roles: ['plan', 'work', 'gate'].map(id => ({ id, description: id, prompt: 'Return ' + id, backend: 'claude', model, effort: 'low' })) });
+const roles = (model: string) => ({ roles: ['plan', 'work', 'review'].map(id => ({ id, description: id, backend: 'claude', model, effort: 'low' })) });
 const packageDefault = resolve(import.meta.dirname, '../../config/runtime.json');
 
 async function setup(...extra: string[]) {
@@ -35,6 +35,14 @@ it('uses the installed default when no user file exists', async () => {
   const result = await setup();
   expect(result.exit, result.stderr).toBe(0);
   expect(result.out.config).toBe(packageDefault);
+  expect(result.out.template).toEqual({ name: 'engineering', source: 'built-in',
+    path: resolve(import.meta.dirname, '../../config/templates/engineering'), digest: expect.stringMatching(/^[a-f0-9]{64}$/) });
+});
+
+it('selects the built-in research template by name', async () => {
+  const result = await setup('--template', 'research');
+  expect(result.exit, result.stderr).toBe(0);
+  expect(result.out.template).toMatchObject({ name: 'research', source: 'built-in' });
 });
 
 it('uses the user default file under XDG_CONFIG_HOME, and writes nothing there', async () => {
@@ -77,4 +85,13 @@ it('refuses an invalid user default file by name and does not fall back', async 
   const second = await setup();
   expect(second.exit).not.toBe(0);
   expect(second.stderr).toContain(file);
+});
+
+it.each(['user file', '--config'] as const)('refuses a %s that still names the reviewer role gate, with the file and what to rename, also when a backend is given', async kind => {
+  const file = kind === '--config' ? join(root, 'explicit.json') : userFile(environment.XDG_CONFIG_HOME), old = roles('m');
+  await write(file, JSON.stringify({ roles: old.roles.map(role => role.id === 'review' ? { ...role, id: 'gate' } : role) }));
+  const result = await setup('--backend', 'codex', ...(kind === '--config' ? ['--config', file] : []));
+  expect(result.exit).toBe(2);
+  expect(result.stderr).toContain(file);
+  expect(result.stderr).toContain('rename the role id gate to review');
 });

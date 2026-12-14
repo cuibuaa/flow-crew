@@ -139,8 +139,11 @@ describe('records content checkpoint authority', () => {
           expect((await git(scope.journal, ['ls-tree', '-r', retained.snapshot.tree])).toString()).toContain('120000 blob ' + linkOid);
           expect(known(await materializeCheckpoint(scope, writer, cp))).toBe(cp.tree);
         } else {
-          // Retention before materialization refuses a symlink at the declared file root.
-          expect(await materializeCheckpoint(scope, writer, cp)).toMatchObject({ ok: false, kind: 'invalid' });
+          // Retention records the symlink at the declared file root as unreadable and goes on; it never copies the target.
+          expect(known(await materializeCheckpoint(scope, writer, cp))).toBe(cp.tree);
+          const changedOid = createHash('sha1').update('blob ' + Buffer.byteLength(secret + ' changed') + '\0').update(secret + ' changed').digest('hex');
+          expect((await git(scope.journal, ['cat-file', '--batch-check'], { input: Buffer.from(changedOid + '\n') }))
+            .toString()).toBe(changedOid + ' missing\n');
         }
         expect(await readlink(planted)).toBe(target);
         expect(await readFile(targetFile, 'utf8')).toBe(secret + ' changed');
@@ -259,25 +262,6 @@ it('checkpoint identity cannot substitute a different tree for authenticated Git
   expect((await materializeCheckpoint(scope, writer, forged)).ok).toBe(false);
   expect(await readFile(join(scope.layout.project, 'late-work'), 'utf8')).toBe('must survive refusal');
 });
-it('measures a change from an earlier tree when asked, and from the base otherwise', async () => {
-  const project = scope.layout.project, view = join(root, 'view-from');
-  await mkdir(view);
-  await writeFile(join(project, 'edit.txt'), 'one\n');
-  const base = known(await captureTree(scope));
-  await writeFile(join(project, 'edit.txt'), 'two\n');
-  const middle = known(await captureTree(scope));
-  await writeFile(join(project, 'edit.txt'), 'three\n');
-  const current = known(await captureTree(scope));
-  const patchPath = join(view, 'since.patch');
-  const since = known(await changeSince(scope.journal, base, current, patchPath, join(view, 'reviewed'), middle));
-  const patch = await readFile(patchPath, 'utf8');
-  expect(patch).toContain('-two');
-  expect(patch).not.toContain('-one');
-  execFileSync('sh', ['-c', since.baseCommand]);
-  expect(await readFile(join(view, 'reviewed', 'edit.txt'), 'utf8')).toBe('two\n');
-  known(await changeSince(scope.journal, base, current, patchPath, join(view, 'base')));
-  expect(await readFile(patchPath, 'utf8')).toContain('-one');
-});
 it('describes the change since a base as a patch file, a diffstat, and a command that extracts the base on demand', async () => {
   const project = scope.layout.project, view = join(root, 'view');
   await mkdir(view);
@@ -346,4 +330,20 @@ it('lists what the Git patch cannot carry, in every root, and says what its base
   // The base copy has none of the unusual entries, as the message says.
   await expect(lstat(join(view, 'base', 'empty'))).rejects.toThrow();
   await expect(lstat(join(view, 'base', 'queue'))).rejects.toThrow();
+});
+
+// bind(2) takes at most 104 bytes on macOS and 108 on Linux. A socket a stage left deep in its tree (a browser's
+// SingletonSocket, an X server's display socket) is recorded in the checkpoint, and restoring it must not depend on
+// how long the restored path is.
+it('restores a socket whose path is longer than bind(2) accepts', async () => {
+  const deep = join(scope.layout.project, 'a'.repeat(60), 'b'.repeat(60), 'c'.repeat(60)), socket = join(deep, 'SingletonSocket');
+  await mkdir(deep, { recursive: true });
+  execFileSync('python3', ['-I', '-S', '-B', '-c',
+    'import os,sys,socket; os.chdir(sys.argv[1]); s=socket.socket(socket.AF_UNIX); s.bind("SingletonSocket"); s.close()', deep]);
+  expect(Buffer.byteLength(socket)).toBeGreaterThan(108);
+  const cp = await checkpoint();
+  await rm(socket);
+  expect(known(await captureTree(scope))).not.toBe(cp.tree);
+  expect(known(await materializeCheckpoint(scope, writer, cp))).toBe(cp.tree);
+  expect((await lstat(socket)).isSocket()).toBe(true);
 });

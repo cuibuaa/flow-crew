@@ -14,14 +14,14 @@ vi.mock('../../dist-rewrite/host/process.js', async (original) => ({ ...await or
  observeRun: vi.fn(), startRun: vi.fn(), stopRun: vi.fn() }));
 let f: StateFixture, config = '';
 beforeEach(async () => {
-  f = await stateFixture();
+  f = await stateFixture({ review: true });
   const observed = { unit: f.launch.unit, state: 'inactive' as const, owner: null, evidence: [], detail: 'fixture manager observation' };
   vi.mocked(host.observeRun).mockResolvedValue({ ok: true, value: observed });
   vi.mocked(host.startRun).mockResolvedValue({ ok: true, value: { ...observed, state: 'active' } });
   vi.mocked(host.stopRun).mockResolvedValue({ ok: true, value: observed });
   config = await mkdtemp(join(tmpdir(), 'fcrw-gate-config-'));
-  await mkdir(join(config, 'roles'));
-  await writeFile(join(config, 'roles', 'gate.md'), 'Review the work.\n');
+  await mkdir(join(config, 'template'));
+  await writeFile(join(config, 'template', 'review.md'), 'Review the work.\n');
 });
 afterEach(async () => { vi.clearAllMocks(); await f.close(); await rm(config, { recursive: true, force: true }); });
 
@@ -37,7 +37,7 @@ it('a gate on a run that recorded no base tree parks the run at once, naming the
   services.workflowPorts = (...args) => {
     const ports = original(...args), native = ports.attempt;
     ports.attempt = async request => {
-      if (request.stage.purpose !== 'gate') return native(request);
+      if (request.stage.purpose !== 'review') return native(request);
       composed.push(request.stage.id);
       const input = await composeInput(request, answerSchema(request.context), f.scope, config, await f.tree());
       if (input.ok) throw new Error('a gate with no recorded base must not be composed');
@@ -51,10 +51,10 @@ it('a gate on a run that recorded no base tree parks the run at once, naming the
   expect(detail).toMatch(/recorded no base tree at setup.*Resume the run with the runtime copy it was started with/);
 
   // One gate input was composed, one invocation was paid for it, and the run is parked with the refusal as its reason: no retry, no backstop.
-  expect(composed).toEqual(['gate']);
+  expect(composed).toEqual(['review']);
   const events = get(await readEvents(f.journal, 0)).map(event => event.payload);
   expect(events.filter(payload => payload.type === 'invocation_reserved' && payload.invocation.address.kind === 'stage'
-    && payload.invocation.address.stage === 'gate')).toHaveLength(1);
+    && payload.invocation.address.stage === 'review')).toHaveLength(1);
   const projection = await f.projection();
   expect(projection).toMatchObject({ status: 'parked', conclusion: { status: 'parked', reason: 'recovery_unknown' } });
   expect(projection.conclusion?.detail).toContain(detail);

@@ -56,9 +56,9 @@ export function interpretAuthority(brief: Brief,
       ...command.env } };
   });
   const interpretation = [
-    ("No operational action, run-duration or input-size budget. C2 parks at gate suffix 3 or" +
-    " failure suffix 4. Provider-internal loops re" +
-    "quire manual cancellation."),
+    (brief.runDurationMs === undefined ? 'No run duration: a failed check parks the run for the operator. '
+      : `Run duration ${brief.runDurationMs} ms: rounds repeat while the check fails and time remains. `)
+      + 'No input-size budget. Provider-internal loops require manual cancellation.',
     ...brief.commands.map(command => `Command ${command.id}: deferred; required=${command.required}; criteria remain applicable`),
   ];
   return {

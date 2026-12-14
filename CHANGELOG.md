@@ -10,6 +10,100 @@ retained as reported release history, not current guarantees or benchmark eviden
 
 ## [Unreleased]
 
+### Upgrade notes
+
+Read these before upgrading. The second to the fifth concern the review and what happens when a run ends.
+
+- **Rename the reviewer from `gate` to `review` in your own configuration.** The reviewer never decided whether a change passes, so it is now called `review` everywhere. Setup refuses the old name and says what to rename; there is no alias.
+  - In `~/.config/flowcrew/runtime.json` and any file you pass with `--config`: change the role `"id": "gate"` to `"id": "review"`.
+  - In each template of your own under `~/.config/flowcrew/templates/`: rename `gate.md` to `review.md`.
+  - In programs that read status: the review's stage `id`, `role` and `purpose`, `currentStage`, `focus`, `step.stageLabel` and `activity[].source` are `review` instead of `gate`, `step.label` is `review · attempt 1`, and the stop reason `gate_irreparable` of stored runs is shown as `review_irreparable`. `gates`, `backstop` and `attention.condition` are gone from status: they described accept or reject verdicts, which no new run has. A stored verdict stays in `stages[].verdict`.
+  - Rerun `install.sh`: a session hook installed before this version cannot read the new status.
+  - Runs recorded by 0.12.x stay readable by status, the dashboard and `land`, and those still open continue with their own pinned runtime. Their review stage and role keep the recorded ID `gate`. A stored run that ended on a review verdict may be reported to its session once more.
+- **A reviewed run can now take more than one review.** When a review reports a reproducible failure and a later round changes the tree, a new review checks whether the earlier findings are fixed and whether the change since then breaks anything, until a review reports no reproducible failure, a round changes nothing or `runDurationMs` is used up. Without `runDurationMs` the review still runs once. Each review is a paid session. There is no limit on their number, so add `runDurationMs` to a brief that declares `review: true` without one ([review](guide/brief-contract.md#review)). Status adds `lastReview`: the `round` whose tree the last review that answered saw, and how many `failures` and `notes` it reported.
+- **The launching session now acts on the end message.** When a run ends by itself with its check passing, the session that launched it applies the patch to your source project's working tree (`git apply --3way`, or plain `git apply` without a Git repository; no commit), runs the brief's required commands there, reports to you and lands the run. Before, the message said no action was requested. For anything else, including a run you cancelled, the session explains, gives options and waits. FlowCrew itself still never writes to your project. To keep the old behaviour, prepare the run unbound: run `flowcrew setup` from a shell outside the session ([how it works](guide/session-push.md#delivery-outcome)). Rerun `install.sh` to get the skill that holds the procedure.
+- **Runs are landed after the result is applied.** That frees the project copy and the raw evidence, including the stored brief; the delivery stays. Copy anything else you need from the run before then.
+- **A notification command is a new setting.** `notify` in the [runtime configuration](guide/configuration.md) names a program that gets one JSON event for each reported transition. A run records it at setup, so runs prepared earlier send none. Earlier versions refuse a configuration file that holds the field.
+
+The next three concern anything that reads a delivery or calls `land`; the two after them apply to every brief written for 0.12.4 or earlier.
+
+- **Read the delivery when the run ends, not after land.** A run now writes its delivery (`changes.patch`, `manifest.json` and the declared outputs) when it ends, and `flowcrew status <run-id>` shows where in the new field `deliveryPaths`, as the absolute paths `directory` and `patch`. Scripts that landed a run only to get its patch can stop doing so: run `git apply <deliveryPaths.patch>` in the source project. `land` now only frees the run's space and never changes or deletes a delivery that exists. A run that is parked or interrupted has not ended and has no delivery yet; `cancel` ends it and writes one. A run that an earlier version ended or started, and that has none, gets it from `cancel` or `land` ([the delivery](guide/operations.md#the-delivery)).
+- **Read human acceptance from status, not from `manifest.json`.** `land --accept-unmet` now records the decision in the run record, because the delivery is final before a human decides. `status` (new field `acceptedUnmet`) and every later `land` show it, also after the space is freed. In new deliveries `acceptedUnmet` in `manifest.json` is always an empty list; deliveries from earlier versions keep what they hold ([human acceptance](guide/operations.md#human-acceptance)).
+- **Use `deliveryPaths` from land, not `location`.** `location` is an object that names the store and the database, not a directory. `land` prints the same `deliveryPaths` as status; its `delivery` (the directory as a string) stays. `state: partial` is gone: land either frees the space and prints `reclaimed`, or fails with a nonzero exit code; it deletes nothing while the delivery is missing. A declared output that cannot be copied, for example a symlink, no longer stops the delivery or land: `manifest.json` names it in the new list `unreadable`.
+- **Migrate briefs that relied on the review: add `review: true`.** No model review runs unless a brief declares it, so existing briefs lose the automatic review. A declared review reports findings with the commands that reproduce them and never decides pass or fail. Anything that must hold for a run to pass has to be a required command.
+- **Make sure a required command tests the outcome.** The required commands alone decide. A check that already passes before the work lets the loop deliver after one round, whatever that round did, and a brief with no required command delivers with `delivery.check: none` once its author returns a valid final answer (after the review, when the brief declares one).
+- **Revise a custom review role text.** A template written for accept or reject verdicts should say only what to look for: the engine tells every review what to report.
+- **Migrate Claude Code hooks.** The session hooks are now the `flowcrew@flowcrew` Claude Code plugin, and an old
+  settings entry runs alongside it. Run the previous version's `install.sh --uninstall` before upgrading, or delete the
+  FlowCrew `flowcrew-session.mjs` hook entries from your Claude settings by hand
+  ([details](guide/session-push.md#upgrading-from-the-settings-based-installer)). Then run `install.sh` again.
+- Delete `roles[].prompt` from runtime configuration and move the role text to a [user template](guide/configuration.md#role-templates). Setup refuses runtime files that still set the field.
+
+Runs prepared by an earlier version keep their pinned runtime, so they start and resume as before.
+
+### Changed: a run is a sequence of rounds
+
+The fixed work → review → repair graph is replaced by one loop ([rounds and delivery](guide/brief-contract.md#rounds-and-delivery)).
+
+- Each round is a fresh author session. Its input is the brief, the remaining time when the brief has `runDurationMs`, the current tree and, only when the round before it failed, that check's output or the review's reproducible failure. No session is resumed and no other history is passed on. Operator guidance works as before.
+- The check is every required command, run after every round. It passes only when each exits 0. No model takes part.
+- With `runDurationMs` (new), failed checks start new rounds while time remains; then the last tree that passed is delivered, otherwise the current tree; a `resume` after the limit does the same. Without it, a failed check parks the run with the output: `resume` runs another round, and `cancel` or `land` ends the run and delivers. Every delivery takes the last tree that passed, otherwise the current tree. There is no failure counter.
+- `runDurationMs` bounds the author sessions and the review, not the check. The tree the last session left is checked to completion, so a run can end later than the limit by up to that check's duration; no further round starts. A command's `durationMs` still only records a notice.
+- However an author session ends, its tree is checked. A session that leaves the tree it started from under a failing check parks the run for the operator, also after an earlier pass: this is where a login or quota failure ends.
+- With no required command, a valid final answer delivers; a session without one parks the run, or ends it `incomplete` (`stopReason: attempt_failed`, a new pairing) at the limit.
+- A session whose processes cannot be proven closed is not checked: the run parks with `recovery_unknown`.
+- Results can declare `continue: true` (new) to go on improving after a pass while `runDurationMs` has time left; the last tree that passed is delivered. Without `runDurationMs` a pass delivers. No scores are compared.
+- The author's `result` label is shown as the author's claim, only for a session that ended with a valid final answer; restoring a frozen input it changed does not remove the claim.
+- The `status` values are unchanged. Status and the run record add `delivery`, with `check` (`passed`, `not_passed`, `none`) and `review` (`none`, `no_failure`, `failures`, `unavailable`), and `authorResult`; `review` is `none` unless a review provider was launched; `land` prints the same object as `verification`; the delivery's `manifest.json` is unchanged, so deliveries published by earlier versions still authenticate. A run an earlier version ended records no such field. Readers that ignore unknown fields keep working.
+
+Why: in small trials made for this change, a further fresh session helped more than measuring and ranking scores did, resuming the old session cost more without helping, and model review did not reliably tell right from wrong ([details](guide/architecture.md#why-the-check-alone-decides)).
+
+### Still accepted from 0.12.4, with a different effect
+
+- `allowBlocked` is no longer required and has no effect. No new run ends `accepted_blocked`.
+- `commands[].dependsOn` is validated and its paths are recorded in checkpoints, but an earlier passing result is never reused: every check runs every required command.
+- A session that ran and ends without a valid answer is not asked to answer again; the tree it left is checked.
+- `rejected_*` verdicts, the repair stage and the three-rejection or four-failure pauses are gone. Records that hold them stay readable.
+- `land --accept-unmet` records `not_assessed` for a new run, which has no per-criterion verdict.
+- The retained-output receipt text reads **Accepted delivery** or **Retained observation, not an accepted delivery**.
+- The built-in `engineering` and `research` role texts changed. The review text forbids killing processes by pattern and `git stash`.
+
+### Other changes
+
+- The session that starts a run gives you the dashboard link in its launch report. The dashboard stays on this computer and no browser is opened.
+- `flowcrew monitor` recognises a dashboard that already serves the same stores on the same host and prints its URL instead of failing, so sessions share one. Without `--port` it also passes a port that another program or another store's dashboard holds, and takes the next one. A dashboard started by an earlier release is not recognised.
+- A run you cancelled is no longer applied to your project by the launching session, even when an earlier round passed the check: the session explains, gives options and waits.
+- A review's failures (reproducible, sent back to the author) and notes are counted separately in status (`lastReview`), the end message, the session's task entry, `/fc-status` and the dashboard. A review that left only notes has `delivery.review: no_failure` and reads, for example, `no failure, 3 notes (round 1)`. Pre-release builds of this version wrote `clean` and `findings` there and `reviewedRound` instead of `lastReview`; their runs are read under the new names.
+- The end message and the task entry list what to check before accepting one item to a line, failures before notes. Each text starts `Review failure` or `Review note`.
+- A review finding goes back to the author only when it shows, with a command and its output, that what the brief asks for is not met or that the change broke behaviour the project's tests or documentation rely on. Anything else is a note for you and starts no round.
+- The delivery adds `reviews.json` when a review answered: every review's findings and notes, kept after land. `deliveryPaths.reviews`, the end message and `/fc-status` say where it is.
+- Status adds `lastCheck` (the last completed check, also while a later round or a review runs) and `reviewFindings` (a review's findings in parts). The dashboard shows the last completed check instead of "not run yet", and every finding's reason and command on the card, with its output folded.
+- The run time in the end message, the dashboard and the status line counts from the first session's start, not from setup. `startedAt` in status is unchanged.
+- The notification event adds `review`, the last review's result as the end message words it. The sample notification script shows it and the check result, and no longer sends a shell command or a pointer to the dashboard.
+- `/fc-ship` asks only whether to start; it says that a passing result will be applied, uncommitted, and does not ask about it. The wrap-up no longer offers to commit, and a session woken by a run names the rounds the run took and sends one phone push when its frontend has a tool for it, saying so when the push was not sent ([what it needs](guide/session-push.md#phone-push)).
+- Interruptions, cancels and refused setups are now also reported to a bound Codex session, by the same rule as Claude Code. Every report of an ended run waits until its delivery is written.
+- Status adds `checks` (each required command's exit code), `deliveryPending`, `reopen` (how to open the launching session again) and `notification.channel`.
+- A new Claude Code session is told about runs of its project that another session launched and that are not landed or need you.
+- `/fc-ship` asks for confirmation with a summary of about 15 lines and the path of the saved brief, instead of the whole brief and setup's output.
+- A run that was landed before its end was reported is not reported: no session message and no notification command call. `land` itself no longer launches the sender.
+- A delivery patch no longer deletes files that the project ignored at setup, such as a cache directory whose own `.gitignore` hides it. `git apply --3way` refused such a patch.
+- The dashboard is re-cut as an overview: needs you, running, ended newest first, in plain words, with changed files on ended runs and one Details toggle. The stage track, legend, token bar, automatic-pause meters and held-space total are gone; held space is under Details.
+- All changes to the status and land JSON for the delivery: status adds `deliveryPaths` and `acceptedUnmet`; its `reclaimed.at` is now when land freed the space instead of when the delivery was written. Land adds `deliveryPaths`, its `acceptedUnmet` also appears when land is repeated, and its `evidence` is always an empty list. `manifest.json` adds `unreadable`, present only when an output could not be copied. These changes remove and rename no field; the land state `partial` no longer occurs.
+- `complete` and `incomplete` show only once the delivery can be read, so such a run ends as much later as writing it takes. `cancel` writes the delivery before it returns, when it can confirm that the run's processes have stopped.
+- When the project is a subdirectory of a Git work tree, the paths in `changes.patch` start at the top of that work tree. Before, `git apply` in the project skipped the whole patch without an error.
+- `flowcrew --version` prints the installed version. `--help` and `-h` print a command's usage and exit 0 for every command, whatever else is on the line, and do nothing else. Before, every command refused them.
+- A command whose reader closes early, as in `flowcrew status | head -1`, no longer prints a stack trace; it finishes and keeps its exit code.
+- Node's experimental SQLite warning is no longer printed.
+- Asking for the brief of a run whose setup has not finished, or controlling such a run, now says that the run is still being prepared instead of reporting an unavailable Git object.
+- Activity shows an author or reviewer as `current` until the engine is done with its call: its reply is saved, or the call returned a failure. A provider's turn-end event or the 5 s observation no longer marks it `ended` first.
+- Setup selects role prompts with `--template <name>` and pins the selected bytes. The default is `engineering`.
+- `install.sh` installs and removes the plugin with `claude plugin` and no longer reads or edits Claude settings. It no
+  longer sets a status line; add the [documented command](guide/session-push.md#status-line) yourself if you want it.
+  Hooks run `node` from the session's `PATH` and read `flowcrew-session.json` from Claude's configuration directory,
+  also for project installs.
+- `install.sh` refreshes Claude Code's installed FlowCrew plugin on every install. Rerun it after a package upgrade, then start a new session or run `/reload-plugins`.
+- A work or review answer is not refused for the content of what it only reports, such as a path like `dir/` or an unusual ID. Only the fields the engine acts on are checked. Reported text is kept as sent; anything that is not text is left in the saved answer and shown as `(not sent as text)`.
+
 ## [0.12.4] - 2026-12-06
 
 ### Changed

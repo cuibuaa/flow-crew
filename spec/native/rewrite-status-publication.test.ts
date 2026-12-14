@@ -24,7 +24,7 @@ it('publishes the real current state with identity and prepared authority',async
   expect(RUN_STATUS_LAYOUT).toEqual({runsDirectory:'runs',fileName:'status.json'});
   expect(publish(at,-1)).toMatchObject({ok:false,kind:'invalid'});
   const s=get(publish());expect(validStatus(s)).toBe(true);
-  expect(s.stages).toHaveLength(3);
+  expect(s.stages).toHaveLength(1);
   expect(s).toMatchObject({version:4,run:'Run',identity:f.launch.unit,journalCursor:5,statusSince:5,
     authority:f.scope.authority,
     notification:{session:'unbound'},attention:null});

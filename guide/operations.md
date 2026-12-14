@@ -6,22 +6,26 @@ For operators preparing, steering, verifying and preserving a run.
 ## Identities and lifecycle
 
 Setup admits a run and returns its `run` id; start launches that record. A run has a pinned
-runtime, admitted brief, graph, attempts, command receipts and independent reviews. Use that id for all controls.
+runtime, admitted brief, rounds, attempts and command receipts. Use that id for all controls.
 
 | Status | Meaning |
 |---|---|
-| `preparing`, `refused` | Setup in progress or setup refused; inspect the preparation reason |
+| `preparing`, `refused` | Setup in progress or setup refused; inspect the preparation reason. Asking a `preparing` run for its brief says it is still being prepared |
 | `pending`, `running` | Admitted but unstarted, or executing work |
 | `parked` | Retained work waiting for explicit continuation or recovery |
-| `complete` | Completed accepted delivery |
-| `accepted_blocked` | Independent gate accepted a brief-permitted blocked result |
-| `incomplete` | Required commands or output preservation did not establish completion |
-| `failed` | Irreparable gate, or frozen-input isolation failure that could not be restored |
+| `complete` | Delivered a tree that passed the check, or one that nothing checked when the brief has no required command |
+| `accepted_blocked` | Recorded by earlier releases only |
+| `incomplete` | The delivered tree did not pass the check, or output preservation did not establish completion |
+| `failed` | Frozen-input isolation failure that could not be restored |
 | `cancelled` | Explicit terminal cancellation |
 
 Unresolved recovery ownership shows as `parked` with `stopReason: recovery_unknown`; this engine never writes the status `escalated`, though readers accept it. Public status can also show `interrupted` and `unknown`, which are availability overlays, not journal states.
 
-Inspect `stopReason`, `attention`, gate evidence and deliverables together. A lifecycle
+An ended run also records [`delivery`](brief-contract.md#rounds-and-delivery), which says what is known about the delivered
+tree. A run parked with `stopReason: attempt_failed` has a round the run cannot deliver or retry by itself
+([how a run ends](brief-contract.md#rounds-and-delivery)); the detail shows the check output.
+
+Inspect `delivery`, `stopReason`, `attention`, command evidence and deliverables together. A lifecycle
 label does not prove a scientific conclusion or human acceptance. Do not edit an active
 run's workspace concurrently; unrelated edits cannot be attributed to its author.
 
@@ -66,7 +70,7 @@ engine records, access to provider homes or credentials, use of host sockets, de
 or network, or interaction with other account processes. Invocation containment controls
 local descendant lifetime; it does not restrict these account rights. FlowCrew retains
 an accountable default workspace, cooperative ownership, observed
-content/effect evidence and independent review. These are not OS security confinement.
+content/effect evidence. These are not OS security confinement.
 
 The default workspace is the per-run project copy.
 Absolute paths and copied symlinks can still lead outside it. Engine path checks prevent its own import, restore and reclaim operations
@@ -76,8 +80,8 @@ running under the same account from changing source, records, runtime pins or cr
 Frozen-input hashes and snapshots detect changes at observation boundaries, retain
 evidence, restore eligible in-copy content and quarantine unproven or external changes.
 External frozen inputs are not automatically rolled back. Changes made and restored
-between observations can go undetected. Gate (review) invocations are independent and
-receive no guidance. A gate invocation never delivers bytes: settlement restores the reviewed project and declared exact outputs, retaining its observed writes as evidence. Its tools still have host rights, and out-of-project changes are not comprehensively audited.
+between observations can go undetected. Review invocations are independent and
+receive no guidance. A review invocation never delivers bytes: settlement restores the reviewed project and declared exact outputs, retaining its observed writes as evidence. Its tools still have host rights, and out-of-project changes are not comprehensively audited.
 A same-account journal is not a tamper-proof security boundary.
 
 On Linux with a systemd user manager, author invocations and engine commands use a
@@ -85,7 +89,7 @@ delegated cgroup v2 scope, requiring `busctl`, `systemctl`, readable `cgroup.eve
 writable `cgroup.kill`. Its `cgroup` receipt proves recursive descendant closure,
 including children that create their own group or session.
 
-Elsewhere, including macOS and Linux containers without a user manager, every invocation
+Elsewhere, and wherever that scope cannot be set up, including macOS and Linux containers without a user manager, every invocation
 inherits a unique `FLOWCREW_INVOCATION` environment marker. Closure kills its authenticated
 group, then repeatedly scans only current-user processes, killing exact marker matches
 until no readable match remains. The `marker` guarantee is best effort: a child that
@@ -131,7 +135,7 @@ flowcrew resume <run-id>
 
 Session binding and wake limits are documented in [session push](session-push.md).
 
-Accepted text guidance is queued in commit order for the next eligible work, repair or author continuation invocation. Independent reviewers never receive it. Receipt consumption determines pending or delivered; delivery does not prove compliance.
+Accepted text guidance is queued in commit order for the next author invocation ([how a run ends](brief-contract.md#rounds-and-delivery) says when it starts a round). Reviewers never receive it. Receipt consumption determines pending or delivered; delivery does not prove compliance.
 
 Both provider adapters emit tool-start, tool-end, message and turn-end activity while
 the provider is running. Summaries are at most 200 characters and omit potentially
@@ -149,8 +153,8 @@ signal observed before then still decides, as for any native exit.
 
 The [status reference](cli.md#status-output) owns stage, timing, command-progress and evidence-source fields. Older fixed-workflow records may omit timing fields; missing facts stay absent.
 Optional `activity` shows current author tools, independent reviewer tools and engine commands before they end:
-source, last relevant event time, tool and summary. The dashboard displays those facts
-on the running stage; the session hook reads the same facts from the published v4 status file.
+source, last relevant event time, tool and summary. The dashboard says who is
+working and when the last signal came; the session hook reads the same facts from the published v4 status file.
 Activity does not advance the decision journal, and failed activity writes are logged and ignored. A running tool or
 command with no observed progress for ten minutes creates one attention notice per
 quiet episode. Recorded command samples retain the episode across controller restarts. New relevant activity clears the notice; a later quiet episode can
@@ -159,26 +163,22 @@ stay unknown. Controller polls, PID liveness and CPU use are not progress; unrel
 provider chatter does not refresh an open tool. Engine commands use changes to their
 own captured streams. A silent intentional wait can produce the same advisory.
 
-The last-activity age fades without judging liveness. See [the status field table](cli.md#status-output)
+See [the status field table](cli.md#status-output)
 for the wire fields. Old files without these fields remain readable; missing facts stay absent.
 
-Use the [monitor command](cli.md#read-and-steer) to open the read-only dashboard.
+Use the [monitor command](cli.md#read-and-steer) to serve the read-only dashboard.
 
-When the review that accepted a run lists advisory findings, status, the dashboard and the end-of-run message show them as one
-"To check before accepting" list, each with the criteria it names. Findings from earlier reviews that the final review did not
-repeat are not shown, and a run with none shows no list.
+When an ended run has something to check before accepting, the dashboard and the end-of-run message show one
+"To check before accepting" list: a delivery that did not pass or was not verified, the author's result claim, and what a
+declared review reported, each failure and note on its own line. A run with none shows no list. The review's failures and notes are counted separately,
+for example `no failure, 3 notes (round 1)`.
 
-The header counts **Needs you**, **Running** and **Ended · 24h**. It shows one time track per run, a current-stage
-position, owning-session notification binding and collapsed evidence. An ended run that has
-not been landed also shows the space it holds, and the header adds a **held, not landed**
-total over those runs (see [held space](#held-space-of-ended-runs)). Expand details
-for tries, review results, saved checkpoints and the reason a run stopped. It only serves GET;
-act in the Claude Code or Codex session owning the run. Its single existing poll updates
-published facts while retaining details and theme. It shares the hook and publisher's
-read-only controller observation and single run/stage availability derivation; it never
-infers liveness from elapsed time or writes the status file. Unsupported status values
-make the file unavailable. Active totals sum recorded track time (with missing try times
-disclosed); ended rows show age only when an end time was recorded.
+The page groups runs of every store into **Needs you**, **Running** and **Ended, newest first**. A card shows the project, the state in plain
+words, the last completed or running check and the review in one line, elapsed time since the first session started and tokens; an ended run also lists the files its delivery changed. A run that
+needs you shows what is asked and, when a session is bound to it, [how to reopen it](session-push.md#reopening-the-session). A failed message or notification command shows on the card. **Details** holds why the run stopped, the review in full,
+the list above, steps and tries, command results, checkpoints, [held space](#held-space-of-ended-runs) and delivery records. It only serves GET;
+act in the Claude Code or Codex session owning the run. The page refreshes every 5 s and keeps what you opened and the theme.
+It never infers liveness from elapsed time or writes the status file; a status file it cannot read shows as unavailable.
 
 Guidance supplies author context within the brief. To change the workflow, prepare a new run with retained outputs as inputs; see [controls](cli.md#read-and-steer).
 
@@ -187,12 +187,12 @@ After a controller dies, use `flowcrew status <run-id>` and then
 captured streams and marks interrupted accounting `closed-unmeasured`. That state
 means the command may have changed the project or external systems; it is never a
 successful command receipt. The interrupted request is spent and is never dispatched
-again. Continuation starts from the retained safe base, lets the author inspect and
-repair, and still requires independent review and current measured verification.
+again. Continuation starts from the retained tree, and a pass still requires a current
+run of every required command.
 
 Inspect the retained streams and actual effects before resuming. Text guidance can
 explain what to repair. To change workflow structure, prepare a new run with retained
-outputs declared as inputs. A later stage can select a deliberate new verification request.
+outputs declared as inputs. A later check runs each required command as a new request.
 Resume consumes the stop it ended;
 it preserves the old uncertain result without immediately re-deciding that ending.
 The old reservation and unknown result remain in history; they do not become
@@ -200,7 +200,7 @@ successful or silently execute again. Historical parks
 do not fence a newly reserved invocation, while cancellation remains terminal.
 
 Cancel records a fence without requiring the operator's cursor to match concurrent
-progress and interrupts work. Once recorded, cancel returns `acknowledged`.
+progress and interrupts work. Once the stop is recorded, cancel tries to close the run's processes and returns `acknowledged`.
 Unconfirmed closure appears in the operation detail. A recorded closure obligation appears as `closure_unconfirmed` attention.
 Inspect the reported group and reaper, then repeat cancel to retry closure. Unconfirmed claim cleanup adds
 `claim-unreleased`; interrupted accounting adds `accounting-unsettled`. Status lists
@@ -217,10 +217,8 @@ records dead-activation bookkeeping and is discharged by reconcile.
 Parked work resumes as a continuation segment. Terminal and cancelled work refuse guide
 and resume; use retained evidence in a new brief when another run is needed. Unknown ownership/effects require inspection, never blind retry.
 
-C2 parks after three consecutive gate rejections, counting the one that last set the best
-pass count (so two rejections after the best that fail to beat it), or after four failures
-without an intervening completion, retaining work. Provider context exhaustion is a provider outcome; provider-internal loops need operator
-cancellation. There is no general iteration or stage deadline; a command may declare its own `durationMs`.
+[Rounds and delivery](brief-contract.md#rounds-and-delivery) says when a run retries by itself, parks or delivers. Provider
+context exhaustion is a provider outcome; provider-internal loops need operator cancellation.
 
 ## Runtime pin and restart
 
@@ -255,27 +253,84 @@ For a live controller from an earlier build without a lifetime lock, cancel can 
 
 ## Preserve and reclaim
 
-Preserve unique files outside the declared output inventory, failed or invalid evidence and
-any raw evidence you still need before reclaiming.
+### The delivery
 
-`flowcrew land <run-id>` is the only way to keep and free a run. It is not a read-only
-audit and does not decide product acceptance: it preserves the declared outputs and then
-deletes the run's bytes (listed below) in one step. It prints
-`location`, `state` (`reclaimed`, or `partial` when preservation failed and nothing was
-deleted; `partial` exits 1), `outputs`, `executionBoundary`, `evidence` (the raw-evidence and
-output-artifact references observed; empty once reclaimed) and `delivery` (present once
-reclaimed), and `acceptedUnmet` (acceptance recorded or recovered during publication;
-empty on a cleanup-only repeat); a refusal prints `kind` and `detail` instead. A run that
+A run writes its delivery when it ends, before it shows as `complete` or `incomplete`. `/fc-status` (Codex `$fc-status`) tells you where it is, from this status field:
+
+```json
+"deliveryPaths": {"directory": "<store>/deliveries/<run-id>", "patch": "<store>/deliveries/<run-id>/changes.patch"}
+```
+
+Both are absolute paths. To bring the change into your project, run this in the project directory you gave to setup:
+
+```bash
+git apply --3way <deliveryPaths.patch>   # in a Git repository
+git apply <deliveryPaths.patch>          # without one
+```
+
+The session that launched the run normally does this for you ([wrap up](../skills/fc-ship.md#wrap-up)). FlowCrew never writes to
+your project itself. The patch fits the project as setup copied it; where you have changed the same lines since, `--3way` leaves conflict
+markers, and plain `git apply` refuses the whole patch and changes nothing. `--3way` also stages what it applies, and refuses a touched file that has unstaged edits (`does not match index`) or that Git does not track (`does not exist in index`): `git add` that file, then apply again. An empty patch means the run changed no project file: there is nothing to apply, and Git reports an error if you try. When the project is a subdirectory of a Git
+work tree, the paths in the patch start at the top of that work tree, so it applies from either place.
+
+| How the run stops | Delivery |
+|---|---|
+| `complete`, `incomplete` | Already written when the status shows |
+| `failed` | Written right after the status shows |
+| `cancelled` | Written by `flowcrew cancel` once it has closed the run's processes, including for a run that never started. When it cannot, its output says why; cancel again |
+| `parked`, or shown as `interrupted` | None yet: the run can go on. It is written when the run ends, which can also be by cancel or, for a run parked with `attempt_failed`, by land |
+| setup refused or never finished | None: there is no change to deliver |
+
+A run has one delivery ([which tree it holds](brief-contract.md#rounds-and-delivery)). An ended run cannot
+continue, so its delivery is final and its files never change. If an ended run shows no `deliveryPaths`, it was ended by an earlier version or
+writing failed; `flowcrew cancel <run-id>` writes it and says what is wrong if it cannot. For example, the project copy may hold files of another
+account that yours cannot read. Make them readable and run cancel again; until then land fails and deletes nothing.
+
+```text
+deliveries/<run-id>/
+  changes.patch   # selected Git-representable project changes against the setup base
+  manifest.json   # what each declared output is and where its copy lies
+  reviews.json    # what every answered review reported; absent when none answered
+  project/<path>  # relative declared outputs
+  external/<n>    # absolute declared outputs
+```
+
+In `manifest.json`, `outputs` lists each declared `path`, `archive` slot and retained artifact `ref`.
+An entry with `absent: true` had no bytes to archive: the run never produced that output, which does not stop the delivery.
+`unreadable`, present only when needed, lists the declared outputs that could not be copied, for example because a symlink took their place. The
+patch and the other outputs are delivered all the same, and the run ends `incomplete` with the reason, or keeps the status it was ended with.
+`reviews.json` is a list with one entry per answered review, in order: `round`, the round it followed, and `findings`, each
+`{reason, command, output}`; a finding with both `command` and `output` is a failure, any other a note. `acceptedUnmet` is an empty list, filled only in deliveries of earlier versions ([human acceptance](#human-acceptance)).
+
+The patch captures selected Git-representable changes in the run's project copy against
+setup's base, including changes outside declared outputs and when there are no relative
+outputs. Files tracked at setup remain selected even when ignored; other files follow only the project's per-directory `.gitignore` rules, with every declared output selected even if ignored. Directory outputs contain selected children. Without Git metadata, setup's tracked set is the base minus those ignores. Host global excludes and `.git/info/exclude` do not apply. Declared outputs still define the required products and their existence checks;
+only those outputs have full copies, which keep content Git cannot represent, such as empty directories. Absolute outputs are already in place
+and are not in the patch. An unknown base produces an explicit comment instead of claiming an empty change.
+
+### Free the space
+
+```text
+flowcrew cancel <run-id>   # if the run has not ended
+flowcrew land <run-id>
+```
+
+`flowcrew land <run-id>` frees an ended run's space and leaves its delivery as it is. It deletes the project copy, the work root (which
+holds scratch), the runtime pin and the raw evidence (everything in `runs/<run-id>/` except `status.json`, the session-push records and
+the controller lock with its SQLite sidecars). It retains SQLite events, current rows and `status.json`; status shows the reclamation time.
+Keep any other file of the run you still need first. Land does not decide product acceptance.
+
+It prints `state` (`reclaimed`), `deliveryPaths` with the same absolute paths as status, `delivery` (the directory again, kept for existing readers),
+`verification` (the `delivery` object of status), `acceptedUnmet`, `outputs`, `executionBoundary`, `evidence` (always empty, because the raw evidence is
+gone; kept for existing readers) and `location`, an object that names the run's store and database, not a directory; a
+refusal prints `kind` and `detail` instead. A run that
 has not ended (`pending`, `running` or `parked`, including one shown as interrupted) is
-refused: run `flowcrew cancel <run-id>` first, then land it. Every ended run can retain its
-current declared outputs, including cancelled and failed work. No execution pin or safe
-checkpoint is needed. The receipt says **Reviewed accepted delivery** when its
-artifact identities match the accepted delivery, or **Unreviewed retained observation**
-otherwise. Capture records bytes; the accepted delivery record determines that label.
-Retention never accepts a delivery, resumes a cancelled run, restores frozen inputs or
-overwrites current work with a checkpoint. Output disposition checks remain publication
-obligations; an output the run never produced is recorded as absent (`absent: true` in
-`manifest.json`) and does not stop reclaim.
+refused: run `flowcrew cancel <run-id>` first, then land it. The exception is a run parked with `attempt_failed`: land ends it
+as `incomplete` and writes its delivery. The `outputs` receipt says **Accepted delivery** when its
+artifact identities match the delivery of a `complete` run, or **Retained observation, not an accepted delivery**
+otherwise.
+
+### Human acceptance
 
 When a human accepts an unmet criterion, stop the run with cancel before land. Guidance
 cannot change frozen criteria. Record that decision with a reason:
@@ -286,12 +341,16 @@ flowcrew land <run-id> --accept-unmet 'C3=Accept plateau at 0.842'
 ```
 
 Repeat `--accept-unmet` for more criteria. Land checks each id against the frozen brief
-and refuses unknown ids or criteria passed by the latest gate as invalid (exit 2), before
-preserving or deleting anything. It copies the latest gate's criterion status and evidence
-verbatim, or records status `not_assessed` and evidence `not assessed` if no gate judged it,
-alongside the human's reason and the recording time. The record belongs to the delivery;
-the run stays cancelled, failed or otherwise ended as before, with its gate verdict intact.
-It does not relabel the output receipt as reviewed.
+and refuses unknown ids as invalid (exit 2), before writing or deleting anything. It records status
+`not_assessed` and evidence `not assessed`, alongside the human's reason and the recording time. For a run
+of an earlier release whose review recorded a verdict, it copies that verdict's criterion status and evidence
+verbatim and refuses criteria it passed. The run stays cancelled, failed or otherwise ended as before.
+
+The decision comes after the delivery is final, so it is kept in the run record, not in `manifest.json`. `flowcrew status <run-id>` and
+every later `flowcrew land <run-id>` show it as `acceptedUnmet`, also after the space is freed. It is recorded once, on
+the first land; a later land with `--accept-unmet` is refused. Acceptance recorded by an earlier version stays in that delivery's `manifest.json`.
+
+### Closure before writing and freeing
 
 Land requires invocation owners retired under their recorded closure
 guarantee and settled claim obligations. Cgroup closure proves recursive descendant
@@ -313,60 +372,16 @@ An external capture failure keeps that extent held and opens `claim-unreleased` 
 with the capture error. It never blocks retention of the other declared bytes. Ordinary
 refusals, including a live prior claim, answer the caller without opening an obligation.
 
-To reclaim an ended run, use:
-
-```text
-flowcrew cancel <run-id>   # if the run has not ended
-flowcrew land <run-id>
-```
-
-Preservation failure deletes nothing. On success land materializes
-outputs under `store/deliveries/<run-id>/` and deletes the project copy, the work root (which
-holds scratch), the runtime pin and the raw evidence (everything in `runs/<run-id>/` except
-`status.json` and the controller lock with its SQLite sidecars). It retains SQLite events,
-current rows and `status.json`; status shows reclamation time and delivery location.
-Every admitted-run delivery uses one layout, with `manifest.json` and `changes.patch`
-always present; a never-admitted preparation has no workload outputs:
-
-```text
-deliveries/<run-id>/
-  project/<path>   # relative declared outputs
-  external/<n>    # absolute declared outputs
-  manifest.json   # outputs and acceptedUnmet (human acceptance records)
-  changes.patch   # Selected Git-representable project changes against the setup base
-```
-
-In `manifest.json`, `outputs` lists each declared `path`, `archive` slot and retained artifact `ref`.
-An entry with `absent: true` had no bytes to archive. Land preserves that fact for both project and absolute outputs.
-`acceptedUnmet` records the criterion, status, evidence, reason and time of each human acceptance.
-The complete manifest is published with the archive before reclaim. Once a delivery
-exists, land with acceptance records refuses without editing it. Repeat land without
-records to finish interrupted cleanup; this needs only the journal's delivery fact, even
-if the delivery directory was moved or removed. Read stored acceptance in the manifest.
-This keeps the delivery immutable, including after reclaim, without a separate amendment store.
-
-Land leaves absolute outputs in place; it never restores an absolute path from the archive.
-From the original source project, apply the patch with
-`git apply <delivery-dir>/changes.patch`, where `<delivery-dir>` is the reported delivery
-location. This reproduces only git-representable changes. The full output archive keeps
-content Git cannot represent, such as empty directories; restore that content from the
-archive as needed. The patch captures selected Git-representable changes in the run's project copy against
-setup's base, including changes outside declared outputs and when there are no relative
-outputs. Files tracked at setup remain selected even when ignored; other files follow only the project's per-directory `.gitignore` rules, with every declared output selected even if ignored. Directory outputs contain selected children. Without Git metadata, setup's tracked set is the base minus those ignores. Host global excludes and `.git/info/exclude` do not apply. Declared outputs still define the required products and their existence checks;
-only those outputs have full archives. An unknown base produces an explicit comment
-instead of claiming an empty change. Older deliveries remain readable with their original
-patch scope.
-Land does not apply the patch or merge into the source project.
-Resume refuses reclaimed work. Archives are built privately and published without
-replacing a delivery directory. `run_reclaimed` is durable before raw bytes are removed.
-After an interrupted reclaim, repeating `land` authenticates the archive or
-finishes the remaining deletions, including when workspace, runtime or scratch directories
-are already gone. Deletion skips absent targets and creates no missing directories,
+Deliveries are built privately and published without replacing an existing directory. If writing is interrupted, the next
+attempt compares the directory with what it would write: the same bytes are accepted, different ones are refused and left alone. A run that resumes after such an interruption discards the
+unrecorded directory, which no status ever showed. Resume refuses reclaimed work.
+After an interrupted land, repeat it: it finishes the remaining deletions, including when workspace, runtime or scratch directories
+are already gone and even if you have moved the delivery. Deletion skips absent targets and creates no missing directories,
 including outside the store. The reclaim fact retires ownerless reservations matching
 the run's recorded admission and writer epochs in its own transaction; land then
 retires its held claims by their exact epochs. A later claimant keeps its row, and a later run can claim
-the reclaimed project and external paths. An existing different delivery refuses without being
-overwritten.
+the reclaimed project and external paths.
+
 An external output extent belongs to execution only while that run can still act on it.
 Terminal runs release these extents after confirmed execution closure and an authenticated
 snapshot of the external bytes during closure reconciliation, independently of land or reclaim.
@@ -379,15 +394,14 @@ cursor and exact resource epochs in its transaction; a changed cursor retires no
 and opens attention. Output quiescence for snapshots and publication only probes owners
 and can hold while the unit is active. There is no TTL. Replacing a dead operation owner deactivates its writer epoch in
 the same claim transaction. Private workspace and record extents stay protected for later maintenance.
-Once released, land uses the old run's retained refs, even if another run has overwritten
-the external directory. Reclaim does not delete that directory or the new run's bytes.
+Reclaim does not delete an external output directory or a new run's bytes in it.
 Old stores use the same closure reconciliation and snapshots; no old pin is executed.
 
 Explicit status regenerates its stdout view from committed journal facts and applies a
 read-only controller observation; it never rewrites `status.json` or repairs measurements.
 The ending/control writer publishes `status.json`; the dashboard reads that publication.
 
-No automatic or age-based deletion runs. Land preserves declared outputs, not a full raw
+No automatic or age-based deletion runs. A delivery is not a full raw
 run archive, source merge, push or conversation-ledger closure.
 
 ### Held space of ended runs
@@ -398,7 +412,7 @@ with the run record, project, work and pin paths in `retainedPaths`. Ending, can
 never walk these directories to measure bytes. Historical `held_measured` events and recorded
 `heldBytes` remain readable and displayed until cleanup completes. Unmeasured space is never
 shown as zero. Land keeps the same reclaim extents; its controller lock identity survives cleanup.
-The dashboard shows it ([monitor](#inspect-guide-and-stop)). Land the runs you have reviewed to free the space;
+The dashboard shows it ([monitor](#inspect-guide-and-stop)). Land a run its launching session has not landed once you have reviewed it;
 nothing is deleted automatically.
 
 ## Storage ownership

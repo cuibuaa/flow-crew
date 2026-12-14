@@ -1,5 +1,5 @@
 import { readdirSync } from 'node:fs';
-import { dirname, join, resolve } from 'node:path';
+import { basename, dirname, join, resolve } from 'node:path';
 import type { Launch } from '../contract/runtime.js';
 type RetainedPaths = { project: string; runtime: Pick<Launch['runtime'], 'path'> };
 
@@ -10,6 +10,9 @@ export function reclaimTargets(storeRoot: string, run: string, launch?: Retained
   return { project: launch ? resolve(launch.project) : join(work, 'project'),
     pin: launch ? dirname(join(resolve(storeRoot), launch.runtime.path)) : join(resolve(storeRoot), 'pins', run), work };
 }
+
+/** The one address of a run's delivery, outside everything reclaim frees. */
+export const deliveryDirectory = (record: string) => join(dirname(dirname(record)), 'deliveries', basename(record));
 
 /** Controller exclusion must survive reclaim: unlinking its identity can bypass a held inode lock. */
 export function rawEvidence(record: string): string[] {

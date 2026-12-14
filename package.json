@@ -40,6 +40,8 @@
   "license": "MIT",
   "type": "module",
   "files": [
+    ".claude-plugin",
+    "hooks",
     "dist-monitor",
     "config",
     "skills",
@@ -51,6 +53,7 @@
     "dist-rewrite",
     "integrations/claude/flowcrew-session.mjs",
     "rewrite-src/contract/status.mjs",
+    "rewrite-src/contract/progress.mjs",
     "rewrite-src/host/identity.mjs",
     "rewrite-src/host/session-push.mjs",
     "rewrite-src/contract/lifecycle.mjs",

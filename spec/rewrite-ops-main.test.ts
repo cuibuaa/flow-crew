@@ -8,7 +8,7 @@ import { createClaudeAdapter } from '../dist-rewrite/exec/claude.js';
 import { createCodexAdapter } from '../dist-rewrite/exec/codex.js';
 import { runDeclaredCommand } from '../dist-rewrite/exec/command.js';
 import { land } from '../dist-rewrite/ops/land.js';
-import { execute as main, main as humanMain, preparationFailure, exitOf, decodePinnedResult, type MainContext } from '../dist-rewrite/ops/main.js';
+import { execute as main, main as humanMain, HELP, preparationFailure, exitOf, decodePinnedResult, type MainContext } from '../dist-rewrite/ops/main.js';
 import { admitRun,operateRun,runUnitEntry } from '../dist-rewrite/ops/run.js';
 import { setup } from '../dist-rewrite/ops/setup.js';
 import { publishRunStatus,refreshRunStatus } from '../dist-rewrite/ops/status.js';
@@ -22,7 +22,7 @@ vi.mock('../dist-rewrite/records/pin.js', () => ({ pinRuntime: vi.fn() }));
 vi.mock('../dist-rewrite/ops/run.js', async original => ({ ...await original<typeof import('../dist-rewrite/ops/run.js')>(),
  admitRun: vi.fn(), operateRun: vi.fn(), runUnitEntry: vi.fn() }));
 vi.mock('../dist-rewrite/ops/setup.js', async original => ({ ...await original<typeof import('../dist-rewrite/ops/setup.js')>(), setup: vi.fn() }));
-vi.mock('../dist-rewrite/ops/land.js', () => ({ land: vi.fn(), controlPreparation: vi.fn() }));
+vi.mock('../dist-rewrite/ops/land.js', async original => ({ ...await original<typeof import('../dist-rewrite/ops/land.js')>(), land: vi.fn(), controlPreparation: vi.fn() }));
 vi.mock('../dist-rewrite/ops/status.js', () => ({ publishRunStatus: vi.fn(), refreshRunStatus: vi.fn() }));
 vi.mock('../dist-rewrite/records/content.js', async () => ({ ...await vi.importActual('../dist-rewrite/records/content.js'),
  verifyRuntime: vi.fn() }));
@@ -47,7 +47,7 @@ function argv(kind: 'start' | 'cancel' | 'resume' | 'status' | 'guide') { if (ki
 const setupInput = (request: object = f.request) => encode({ ...request, plan: f.plan,
   bytes: Buffer.from(f.briefBytes).toString('base64') });
 /** Setup now admits the run, so a selected config must name the roles the fixed graph binds. */
-const graphRoles = () => ['plan', 'work', 'gate'].map(id => ({ ...f.configuration.roles[0], id }));
+const graphRoles = () => ['plan', 'work', 'review'].map(id => ({ ...f.configuration.roles[0], id }));
 describe('operation composition', () => {
 beforeEach(async () => {
   f = await fixture();
@@ -96,7 +96,7 @@ it('refuses unsupported decomposition at setup before creating a preparation or 
   await writeFile(join(f.root, 'brief.md'), Buffer.from(f.briefBytes).toString().replace('"allowBlocked":false', '"allowBlocked":false,"decompose":true'));
   const exit = await humanMain(['setup','brief.md','--project',f.source,'--config',join(f.configRoot,'runtime.json')], ctx);
   expect(exit).toBe(2);
-  expect(Buffer.concat(vi.mocked(ctx.stderr).mock.calls.map(([bytes]) => Buffer.from(bytes))).toString()).toContain('Unsupported brief workflow: only work, gate and repair are supported');
+  expect(Buffer.concat(vi.mocked(ctx.stderr).mock.calls.map(([bytes]) => Buffer.from(bytes))).toString()).toContain('Unsupported brief workflow: only the author and an optional review are supported');
   expect(createPreparation).not.toHaveBeenCalled();
   expect(pinRuntime).not.toHaveBeenCalled();
   expect(runUnitEntry).not.toHaveBeenCalled();
@@ -110,6 +110,30 @@ it('help has no config, store, journal, service or dispatch side effects', async
   expect(verifyRuntime).not.toHaveBeenCalled();
   expect(operateRun).not.toHaveBeenCalled();
   expect(readEvents).not.toHaveBeenCalled();
+});
+it('every listed command answers --help and -h with its own usage, whatever else is given, and does nothing', async () => {
+  const listed = [...HELP.matchAll(/^ {2}([a-z]+)/gm)].map(match => match[1]);
+  expect(listed).toEqual(['setup', 'start', 'monitor', 'status', 'guide', 'cancel', 'resume', 'land']);
+  for (const command of listed) for (const rest of [['--help'], ['-h'], [f.location.run, '--unknown', '-h'], ['--help', f.location.run, 'text']]) {
+    vi.mocked(ctx.stdout).mockClear();
+    expect(await humanMain([command, ...rest], ctx)).toBe(0);
+    expect(Buffer.from(vi.mocked(ctx.stdout).mock.calls[0][0]).toString()).toMatch(new RegExp(`^Usage: flowcrew ${command}\\b`));
+  }
+  for (const effect of [openJournal, listRuns, createPreparation, readPreparation, operateRun, land, verifyRuntime, refreshRunStatus]) expect(effect).not.toHaveBeenCalled();
+  expect(ctx.stderr).not.toHaveBeenCalled();
+  // After `--` the same text is an operand.
+  expect(await humanMain(['status', '--', '--help'], ctx)).toBe(2);
+});
+it('--version prints the package version', async () => {
+  expect(await humanMain(['--version'], ctx)).toBe(0);
+  expect(Buffer.from(vi.mocked(ctx.stdout).mock.calls[0][0]).toString())
+    .toBe(JSON.parse(await readFile(resolve(import.meta.dirname, '../package.json'), 'utf8')).version + '\n');
+});
+it('--brief of a run still being prepared says so from the recorded state, without looking for the bytes', async () => {
+  vi.mocked(readPreparation).mockReturnValue(ok({ admitted: false, status: 'preparing', preparation: { brief: f.brief } } as never));
+  expect(await humanMain(['status', f.location.run, '--brief'], ctx)).toBe(1);
+  expect(stderrText()).toContain(`Run ${f.location.run} is still being prepared`);
+  expect(readEvidence).not.toHaveBeenCalled();
 });
 it.each(['unknown'])('refuses removed/unknown command %s', async (command) => {
   expect(await main([command], ctx)).toBe(2);
@@ -187,7 +211,8 @@ it('workflow closures pass the owner-bound recorder, exact adapter environment, 
   const scope = { journal: f.journal, layout: { location: f.location, project: f.target, protectedRoots: [], sharedCaches: [] },
    brief: f.brief, inputBaseline: [], outputBaseline: [], projectClaim: f.claim };
   const ports = services.workflowPorts(scope, f.writer, process, ctx.abort);
-  const request = { role: f.configuration.roles[0] } as never;
+  const request = { role: f.configuration.roles[0], invocation:{charge:'work',
+    address:{kind:'stage',run:f.location.run,stage:'work',attempt:'Author',invocation:1}} } as never;
   await ports.attempt(request);
   expect(createCodexAdapter).toHaveBeenCalledWith({ journal: f.journal, process, privateEnvironment: ctx.environment });
   expect(runAttempt).toHaveBeenCalledWith(request, expect.objectContaining({ scope, process, configRoot: f.configRoot, abort: ctx.abort }));
@@ -342,9 +367,26 @@ it('setup records the options that shape the run; start takes none and reads no 
       expect(vi.mocked(pinRuntime).mock.calls[0][3]).toMatchObject({ roles: backends.map(backend => ({ backend })) });
       expect(call.mock.calls[0][0].args[0]).toMatchObject({ command: 'setup', options: { requester: 's' } });
     }
-    for (const option of [['--config', config], ['--project', f.source], ['--backend', 'codex'], ['--requester', 's']])
+    for (const option of [['--config', config], ['--project', f.source], ['--backend', 'codex'], ['--template', 'research'], ['--requester', 's']])
       expect(await humanMain(['start', 'run_a', ...option], context)).toBe(2);
   } finally { call.mockRestore(); }
+});
+it.each([
+  ['absent', 'Unknown template "absent"'],
+  ['engineering', 'Template engineering needs review.md'],
+  ['engineering', 'rename gate.md to review.md', 'gate.md'],
+])('refuses template %s before creating a preparation: %s', async (name, diagnostic, old?: string) => {
+  const config = join(f.configRoot, 'runtime.json');
+  await writeFile(config, JSON.stringify({ roles: graphRoles() }));
+  const userTemplate = join(f.root, 'xdg', 'flowcrew', 'templates', 'engineering');
+  await mkdir(userTemplate, { recursive: true });
+  await writeFile(join(userTemplate, 'work.md'), '');
+  if (old) await writeFile(join(userTemplate, old), '');
+  const context = { ...ctx, environment: { XDG_CONFIG_HOME: join(f.root, 'xdg') } };
+  expect(await humanMain(['setup', 'brief.md', '--project', f.source, '--config', config, '--template', name], context)).toBe(2);
+  expect(JSON.parse(stderrText()).detail).toContain(diagnostic);
+  expect(createPreparation).not.toHaveBeenCalled();
+  expect(pinRuntime).not.toHaveBeenCalled();
 });
 it.each([
   ['missing operand file', (root: string) => ['setup', join(root, 'missing.md')]],
@@ -430,7 +472,7 @@ it.each(['', '   '])('land delegates blank reason %j to the operation validator'
   expect(land).toHaveBeenCalledWith(f.location, expect.any(Function), expect.any(Object), [{ criterionId: 'C3', reason }]);
 });
 
-it.each(['Unknown frozen criterion: C9', 'Latest gate passed criterion: C3'])('land preserves invalid acceptance exit 2: %s', async detail => {
+it.each(['Unknown frozen criterion: C9', 'The latest recorded review passed criterion: C3'])('land preserves invalid acceptance exit 2: %s', async detail => {
   vi.mocked(readProjection).mockResolvedValue(ok(f.projection));
   vi.mocked(land).mockResolvedValue({ ok: false, kind: 'invalid', detail });
   expect(await humanMain(['land', f.location.run, '--accept-unmet', 'C3=Human decision'], ctx)).toBe(2);

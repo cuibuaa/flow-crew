@@ -150,9 +150,10 @@ async function measure(launched: Promise<Result<ProcessReceipt>>, context: Comma
   if (!spawned.ok && (spawned.kind === 'unknown' || spawned.kind === 'conflict')) return spawned;
   const process = spawned.ok ? spawned.value : undefined;
   let execution: CommandExecution;
-  if (!process || process.state === 'not_started') execution = { state: 'not_started', reason: 'preparation_failed' };
+  if (!process) execution = { state: 'not_started', reason: 'preparation_failed' };
   else if (process.state === 'closure_unknown') execution = { state: 'unfinished', reason: 'closure_unknown' };
   else if (process.terminationCause) execution = { state: 'unfinished', reason: process.terminationCause };
+  else if (process.state === 'not_started') execution = { state: 'not_started', reason: 'preparation_failed' };
   else if (process.signal !== null) execution = { state: 'unfinished', reason: 'signalled', signal: process.signal };
   else if (process.exit !== null && process.signal === null) execution = { state: 'complete', exit: process.exit };
   else execution = { state: 'unfinished', reason: 'closure_unknown' };

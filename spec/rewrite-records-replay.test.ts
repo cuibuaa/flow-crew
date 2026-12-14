@@ -57,7 +57,7 @@ it.each(['undefined-stage', 'missing-checkpoint', 'duplicate-plan', 'invalid-con
     'missing-checkpoint': { type: 'checkpoint_materialized', checkpoint: 'absent' },
     'duplicate-plan': { type: 'plan_committed', plan: before.plan },
     'invalid-conclusion': { type: 'lifecycle', conclusion: { status: 'complete', reason: 'cancelled', detail: '' } },
-    'missing-attempt': { type: 'gate_transition', stage: 'gate', attempt: 'absent', outcome: 'accepted', next: null, evidence: [] },
+    'missing-attempt': { type: 'gate_transition', stage: 'review', attempt: 'absent', outcome: 'accepted', next: null, evidence: [] },
     'missing-reservation': { type: 'command_reserved', reservation: { identity: 'Check', key: { tree: 'a'.repeat(64),
      declaration: 'a'.repeat(64), context: 'a'.repeat(64), inputHashes: [] }, state: 'reserved', invocation: { charge: 'command', address: {
      kind: 'final', run: 'Run' } } } }

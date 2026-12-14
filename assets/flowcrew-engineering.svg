@@ -1,4 +1,4 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 600 380" role="img" aria-label="Engineering: a moving map. From Your brief the crew's coral track goes around a storm, circles once after review says try again, and is now on final approach to the runway, where a board of three ticked checks reads Done. No route is drawn ahead.">
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 600 380" role="img" aria-label="Engineering: a moving map. From Your brief the crew's coral track goes around a storm, circles once after a check says try again, and is now on final approach to the runway, where a board of three ticked checks reads Done. No route is drawn ahead.">
   <defs><linearGradient id="me-fus" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#F6B19B"/><stop offset=".45" stop-color="#E78368"/><stop offset="1" stop-color="#C9644F"/></linearGradient>
     <filter id="me-soft" x="-40%" y="-40%" width="180%" height="180%"><feGaussianBlur stdDeviation="4"/></filter>
     <filter id="me-glow" x="-30%" y="-30%" width="160%" height="160%"><feGaussianBlur stdDeviation="5"/></filter>

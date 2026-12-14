@@ -18,7 +18,10 @@ vi.mock('../dist-rewrite/records/state.js', async original => ({
   readRunAuthority:()=>({ok:true,value:{}}),
 }));
 vi.mock('../dist-rewrite/ops/status.js',()=>({publishRunStatus:async()=>({ok:true,value:{}})}));
-vi.mock('../dist-rewrite/ops/reconcile.js',()=>({reconcileRun:async()=>({ok:true,value:{}}),attendRun:async()=>({ok:true,value:null})}));
+vi.mock('../dist-rewrite/ops/reconcile.js',async original=>({
+  ...await original<typeof import('../dist-rewrite/ops/reconcile.js')>(),
+  reconcileRun:async()=>({ok:true,value:{}}),attendRun:async()=>({ok:true,value:null}),
+}));
 vi.mock('../dist-rewrite/records/content.js', async original => ({
   ...await original<typeof import('../dist-rewrite/records/content.js')>(),
   verifyRuntime:async(_root,ref)=>({ok:true,value:ref}),
@@ -31,10 +34,11 @@ vi.mock('../dist-rewrite/records/content.js', async original => ({
 vi.mock('../dist-rewrite/core/settlement.js',()=>({settle:vi.fn(async p=>({ok:true,value:{projection:{...p,received:[]}}}))}));
 vi.mock('../dist-rewrite/core/loop.js',()=>({runWorkflow:vi.fn(async()=>({ok:true,value:{status:'complete',reason:'completed',detail:'Workflow owns settlement'}}))}));
 it.each([
-  ['received author bytes',true,null,['Latest']],
-  ['ordinary recovery base',false,null,['Latest']],
-  ['restore intent outranks received bytes',true,'Intent',['Intent']],
-] as const)('recovery entry preserves %s', async (_name,pending,restoring,restored) => {
+  ['received author bytes',true,null,undefined,['Latest']],
+  ['ordinary recovery base',false,null,undefined,['Latest']],
+  ['restore intent outranks received bytes',true,'Intent',undefined,['Intent']],
+  ['accepted tree after a later stop',false,null,{checkpoint:'Intent',cursor:5},['Intent']],
+] as const)('recovery entry preserves %s', async (_name,pending,restoring,materialized,restored) => {
   vi.clearAllMocks();
   const p=coreProjection();
   const raw:AttemptReceipt={address:{run:p.run,stage:'work',attempt:'Prior',invocation:1},ending:'delivered',closure:'dead',
@@ -44,7 +48,7 @@ it.each([
   p.launch.project='/synthetic/project';
   p.launch.runtime={path:'runtime/.pin',sha256:p.brief.digest};
   p.launch.unit={...p.launch.unit,runtime:p.launch.runtime};
-  facts.projection=p;
+  facts.projection={...p,materialized};
   const services={configuration:{roles:p.launch.roles},unitContext:{},process:()=>({}),configRoot:'/synthetic/store/runtime/config',
     privateEnvironment:{},workflowPorts:()=>({})} as unknown as RunServices;
   const result=await runUnitEntry({run:p.run,storeRoot:'/synthetic/store',database:'/synthetic/state.sqlite'},p.launch.unit,services,new AbortController().signal);

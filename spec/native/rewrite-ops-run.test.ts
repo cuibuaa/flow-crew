@@ -37,6 +37,10 @@ it('commits the real cancel fence before the manager stop and reuses one operati
 
 it('once-only guide binds the parked attempt and preserves exact evidence', async () => {
   const { ports } = workflowFixture(f), native = ports.attempt;
+  // The fixture author always writes the same bytes: with them already there, the session that could not run changes nothing.
+  const { writeFile } = await import('node:fs/promises');
+  const { join } = await import('node:path');
+  await writeFile(join(f.project, 'delivery'), 'work');
   ports.attempt = async (request) => ({ ok: true, value: { ...get(await native(request)), ending: 'quota', answer: undefined,
    answerRef: undefined } });
   await runWorkflow({ writer: f.execution, scope: f.scope, ports, abort: new AbortController().signal });
@@ -136,6 +140,7 @@ it.each(['cancel', 'status'] as const)('claim cleanup after %s durably publishes
   const original = state.release;
   let held;
   const spy = vi.spyOn(state, 'release').mockImplementation(async claim => {
+    if (claim.resource === f.project) return original(claim); // writing the delivery holds the project only meanwhile
     held = claim;
     return { ok: false, kind: 'unknown', detail: 'Claim cleanup closure was not confirmed',
       closure: { state: 'not_confirmed_closed', owner: claim.owner, observation: 'unknown', members: [] } };
@@ -222,7 +227,6 @@ it.each(['composition','resume-composition','throw','result','closure'] as const
     expect(published).toMatchObject({status:'parked',attention:{detail:fault === 'closure' ? diagnostic : endingDetail}});
     expect(published.attention?.cause).toBe(fault==='resume-composition' ? 'resume_refused' : undefined);
     expect((await f.projection()).conclusion?.cause).toBe(published.attention?.cause);
-    if(fault==='resume-composition')expect(published.backstop).toMatchObject({gateSuffix:0,failureSuffix:0,condition:null});
   } finally {release.mockRestore();}
 });
 
@@ -352,8 +356,8 @@ it.each(['unknown','dead','unchanged'] as const)('pending received input recover
       expect(result).toMatchObject({ok:true,value:{status:'complete'}});
       expect(after.attempts[0]).toEqual(raw);expect(after.received[0]).toEqual(raw);
       expect(after.checkpoints.some(cp=>cp.address.attempt==='Interrupted')).toBe(false);
-      expect(after.stageStates.find(stage=>stage.stage==='work')?.completed).toBe(true);
-      expect(seen.map(request=>request.stage.id)).toEqual(['work','gate']);
+      expect(after.stageStates.find(stage=>stage.stage==='work')?.state).toBe('settled');
+      expect(seen.map(request=>request.stage.id)).toEqual(['work']);
     } else {
       const detail=mode==='dead'?'Quarantined checkpoint cannot execute':'Frozen input identity changed';
       expect(result).toMatchObject({ok:false,kind:'conflict',detail});

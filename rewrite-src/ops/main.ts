@@ -1,6 +1,6 @@
 import { outputAdmission } from '../exec/policy.js';
 import { recorderFactory, workflowPorts } from './ports.js';
-import { notify, ownIdentity, performOperation, pushes } from '../host/process.js';
+import { notify, ownIdentity, performOperation, pushes, recordChannel } from '../host/process.js';
 import { spawn } from 'node:child_process';
 import { homedir } from 'node:os';
 import { fileURLToPath } from 'node:url';
@@ -10,14 +10,15 @@ import { createHash } from 'node:crypto';
 import { parseBrief, executionBoundary } from '../contract/brief.js';
 import { identifyEvidence, initializeEvidence } from '../records/evidence.js';
 import { pinRuntime } from '../records/pin.js';
-import { preparationPaths } from './setup.js';
+import { preparationPaths, resolveTemplate } from './setup.js';
 import { initialPlan } from '../core/admission.js';
 import type { AdmittedPlan } from '../contract/plan.js';
 import { putEvidence, readIntent } from '../records/state.js';
 import { createPreparation, readPreparation, endPreparation, listRuns } from '../records/state.js';
 import type { Creation } from '../records/state.js';
 import * as fs from 'node:fs/promises';
-import { join, resolve, dirname } from 'node:path';
+import { readFileSync } from 'node:fs';
+import { basename, join, resolve, dirname } from 'node:path';
 import { idSchema, parseValue, type Ref, type Result } from '../contract/brief.js';
 import { readEvidence } from '../records/evidence.js';
 import { openJournal, readHostState } from '../records/state.js';
@@ -27,7 +28,7 @@ import { sessionRequesters } from '../contract/status.mjs';
 import type { RunContext } from '../host/process.js';
 import { admitRun, operateRun, runUnitEntry, underControl, type RunServices } from './run.js';
 import { setup } from './setup.js';
-import { land, controlPreparation } from './land.js';
+import { land, controlPreparation, stillPreparing } from './land.js';
 import { refreshRunStatus } from './status.js';
 import { parseControlIntent, parseLaunch, parseRuntime, parseSetupRequest, parseRunRef, type RunLocation, type ControlIntent, type RuntimeConfig }
   from '../contract/runtime.js';
@@ -46,21 +47,32 @@ export interface MainContext {
   stderr(bytes: Uint8Array): Promise<void>;
 }
 
+type Options = Record<string, { type: 'string' | 'boolean'; multiple?: boolean }>;
+/** Every public command: its usage text, its options and how many operands it takes. */
+const commands: Record<string, { readonly usage: string; readonly options: Options; readonly operands: readonly number[] }> = {
+  // Setup records every option that shapes the run; start takes none.
+  setup: { operands: [1], options: { project: { type: 'string' }, backend: { type: 'string' }, config: { type: 'string' }, template: { type: 'string' },
+    requester: { type: 'string' } }, usage: `setup <brief> [--project <dir>] [--backend codex|claude] [--config <file>] [--template <name>] [--requester <session>]
+                                            Record the brief and options as a prepared run; prints its run id` },
+  start: { operands: [1], options: {}, usage: `start <run-id>                             Launch exactly what setup recorded` },
+  monitor: { operands: [0], options: { port: { type: 'string' }, host: { type: 'string' }, 'store-root': { type: 'string', multiple: true } },
+    usage: `monitor [--port N] [--host H] [--store-root DIR ...]
+                                            Serve the read-only dashboard (127.0.0.1:8795), or print the URL of
+                                            the one already serving these stores` },
+  status: { operands: [0, 1], options: { brief: { type: 'boolean' } },
+    usage: `status [<run-id> [--brief]]                Read one run (--brief prints its stored brief) or list; never rewrite status.json` },
+  guide: { operands: [2], options: {}, usage: `guide <run-id> <text>                       Queue author guidance; never interrupt` },
+  cancel: { operands: [1], options: {}, usage: `cancel <run-id>                            Record cancellation, then wait for exit and reconcile; repeat safely` },
+  resume: { operands: [1], options: {}, usage: `resume <run-id>                            Continue using the original runtime pin` },
+  land: { operands: [1], options: { 'accept-unmet': { type: 'string', multiple: true } }, usage: `land <run-id> [--accept-unmet C3=reason ...]
+                                            Free an ended run's space, keeping its delivery; record human acceptance of unmet criteria` }
+};
 export const HELP = `Usage: flowcrew <command>
 
-  setup <brief> [--project <dir>] [--backend codex|claude] [--config <file>] [--requester <session>]
-                                            Record the brief and options as a prepared run; prints its run id
-  start <run-id>                             Launch exactly what setup recorded
-  monitor [--port N] [--host H] [--store-root DIR ...]
-                                            Watch the read-only dashboard (127.0.0.1:8795)
-  status [<run-id> [--brief]]                Read one run (--brief prints its stored brief) or list; never rewrite status.json
-  guide <run-id> <text>                       Queue author guidance; never interrupt
-  cancel <run-id>                            Record cancellation, then wait for exit and reconcile; repeat safely
-  resume <run-id>                            Continue using the original runtime pin
-  land <run-id> [--accept-unmet C3=reason ...]
-                                            Record human acceptance of unmet criteria, preserve outputs, selected project changes and manifest.json, then reclaim
-  --help                                    Show this help
+${Object.values(commands).map(command => `  ${command.usage}\n`).join('')}  --version                                 Print the installed version
+  --help, -h                                Show this help; after a command, show that command's usage
 
+A run writes its delivery when it ends; flowcrew status prints where it is (deliveryPaths).
 Project defaults to the current directory. --backend replaces every role's backend; without it each role uses its configured backend.
 Storage defaults to $XDG_STATE_HOME/flowcrew (or $HOME/.local/state/flowcrew).
 FC_HOME overrides the database directory; FLOWCREW_STORE_ROOT overrides its store directory.
@@ -68,45 +80,43 @@ FLOWCREW_RUNTIME_ROOT overrides the installed package used for new runs.
 Setup prepares and admits a run but starts nothing; start reads no brief file or option. Unmeasured ended runs report heldSpacePending and retainedPaths; no byte measurement is scheduled.
 `;
 
+/** What --help, -h and --version print, for every command. Decided before anything else, so asking never executes the command.
+ * As for any option, what follows `--` is an operand. */
+export function information(argv: readonly string[]): string | undefined {
+  const options = argv.includes('--') ? argv.slice(0, argv.indexOf('--')) : argv;
+  if (!argv.length || options.includes('--help') || options.includes('-h'))
+    return Object.hasOwn(commands, argv[0] ?? '') ? `Usage: flowcrew ${commands[argv[0]].usage}\n` : HELP;
+  if (argv.length === 1 && argv[0] === '--version')
+    return JSON.parse(readFileSync(new URL('../../package.json', import.meta.url), 'utf8')).version + '\n';
+}
+
 /** The public shell interface owns generated addresses and translates to the existing operation primitive. */
 export async function main(argv: readonly string[], context: MainContext): Promise<0 | 1 | 2 | 3> {
+  const text = information(argv);
+  if (text !== undefined) { await context.stdout(Buffer.from(text)); return 0; }
   if (argv[0] === 'unit-entry') return execute(argv, context); // Only host supervisor consumes this internal protocol.
   const json = (value: unknown) => Buffer.from(JSON.stringify(value));
   let preparationJournal: import('../contract/runtime.js').Journal | undefined;
-  let creation: Creation | undefined = argv[0] === 'setup' ? { state: 'not_attempted' } : undefined;
+  let creation: Creation | undefined = argv[0] === 'setup' ? { state: 'not_attempted' } : undefined, boundTo: string | undefined;
   try {
-    if (!argv.length || argv.length === 1 && ['--help', '-h'].includes(argv[0])) {
-      await context.stdout(Buffer.from(HELP)); return 0;
-    }
     const command = argv[0];
     if (command === 'session-push') return sessionPush(argv.slice(1), context);
-    // Setup records every option that shapes the run; start takes none.
-    const grammar: Record<string, Record<string, { type: 'string' | 'boolean'; multiple?: boolean }>> = {
-      setup: { project: { type: 'string' }, backend: { type: 'string' }, config: { type: 'string' }, requester: { type: 'string' } }, start: {},
-      monitor: { port: { type: 'string' }, host: { type: 'string' }, 'store-root': { type: 'string', multiple: true } },
-      status: { brief: { type: 'boolean' } }, guide: {}, cancel: {}, resume: {},
-      land: { 'accept-unmet': { type: 'string', multiple: true } }
-    };
-    if (!Object.hasOwn(grammar, command)) throw new InputError('Unknown command; use flowcrew --help');
-    const { values, positionals } = decodeOptions(argv.slice(1), grammar[command], true);
-    const count = command === 'monitor' ? [0] : command === 'status' ? [0, 1] : command === 'guide' ? [2] : [1];
-    if (!count.includes(positionals.length)) throw new InputError('Wrong arguments; use flowcrew --help');
+    if (!Object.hasOwn(commands, command)) throw new InputError('Unknown command; use flowcrew --help');
+    const { values, positionals } = decodeOptions(argv.slice(1), commands[command].options, true);
+    if (!commands[command].operands.includes(positionals.length)) throw new InputError('Wrong arguments; use flowcrew --help');
     let storeRoot = resolve(context.cwd, context.storeRoot), home = resolve(context.cwd, context.home);
     if (command === 'monitor') {
-      const port = String(values.port ?? '8795');
-      const { startMonitor, validMonitorPort } = await import(new URL('../../dist-monitor/rewrite-monitor/server.js', import.meta.url).href);
-      if (!/^[0-9]+$/.test(port) || !validMonitorPort(Number(port))) throw new InputError('Port must be 0..65535');
-      const server: import('node:http').Server = await startMonitor({
+      const port = values.port === undefined ? undefined : String(values.port);
+      const { openMonitor, validMonitorPort } = await import(new URL('../../dist-monitor/rewrite-monitor/server.js', import.meta.url).href);
+      if (port !== undefined && (!/^[0-9]+$/.test(port) || !validMonitorPort(Number(port)))) throw new InputError('Port must be 0..65535');
+      const { url, server }: { url: string; server?: import('node:http').Server } = await openMonitor({
         storeRoots: values['store-root'] as string[] | undefined ?? [storeRoot],
-        host: String(values.host ?? '127.0.0.1'), port: Number(port) });
+        host: String(values.host ?? '127.0.0.1'), port: port === undefined ? undefined : Number(port) });
+      if (!server) { await context.stdout(Buffer.from(`FlowCrew monitor: ${url} (already running)\n`)); return 0; }
       const close = () => { server.close(); };
       context.abort.addEventListener('abort', close, { once: true });
       try {
-        const address = server.address();
-        if (address && typeof address !== 'string') {
-          const host = address.address.includes(':') ? `[${address.address}]` : address.address;
-          await context.stdout(Buffer.from(`FlowCrew monitor: http://${host}:${address.port}\n`));
-        }
+        await context.stdout(Buffer.from(`FlowCrew monitor: ${url}\n`));
         if (context.abort.aborted) close();
         else await new Promise<void>(done => server.once('close', done));
       } finally {
@@ -125,23 +135,24 @@ export async function main(argv: readonly string[], context: MainContext): Promi
       const declaration = get(parseBrief(bytes, advisory));
       const source = resolve(import.meta.dirname, '../..');
       // Order: --config, then the user's own file when it exists, then the installed default. A user file that exists is never skipped.
-      const userDirectory = context.environment.XDG_CONFIG_HOME || join(context.environment.HOME || homedir(), '.config');
-      const userFile = join(userDirectory, 'flowcrew', 'runtime.json');
+      const userConfig = join(context.environment.XDG_CONFIG_HOME || join(context.environment.HOME || homedir(), '.config'), 'flowcrew');
+      const userFile = join(userConfig, 'runtime.json');
       const userText = values.config ? undefined : await fs.readFile(userFile, 'utf8').catch(error => {
         if ((error as NodeJS.ErrnoException).code === 'ENOENT') return undefined;
         throw new InputError(`User default configuration ${userFile} is not readable: ${String(error)}`);
       });
       const configFile = values.config ? resolve(context.cwd, String(values.config)) : userText === undefined ? join(source, 'config', 'runtime.json') : userFile;
-      const configuration = userText === undefined ? get(parseRuntime(parseJSON(await operand(() => fs.readFile(configFile, 'utf8'))), advisory))
-        : (() => {
-          try { return get(parseRuntime(parseJSON(userText), advisory)); }
-          catch (error) { throw new InputError(`User default configuration ${userFile} is not valid: ${error instanceof FailureError ? error.failure.detail : String(error)}`); }
-        })();
+      const configText = userText ?? await operand(() => fs.readFile(configFile, 'utf8'));
+      const configuration = (() => {
+        try { return get(parseRuntime(parseJSON(configText), advisory)); }
+        catch (error) { throw new InputError(`${userText === undefined ? 'Configuration' : 'User default configuration'} ${configFile} is not valid: ${error instanceof FailureError ? error.failure.detail : String(error)}`); }
+      })();
       if (values.backend !== undefined && values.backend !== 'codex' && values.backend !== 'claude') throw new InputError('Backend must be codex or claude');
       const backend = values.backend;
-      const selected: RuntimeConfig = { ...configuration, roles: backend ? configuration.roles.map(role => ({ ...role, backend })) : configuration.roles };
+      const selected: RuntimeConfig = { roles: backend ? configuration.roles.map(role => ({ ...role, backend })) : configuration.roles };
       // Operand validity precedes the record; content admission still belongs to the completed copy.
       const plan = get(initialPlan(declaration, selected.roles));
+      const { template, prompts } = get(await resolveTemplate(String(values.template ?? 'engineering'), userConfig, join(source, 'config')));
       if (!(await operand(() => fs.stat(project))).isDirectory()) throw new InputError('Project is not a directory');
       for (const item of [...declaration.inputs, ...declaration.outputs.filter(output =>
         outputAdmission(output.existing) === 'present')]) await operand(() => fs.lstat(resolve(project, item.path)));
@@ -151,6 +162,7 @@ export async function main(argv: readonly string[], context: MainContext): Promi
       const requester = values.requester !== undefined ? String(values.requester) : sessions.length === 1 ? sessions[0] : undefined;
       if (values.requester === undefined && sessions.length > 1) advisory(`FlowCrew: not bound to a session (both CLAUDE_CODE_SESSION_ID and CODEX_SESSION_ID are set); `
         + `to be told when the run ends, set it up with --requester ${sessions[0]} (Claude Code) or --requester ${sessions[1]} (Codex)`);
+      boundTo = requester;
       const authority = randomUUID(), owner = await ownIdentity();
       const location = { storeRoot, database: join(home, 'state.sqlite'), run };
       const created = await createPreparation(location, {
@@ -160,7 +172,8 @@ export async function main(argv: readonly string[], context: MainContext): Promi
       creation = created.creation;
       preparationJournal = get(created);
       await initializeEvidence(preparationJournal);
-      const runtime = get(await pinRuntime(source, storeRoot, run, selected));
+      if (configuration.notify) recordChannel(preparationJournal.root, configuration.notify);
+      const runtime = get(await pinRuntime(source, storeRoot, run, selected, prompts));
       const unit = { run, runtime, authority }, pinnedRoot = dirname(join(storeRoot, runtime.path));
       // The pinned entry receives values, never operator syntax. It owns its recorded outcome.
       preparationJournal = undefined;
@@ -168,11 +181,11 @@ export async function main(argv: readonly string[], context: MainContext): Promi
         run, unit: JSON.stringify(unit),
         ...(requester === undefined ? {} : { requester })
       } }, { ...context, storeRoot, home, runtimeRoot: pinnedRoot,
-        stdin: json({ project, target, brief, runtime, plan, bytes: bytes.toString('base64') }),
+        stdin: json({ project, target, brief, runtime, template, plan, bytes: bytes.toString('base64') }),
         stdout: async () => undefined }));
       const projection = get(await readProjection(get(created))), prepared = projection.launch.setup;
       await context.stdout(json({ run, brief: briefPath, config: configFile, project: prepared.project, briefDigest: projection.brief.digest, executionBoundary, interpretation: prepared.interpretation ?? [],
-        commands: projection.brief.declaration.commands.map(item => item.id),
+        template: prepared.template, commands: projection.brief.declaration.commands.map(item => item.id),
         detail: `Run prepared and admitted; nothing has started. Launch it with: flowcrew start ${run}` }));
       return 0;
     }
@@ -199,11 +212,12 @@ export async function main(argv: readonly string[], context: MainContext): Promi
     if (preparation && !preparation.admitted) {
       if (command === 'status') {
         if (preparation.reclaimed) get({ ok: false, kind: 'conflict', detail: 'The brief bytes were removed by land with the run' });
+        if (preparation.status === 'preparing') get({ ok: false, kind: 'conflict', detail: stillPreparing(run) });
         await context.stdout(get(await readEvidence(journal, preparation.preparation.brief.bytes))); return 0;
       }
       if (acceptUnmet?.length) throw new InputError('Acceptance records require an admitted run');
-      const result = await controlPreparation({ database: journal.database, storeRoot, run }, command);
-      return reportResult(result, context);
+      return launchSender(await reportResult(await controlPreparation({ database: journal.database, storeRoot, run }, command), context),
+        journal.root, preparation.preparation.requester, home, context);
     }
     const projection = get(await readProjection(journal)), unit = projection.launch.unit;
     if (command === 'status') {
@@ -211,8 +225,8 @@ export async function main(argv: readonly string[], context: MainContext): Promi
       await context.stdout(get(await readEvidence(journal, projection.brief.bytes))); return 0;
     }
     if (projection.reclaimed && command !== 'cancel' && command !== 'land')
-      get({ ok: false, kind: 'conflict', detail: 'Evidence was reclaimed at ' + projection.reclaimed.at + '; resume is unavailable. Deliveries: ' + projection.reclaimed.delivery });
-    if (command === 'land') return execute({ command, options: { run,
+      get({ ok: false, kind: 'conflict', detail: 'Evidence was reclaimed at ' + projection.reclaimed.at + '; resume is unavailable. Delivery: ' + projection.reclaimed.delivery });
+    if (command === 'land') return await execute({ command, options: { run,
       ...(acceptUnmet ? { 'accept-unmet': JSON.stringify(acceptUnmet) } : {}) } }, context);
     const entry = command === 'cancel' ? execute : async (args: readonly string[], ctx: MainContext) => {
       const result = await enterPinned(unit.runtime, args, ctx);
@@ -226,18 +240,25 @@ export async function main(argv: readonly string[], context: MainContext): Promi
       { ...context, runtimeRoot: dirname(join(storeRoot, unit.runtime.path)), stdin: Buffer.from(positionals[1] ?? ''),
         stdout: command !== 'start' ? context.stdout : async result => context.stdout(json({ run, briefDigest: projection.brief.digest, executionBoundary,
           operation: JSON.parse(Buffer.from(result).toString()) })) });
-    // The sender takes this command's own environment, which is the bound session's PATH and CODEX_HOME; a start or resume elsewhere is shown as unconfirmed.
-    if (code === 0 && (command === 'start' || command === 'resume') && pushes(projection.launch.requester))
-      spawn(process.execPath, [fileURLToPath(new URL('../cli.js', import.meta.url)), 'session-push', 'notify', run],
-        { env: { ...context.environment, FLOWCREW_STORE_ROOT: storeRoot, FC_HOME: home }, detached: true, stdio: 'ignore' }).unref();
-    return code;
+    return command === 'guide' ? code : launchSender(code, journal.root, projection.launch.requester, home, context);
   } catch (error) {
     await refusePreparation(preparationJournal, error instanceof Error ? error.message : String(error), context);
+    // The setup record exists, so its refusal is a transition of that run.
+    if (creation?.state === 'confirmed') launchSender(0, join(creation.location.storeRoot, 'runs', creation.location.run), boundTo, dirname(creation.location.database), context);
     return reportFailure(error, context, creation);
   }
 }
 
-/** `flowcrew session-push notify <run>`: the per-run sender that start and resume launch for a pushed frontend; it answers to the environment it inherits. */
+/** Every command that can leave a run owing a message launches its sender, which exits at once when nothing is owed. The sender takes the command's own environment:
+ * the bound Codex session's PATH and CODEX_HOME when it ran there, otherwise the session's outcome is shown as unconfirmed. */
+function launchSender<T extends number>(code: T, directory: string, requester: string | undefined, home: string, context: MainContext): T {
+  if (code === 0 && pushes(directory, requester))
+    spawn(process.execPath, [fileURLToPath(new URL('../cli.js', import.meta.url)), 'session-push', 'notify', basename(directory)],
+      { env: { ...context.environment, FLOWCREW_STORE_ROOT: dirname(dirname(directory)), FC_HOME: home }, detached: true, stdio: 'ignore' }).unref();
+  return code;
+}
+
+/** `flowcrew session-push notify <run>`: the per-run sender; it answers to the environment it inherits. */
 async function sessionPush([verb, run, ...rest]: readonly string[], context: MainContext): Promise<0> {
   if (verb !== 'notify' || run === undefined || rest.length) throw new InputError('Usage: flowcrew session-push notify <run-id>');
   await notify(join(resolve(context.cwd, context.storeRoot), 'runs', get(parseValue(idSchema, run))), context.environment);
@@ -412,7 +433,7 @@ export function exitOf(kind: Failure['kind']): 1 | 2 | 3 {
 function successExit(result: unknown, reads = false): 0 | 1 | 2 | 3 {
   const value = result as { state?: string; status?: string };
   if (reads) return 0;
-  if (value.state === 'refused' || value.state === 'partial' || ['failed', 'incomplete', 'cancelled', 'escalated'].includes(value.status ?? '')) return 1;
+  if (value.state === 'refused' || ['failed', 'incomplete', 'cancelled', 'escalated'].includes(value.status ?? '')) return 1;
   return value.state === 'unknown' || value.state === 'not_confirmed_closed' || value.status === 'parked' ? 3 : 0;
 }
 /** An untyped exception inside main is an unknown outcome (exit 3); only an exception escaping main exits 2 (cli.ts). */
@@ -429,7 +450,7 @@ function objectValue(value: unknown): Record<string, unknown> {
   if (value === null || typeof value !== 'object' || Array.isArray(value)) throw new InputError('Expected JSON object');
   return value as Record<string, unknown>;
 }
-function decodeOptions(argv: readonly string[], options: Record<string, { type: 'string' | 'boolean'; multiple?: boolean }>, allowPositionals: boolean) {
+function decodeOptions(argv: readonly string[], options: Options, allowPositionals: boolean) {
   let decoded: ReturnType<typeof parseArgs>;
   try { decoded = parseArgs({ args: [...argv], options, allowPositionals, strict: true, tokens: true }); }
   catch (error) { throw new InputError(String(error)); }

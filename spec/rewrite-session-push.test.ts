@@ -4,9 +4,9 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
 import { decideWake } from '../integrations/claude/flowcrew-session.mjs';
-import { activityNotices, commandLimit, consumerDisposition, sessionRequesters, statusLabel, parseRunStatusFile } from '../rewrite-src/contract/status.mjs';
+import { activityNotices, asked, commandLimit, consumerDisposition, sessionRequesters, statusLabel, parseRunStatusFile } from '../rewrite-src/contract/status.mjs';
 import { observeStatus } from '../rewrite-src/host/identity.mjs';
-import { recordDelivery, withDelivery } from '../rewrite-src/host/session-push.mjs';
+import { message, recordDelivery, recordSession, withDelivery } from '../rewrite-src/host/session-push.mjs';
 import type { RunStatus, RunStatusFile } from '../rewrite-src/contract/runtime.js';
 import { fixture, status } from './fixtures/rewrite-hooks.js';
 
@@ -19,7 +19,7 @@ const baseTransition = (key: string, s: RunStatusFile) => JSON.stringify([key, s
 const baseReportable = (s: RunStatusFile) => consumerDisposition(s).report || s.interruption || activityNotices(s).length > 0 || commandLimit(s);
 const kinds: RunStatus[] = ['preparing', 'refused', 'pending', 'running', 'parked', 'complete', 'accepted_blocked', 'incomplete', 'failed', 'escalated', 'cancelled'];
 const variants = (): [string, RunStatusFile][] => [...kinds.map(kind => [kind, status('R', kind)] as [string, RunStatusFile]),
-  ['command limit', { ...status('R', 'running'), attention: { reason: 'command_limit', detail: 'slow', condition: null, cursor: 4 } } as RunStatusFile],
+  ['command limit', { ...status('R', 'running'), attention: { reason: 'command_limit', detail: 'slow', cursor: 4 } } as RunStatusFile],
   ['quiet notice', { ...status('R', 'running'), commandActivity: [{ command: 'c', stage: null, state: 'quiet', notice: { cursor: 5, message: 'no observed progress for 10 min' } }] } as RunStatusFile],
   ['restart interruption', { ...status('R', 'running'), host: { interpretation: [], boot: 'a-previous-boot' } } as RunStatusFile]];
 
@@ -59,12 +59,44 @@ describe('session notification interface', () => {
     expect(withDelivery(status('R', 'running', 'codex:thread-1'), run).notification.delivery).toBeUndefined();
     recordDelivery(run, parked, { result: 'failed', exit: 1, detail: 'Codex does not hold the bound session' });
     expect(withDelivery(parked, run).notification.delivery).toMatchObject({ result: 'failed', exit: 1 });
-    const interrupted = withDelivery({ ...status('R', 'running', 'codex:thread-1'), interruption: { detail: 'interrupted', resume: 'flowcrew resume R' } } as RunStatusFile, run);
-    expect(interrupted.notification.delivery).toMatchObject({ result: 'failed', state: 'parked' });
-    // A controller loss is never owed to Codex, but the Claude hook does report it.
-    expect(withDelivery(status('R', 'unknown', 'codex:thread-1'), directory()).notification.delivery).toBeUndefined();
-    expect(withDelivery(status('R', 'unknown', 'claude:s'), directory()).notification.delivery).toMatchObject({ result: 'unconfirmed' });
+    // One rule for every destination: the interruption is a transition of its own, and stays shown after the run goes on.
+    const interrupted = { ...status('R', 'running', 'codex:thread-1'), interruption: { detail: 'interrupted', resume: 'flowcrew resume R' } } as RunStatusFile;
+    expect(withDelivery(interrupted, run).notification.delivery).toMatchObject({ result: 'unconfirmed', state: 'interrupted' });
+    recordDelivery(run, interrupted, { result: 'accepted', detail: 'ok' });
+    expect(withDelivery(status('R', 'running', 'codex:thread-1'), run).notification.delivery).toMatchObject({ result: 'accepted', state: 'interrupted' });
     expect(withDelivery({ ...status('R', 'complete'), requester: undefined }, run).notification.delivery).toBeUndefined();
+  });
+
+  it('the message gives the facts and points at the wrap-up; nothing absent is named', () => {
+    const value = { ...status('R', 'incomplete'), title: 'Title', sourceProject: '/p', startedAt: '2026-01-01T00:00:00.000Z', endedAt: '2026-01-01T01:32:00.000Z',
+      stages: [{ startedAt: '2026-01-01T00:30:00.000Z' }, { startedAt: null }],
+      attention: { reason: 'command_nonzero', detail: 'unit: exit 1\nlog tail' }, deliveryPaths: { directory: '/d', patch: '/d/changes.patch', reviews: '/d/reviews.json' },
+      checks: [{ id: 'unit', exit: 1 }, { id: 'lint', exit: 0 }, { id: 'late', exit: null }], advisoryFindings: [{ text: 'Look', criterionIds: ['C1'] }, { text: 'Review note: Second', criterionIds: [] }],
+      lastReview: { round: 1, failures: 0, notes: 2 },
+      usage: { ...status().usage, input: 10, cached: 8, output: 2 } } as RunStatusFile;
+    expect(message(value)).toBe(['FlowCrew R: incomplete (command_missing). Automatic message, not from the user: follow "Wrap up" in the fc-ship skill.',
+      'title: Title', 'project: /p', 'why: unit: exit 1', 'patch: /d/changes.patch', 'reviews: /d/reviews.json', 'check: unit exit 1, lint exit 0, late no exit code',
+      'review: no failure, 2 notes (round 1)', 'to check before accepting:', '- Look (C1)', '- Review note: Second', 'elapsed: 1h2m', 'tokens: 10 in (8 cached), 2 out'].join('\n'));
+    expect(message({ ...value, lastReview: { failures: 1, notes: 1 } })).toContain('\nreview: 1 failure, 1 note\n');
+    expect(message(status('R', 'complete')).split('\n')).toHaveLength(1);
+  });
+
+  it('the reopen entry names the recorded folder and Remote Control link, and only the id without them', () => {
+    const run = directory(), value = status('R', 'parked', 'claude:s1');
+    expect(withDelivery(value, run).reopen).toEqual({ command: 'claude --resume s1' });
+    recordSession(run, { folder: "/a b/it's", remote: 'session_1' });
+    expect(withDelivery(value, run).reopen).toEqual({ remote: 'https://claude.ai/code/session_1', command: "cd '/a b/it'\\''s' && claude --resume s1" });
+    recordSession(run, { folder: '/plain' }); // the connection ended
+    expect(withDelivery(value, run).reopen).toEqual({ command: 'cd /plain && claude --resume s1' });
+    expect(withDelivery(status('R', 'parked', 'codex:t1'), run).reopen).toEqual({ command: 'codex resume t1' });
+    expect(withDelivery(status('R', 'parked', 'other:t1'), run).reopen).toBeUndefined();
+  });
+
+  it('says in plain words what is asked for every reportable state, and a missing reason falls back to its state', () => {
+    for (const [, value] of variants().filter(([, item]) => baseReportable(item))) expect(asked(value)).toMatch(/\.$/);
+    expect(asked(status('R', 'parked'))).toBe('Give it another round (say what to fix), or end it here and keep the work.');
+    expect(asked({ ...status('R', 'parked'), stopReason: 'claim_unreleased' } as RunStatusFile)).toContain('Resume it to try again');
+    expect(asked(status('R', 'cancelled'))).toBe('Nothing is needed. The work so far is kept.');
   });
 
   it('a run with no readable records is untouched and an unreadable record counts as absent', () => {

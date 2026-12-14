@@ -1,7 +1,7 @@
 import { afterEach, expect, it, vi } from 'vitest';
 import { main } from '../dist-rewrite/ops/main.js';
 import { resolve } from 'node:path';
-vi.mock('../dist-rewrite/ops/main.js', () => ({ main: vi.fn(async () => 0), exitOf: vi.fn(() => 2) }));
+vi.mock('../dist-rewrite/ops/main.js', () => ({ main: vi.fn(async () => 0), exitOf: vi.fn(() => 2), information: vi.fn() }));
 vi.mock('node:os', () => ({ homedir: () => '/fixture/operator' }));
 const originalArgv = process.argv;
 const originalExit = process.exitCode;

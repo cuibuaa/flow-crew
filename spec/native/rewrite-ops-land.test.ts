@@ -83,7 +83,8 @@ it.each(['removed', 'moved'])('repeat land without acceptance finishes interrupt
   await access(f.project);
   const report = get(await land(f.location, runServices(f).process, f.unitContext));
   expect(report).toMatchObject({ state: 'reclaimed', delivery, acceptedUnmet: [], outputs: partial.outputs.at(-1) });
-  expect((await f.projection()).reclaimed).toEqual(partial.delivery);
+  expect((await f.projection()).reclaimed).toEqual({ at: expect.any(String), delivery });
+  expect((await f.projection()).delivery).toEqual(partial.delivery);
   for (const target of Object.values(reclaimTargets(f.location.storeRoot, f.location.run, f.launch)))
     await expect(access(target)).rejects.toMatchObject({ code: 'ENOENT' });
   expect(await readdir(f.journal.root)).toEqual(['status.json']);
@@ -91,12 +92,12 @@ it.each(['removed', 'moved'])('repeat land without acceptance finishes interrupt
 
 it('public land records latest gate evidence and human acceptance without changing cancelled status', async () => {
   await f.close();
-  f = await stateFixture({ criteria: ['C1', 'C3', 'C4'].map(id => ({ id, text: 'Frozen ' + id })),
+  f = await stateFixture({ criteria: ['C1', 'C3', 'C4'].map(id => ({ id, text: 'Frozen ' + id })), review: true,
     outputs: [{ path: 'delivery', kind: 'file', existing: 'replace' }] });
   await f.admit();
   const cp = await checkpoint();
   for (const [index, evidence] of ['Score 0.800 < required 0.87', 'Score 0.842 < required 0.87'].entries()) {
-    const address = { run: 'Run', stage: 'gate', attempt: 'Gate' + index, invocation: 1 };
+    const address = { run: 'Run', stage: 'review', attempt: 'Gate' + index, invocation: 1 };
     await f.append(f.execution, [
       { type: 'invocation_reserved', invocation: { charge: 'work', address: { kind: 'stage', ...address } } },
       { type: 'attempt_settled', receipt: { address, ending: 'delivered', before: cp.tree, after: cp.tree, audit: f.ref,
@@ -116,20 +117,23 @@ it('public land records latest gate evidence and human acceptance without changi
   expect({ exit, stderr }).toEqual({ exit: 0, stderr: '' });
   const report = JSON.parse(stdout);
   const manifest = JSON.parse(await readFile(join(report.delivery, 'manifest.json'), 'utf8'));
-  expect(manifest).toEqual({ outputs: [expect.objectContaining({ path: 'delivery', archive: 'project/delivery' })], acceptedUnmet: [
+  // The delivery was complete before anyone accepted anything, so the decision lives in the journal: status and land show it.
+  expect(manifest).toEqual({ outputs: [expect.objectContaining({ path: 'delivery', archive: 'project/delivery' })], acceptedUnmet: [] });
+  const acceptedUnmet = get(publishRunStatus(f.location, new Date().toISOString(), null)).acceptedUnmet!;
+  expect(acceptedUnmet).toEqual([
     { criterionId: 'C3', status: 'fail', evidence: 'Score 0.842 < required 0.87', reason: 'Accept plateau at 0.842', at: expect.any(String) },
     { criterionId: 'C4', status: 'not_assessed', evidence: 'not assessed', reason: 'Accept missing measurement', at: expect.any(String) }
-  ] });
-  for (const entry of manifest.acceptedUnmet) expect(new Date(entry.at).toISOString()).toBe(entry.at);
-  expect(report.acceptedUnmet).toEqual(manifest.acceptedUnmet);
+  ]);
+  for (const entry of acceptedUnmet) expect(new Date(entry.at).toISOString()).toBe(entry.at);
+  expect(report.acceptedUnmet).toEqual(acceptedUnmet);
   expect((await f.projection()).status).toBe('cancelled');
   const bytes = await readFile(join(report.delivery, 'manifest.json'));
-  for (const request of [manifest.acceptedUnmet.map(({ criterionId, reason }: { criterionId: string; reason: string }) => ({ criterionId, reason })),
+  for (const request of [acceptedUnmet.map(({ criterionId, reason }) => ({ criterionId, reason })),
     [{ criterionId: 'C3', reason: 'Another reason' }]])
     expect(await land(f.location, runServices(f).process, f.unitContext, request))
       .toMatchObject({ ok: false, kind: 'conflict', detail: expect.stringContaining('first land') });
   expect(await readFile(join(report.delivery, 'manifest.json'))).toEqual(bytes);
-  expect(get(await land(f.location, runServices(f).process, f.unitContext)).acceptedUnmet).toEqual([]);
+  expect(get(await land(f.location, runServices(f).process, f.unitContext)).acceptedUnmet).toEqual(acceptedUnmet);
 });
 
 it('records not assessed when no gate has judged the criterion', async () => {
@@ -139,26 +143,25 @@ it('records not assessed when no gate has judged the criterion', async () => {
   const report = get(await land(f.location, runServices(f).process, f.unitContext, [{ criterionId: 'correct', reason: 'Human inspected output' }]));
   expect(report.acceptedUnmet).toEqual([{ criterionId: 'correct', reason: 'Human inspected output',
     status: 'not_assessed', evidence: 'not assessed', at: expect.any(String) }]);
-  expect(JSON.parse(await readFile(join(report.delivery!, 'manifest.json'), 'utf8')).acceptedUnmet).toEqual(report.acceptedUnmet);
+  expect((await f.projection()).acceptedUnmet).toEqual(report.acceptedUnmet);
 });
 
-it('land refuses identical or changed acceptance after publication before its journal fact, and recovers without declarations', async () => {
+it('land carries acceptance an earlier version published before its journal fact into the journal, and then records no other', async () => {
   await checkpoint();
   const artifacts = get(await captureExecutionOutputs(f.journal, f.scope.authority.outputs)).artifacts;
   const delivery = join(f.location.storeRoot, 'deliveries', f.location.run);
   const entries = [{ criterionId: 'correct', status: 'not_assessed' as const, evidence: 'not assessed',
     reason: 'Human inspected output', at: '2026-11-23T12:00:00.000Z' }];
-  get(await materializeDelivery(f.journal, artifacts, delivery, f.launch.setup.tree, entries));
+  get(await materializeDelivery(f.journal, artifacts, delivery, f.launch.setup.tree));
+  const { outputs } = JSON.parse(await readFile(join(delivery, 'manifest.json'), 'utf8'));
+  await writeFile(join(delivery, 'manifest.json'), JSON.stringify({ outputs, acceptedUnmet: entries }));
   const bytes = await readFile(join(delivery, 'manifest.json'));
   await f.append(f.execution, [{ type: 'lifecycle', conclusion: { status: 'cancelled', reason: 'cancelled', detail: 'Accept without review' } }]);
   await f.releaseClaims();
-  const operations = vi.spyOn(host, 'runOperation');
   for (const reason of ['Human inspected output', 'Changed reason'])
     expect(await land(f.location, runServices(f).process, f.unitContext, [{ criterionId: 'correct', reason }]))
       .toMatchObject({ ok: false, kind: 'conflict', detail: expect.stringContaining('first land') });
-  expect(operations).not.toHaveBeenCalled();
-  operations.mockRestore();
-  expect((await f.projection()).delivery).toBeUndefined();
+  expect((await f.projection()).acceptedUnmet).toEqual(entries);
   await access(f.project);
   expect(await readFile(join(delivery, 'manifest.json'))).toEqual(bytes);
   expect(get(await land(f.location, runServices(f).process, f.unitContext)).acceptedUnmet).toEqual(entries);
@@ -243,15 +246,12 @@ it('lands all project changes as an applicable patch and archives only declared 
 });
 
 import { recordOperation, readEvents } from "../../dist-rewrite/records/state.js";
-it('preservation failure before archive never deletes the project', async () => {
+it('a delivery that cannot be written leaves the project in place', async () => {
   await checkpoint();
   await f.append(f.execution, [{ type: 'lifecycle', conclusion: { status: 'failed', reason: 'attempt_failed', detail: 'retained' } }]);
   await f.releaseClaims();
-  // A real capture failure (aliased output), independent of checkpoint availability.
-  await writeFile(join(f.project, 'retained'), 'preserved bytes');
-  await rm(join(f.project, 'delivery'));
-  await symlink('retained', join(f.project, 'delivery'));
-  expect(await land(f.location, runServices(f).process, f.unitContext)).toMatchObject({ok:true,value:{state:'partial'}});
+  await writeFile(join(f.location.storeRoot, 'deliveries'), 'not a directory');
+  expect(await land(f.location, runServices(f).process, f.unitContext)).toMatchObject({ok:false});
   expect(await readFile(join(f.project, 'delivery'), 'utf8')).toBe('preserved bytes');
 });
 it('unavailable native ownership fences preservation and the SQL record-operation claim', async () => {
@@ -285,7 +285,7 @@ it('A15 complete run reclaims workspace, pin and raw evidence once while keeping
   const { workflowFixture } = await import('../fixtures/rewrite-workflow.js');
   const { ports } = workflowFixture(f);
   expect(get(await runWorkflow({ writer: f.execution, scope: f.scope, ports, abort: new AbortController().signal })).status).toBe('complete');
-  expect((await f.projection()).outputs.at(-1)).toMatchObject({disposition:'reviewed',detail:'Reviewed accepted delivery'});
+  expect((await f.projection()).outputs.at(-1)).toMatchObject({disposition:'reviewed',detail:'Accepted delivery'});
   const captured=get(await readEvents(f.journal,0)).findLast(event=>event.payload.type==='outputs_preserved');
   expect(captured!.payload).not.toHaveProperty('receipt.disposition');
   await f.releaseClaims();
@@ -293,7 +293,7 @@ it('A15 complete run reclaims workspace, pin and raw evidence once while keeping
   expect((await lstat(f.project)).isDirectory()).toBe(true);
   const archived=get(await land(f.location, runServices(f).process, f.unitContext));
   expect(archived.state).toBe('reclaimed');
-  expect(archived.outputs).toMatchObject({disposition:'reviewed',detail:'Reviewed accepted delivery'});
+  expect(archived.outputs).toMatchObject({disposition:'reviewed',detail:'Accepted delivery'});
   for (const path of targets) await expect(lstat(path)).rejects.toMatchObject({code:'ENOENT'});
   const projection = await f.projection();
   expect(projection.cursor).toBeGreaterThan(events);
@@ -459,7 +459,7 @@ it.each(['absent','quarantined'] as const)('land retains current bytes with an %
     runtimeRoot:f.root,environment:{},stdin:new Uint8Array(),abort:new AbortController().signal,
     stdout:async(bytes:Uint8Array)=>{output.push(Buffer.from(bytes).toString());},stderr:async(bytes:Uint8Array)=>{errors.push(Buffer.from(bytes).toString());}};
   expect(await main(['land','Run'],context),errors.join('')).toBe(0);
-  expect(JSON.parse(output.at(-1)!)).toMatchObject({state:'reclaimed',outputs:{disposition:'unreviewed',detail:'Unreviewed retained observation'}});
+  expect(JSON.parse(output.at(-1)!)).toMatchObject({state:'reclaimed',outputs:{disposition:'unreviewed',detail:'Retained observation, not an accepted delivery'}});
   expect(await readFile(join(f.location.storeRoot,'deliveries','Run','project','delivery'),'utf8')).toBe('current unreviewed bytes');
   expect(await main(['land','Run'],context),errors.join('')).toBe(0);
   expect((await f.projection()).status).toBe('cancelled');
@@ -502,7 +502,7 @@ it('reclaim retries after partial GC has removed workspace, runtime, scratch par
   for (const path of [...Object.values(reclaimTargets(f.location.storeRoot,f.location.run,(await f.projection()).launch!)), ...rawEvidence(f.journal.root)])
     await expect(access(path)).rejects.toMatchObject({code:'ENOENT'});
   expect(await readdir(f.journal.root)).toEqual(['status.json']);
-  expect(completed.reclaimed).toEqual(partial.delivery);
+  expect(completed.reclaimed).toEqual({ at: expect.any(String), delivery: partial.delivery!.delivery });
   expect(completed.heldBytes).toBeUndefined();
   expect(get(await land(f.location,runServices(f).process,f.unitContext))).toEqual(retried);
   expect(await readFile(join(retried.delivery!,'project','delivery'),'utf8')).toBe('preserved bytes');
@@ -533,7 +533,9 @@ it('delivery recovery authenticates current archives and leaves legacy arrays al
   const destination = join(f.root, 'archive');
   const entries = [{ criterionId: 'correct', status: 'fail' as const, evidence: 'Score 0.842 < required 0.87',
     reason: 'Accept plateau', at: '2026-11-23T12:00:00.000Z' }];
-  get(await materializeDelivery(f.journal, artifacts, destination, undefined, entries));
+  get(await materializeDelivery(f.journal, artifacts, destination));
+  const { outputs } = JSON.parse(await readFile(join(destination, 'manifest.json'), 'utf8'));
+  await writeFile(join(destination, 'manifest.json'), JSON.stringify({ outputs, acceptedUnmet: entries }));
   const bytes = await readFile(join(destination, 'manifest.json'));
   // Publication succeeded, but its delivery_preserved journal fact has not yet committed.
   expect(get(await materializeDelivery(f.journal, artifacts, destination))).toEqual(entries);

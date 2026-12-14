@@ -14,22 +14,22 @@ beforeEach(async () => {
 });
 afterEach(async () => { await f.close(); });
 export async function returnedReceipt(invocation = true) {
-  const p = await f.projection(), next = get(decideNext(p));
+  const p = await f.projection(), next = get(decideNext(p, null));
   if (next.kind !== 'stage')
-    throw new Error('Expected work frontier');
+    throw new Error('Expected a session to run next');
   const address = { run: 'Run', stage: 'work', attempt: 'Attempt', invocation: 1 }, paid = { charge: 'work' as const, address: {
    kind: 'stage' as const, ...address } };
   if (invocation)
     await f.append(f.execution, [{ type: 'invocation_reserved', invocation: paid }]);
   const request: AttemptRequest = { address, invocation: paid, stage: next.stage, role: f.configuration.roles[0], brief: f.brief,
-   plan: p.plan, evidence: [], context: next.context };
+   plan: p.plan, context: next.context };
   return get(await workflowFixture(f).ports.attempt(request));
 }
 export async function answerReceipt(receipt: AttemptReceipt, answer: StageAnswer) { return { ...receipt, answer,
  answerRef: get(await putEvidence(f.journal, Buffer.from(JSON.stringify(answer)))) }; }
 export async function resetFixture(patch: Parameters<typeof stateFixture>[0] = {}, graph?: Parameters<typeof stateFixture>[1]) { await f.close();
  f = await stateFixture(patch, graph); await f.admit(); }
-export const stage = (id: string, purpose: 'work' | 'gate' = 'work', after: string[] = []) => ({ id, role: 'author', purpose, after,
- ...(purpose === 'gate' ? { commands: [] } : { instruction: 'Finite declared obligation' }) });
+export const stage = (id: string, purpose: 'work' | 'review' = 'work', after: string[] = []) => ({ id, role: 'author', purpose, after,
+ ...(purpose === 'review' ? { commands: [] } : { instruction: 'Finite declared obligation' }) });
 vi.mock('../../../dist-rewrite/host/process.js', async (original) => ({ ...await original<typeof import('../../../dist-rewrite/host/process.js')>(),
  observeRun: vi.fn(), startRun: vi.fn() }));

@@ -1,0 +1,58 @@
+// Vitest Snapshot v1, https://vitest.dev/guide/snapshot.html
+
+exports[`input composition > composes the review message for an ordinary brief 1`] = `
+"Exact body with {placeholders}, Unicode: 中文
+
+
+## Criteria
+
+- criterion: goal
+
+## Declared commands
+
+- check (required): B=2 A=1 explicit-program "literal arg"
+
+## Working copy
+
+\`<fixture>/project\`, a copy of the read-only source \`<fixture>/source\`; a source path in the task means the same path in the copy. Scratch files go in \`<fixture>/store/work/run/stages/stage/attempt/1\`.
+
+## Change under review
+
+The base is the project before any stage ran. The change is in \`<fixture>/store/work/run/stages/stage/attempt/1/change.patch\`:
+
+\`\`\`
+ file.txt | 2 +-
+ 1 file changed, 1 insertion(+), 1 deletion(-)
+\`\`\`
+
+It covers files tracked at setup, declared outputs, and other files the project's per-directory \`.gitignore\` files do not ignore; the root \`.git\` stays in the working copy and is not part of it.
+
+A copy of the base in \`<fixture>/store/work/run/stages/stage/attempt/1/base\`:
+
+\`\`\`
+git archive BASE | tar -x -C <fixture>/store/work/run/stages/stage/attempt/1/base
+\`\`\`
+
+The copy has file bytes, executable bits and symlinks only; a path component named \`.git\` or starting \`.fcrw-\` appears as \`.fcrw-\` and the hex of its name.
+
+## What to report
+
+A failure goes back to the author: report one, with the command that shows it and its output, only when what the brief asks for is not met or the change broke behaviour the project's own tests or documentation rely on. Report any other problem, or one you could not reproduce, as a note without a command, for the person accepting the work."
+`;
+
+exports[`input composition > composes the work message for an ordinary brief 1`] = `
+"Exact body with {placeholders}, Unicode: 中文
+
+
+## Criteria
+
+- criterion: goal
+
+## Declared commands
+
+- check (required): B=2 A=1 explicit-program "literal arg"
+
+## Working copy
+
+\`<fixture>/project\`, a copy of the read-only source \`<fixture>/source\`; a source path in the task means the same path in the copy. Scratch files go in \`<fixture>/store/work/run/stages/stage/attempt/1\`."
+`;

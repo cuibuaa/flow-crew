@@ -2,7 +2,7 @@
 name: fc-status
 description: Show FlowCrew run status from the selected store, inspect an explicit run id, or open the read-only dashboard.
 ---
-<!-- flowcrew-skill-revision: 8 -->
+<!-- flowcrew-skill-revision: 15 -->
 
 # Show run status
 
@@ -12,11 +12,14 @@ Run `flowcrew status <run-id>` when the user supplied a run id. Otherwise run:
 flowcrew status
 ```
 
-Show the output as produced. With no id it returns an array of per-run Result objects
+Tell the user each run's title, state and what it needs, without pasting JSON or using HTML tags. With no id it returns an array of per-run Result objects
 for all run directories in the selected store, including other projects; it does not
 select the latest project run. An explicit id returns one status object. There are no
 `--project` or `--all` status selectors. Use the user's selected storage environment.
 
+For an ended run, `deliveryPaths` gives its delivery directory, patch and, when a review answered, `reviews`: tell the user where these are.
+For a reviewed run, give the failures and the notes of `lastReview` as two counts, then each `advisoryFindings` item on its own line.
+Give run time from the earliest `stages[].startedAt`; `startedAt` is when setup finished.
 See [status output](../guide/cli.md#status-output) for recorded fields and [runtime pin and restart](../guide/operations.md#runtime-pin-and-restart) for upgrade compatibility.
 Use `flowcrew status <run-id> --brief` to read the stored brief before land removes it.
 An interrupted run shows the exact manual resume command. See
@@ -24,13 +27,10 @@ An interrupted run shows the exact manual resume command. See
 
 ## Open the dashboard
 
-When the user asks for the dashboard, reuse the one this session already started for the
-selected store if it still answers. Otherwise start `flowcrew monitor` in the background
-with its output in a log file, read the `FlowCrew monitor: <url>` line from the log, and
-give the user that URL. If the default port is taken, start it again with `--port 0`; a
-listener you did not start may serve a different store, so do not present it as this one.
-Pass `--store-root DIR` only when the user selected a store explicitly. Leave the server
-running; it is read-only and `GET` only.
+When the user asks for the dashboard, run `nohup flowcrew monitor > <log> 2>&1 &`, which starts it or
+finds the one already serving this store, and give the user the URL from the log's `FlowCrew monitor:`
+line; it opens on this computer only. Pass `--store-root DIR` only when the user selected a store
+explicitly. Leave the server running; it is read-only and `GET` only.
 
 Never start, resume, cancel or land work from this skill. To steer, stop or keep the
 results of a run, tell the user to ask the session that launched it.

@@ -1,206 +1,238 @@
-import { putAuthored } from './fixtures/rewrite-bytes.js';
-import { commandDeclarationIdentity } from '../dist-rewrite/exec/command.js';
-import { expect,it,vi } from 'vitest';
-import type { AttemptReceipt } from '../dist-rewrite/contract/runtime.js';
-import { decideNext,decidePublication as publication } from '../dist-rewrite/core/decisions.js';
-import { decideRetry } from '../dist-rewrite/core/retry.js';
-import { commandInterrupted,readCommandEvents } from '../dist-rewrite/records/state.js';
+import { expect, it } from 'vitest';
+import type { AttemptReceipt, RunProjection } from '../dist-rewrite/contract/runtime.js';
+import type { ReviewFinding, StageAnswer } from '../dist-rewrite/contract/answers.js';
+import { deliveryFacts, deliveryPaths, reviewFailure, reviewHistory } from '../dist-rewrite/contract/delivery.js';
+import { attemptStop, decideNext, deliveryConclusion } from '../dist-rewrite/core/decisions.js';
 import { coreProjection } from './fixtures/rewrite-core-projection.js';
-vi.mock('../dist-rewrite/records/state.js', async original => ({
-  ...await original<typeof import('../dist-rewrite/records/state.js')>(),readCommandEvents:vi.fn(),
-}));
-// These pure fixtures supply the journal facts corresponding to their authored lineage.
-const decidePublication: typeof publication = (journal, projection, checkpoint, outputs) => {
-  vi.mocked(readCommandEvents).mockResolvedValue({ok:true,value:projection.lineage.map((item,index) => ({
-    seq:index+1,at:'2030-01-01T00:00:00Z',run:projection.run,payload:item.kind === 'command'
-      ? {type:'command' as const,receipt:item.receipt} : {type:'checkpoint' as const,checkpoint:item.checkpoint},
-  }))});
-  return publication(journal,projection,checkpoint,outputs);
+
+// The round routing and the delivery label are pure functions of recorded facts; each row authors those facts.
+const tree = 'b'.repeat(64);
+const preserved = { preserved: true, artifacts: [], detail: '' };
+const failure = { reason: 'command_nonzero' as const, detail: 'Check: exit 1' };
+const finding = (command = 'node check.mjs', output = 'expected 2, got 3'): ReviewFinding => ({ reason: 'Wrong total', command, output });
+
+type Facts = {
+  /** `lost` was launched and left no receipt; `unlaunched` was reserved and never reached the host. */
+  checks?: ('passed' | 'failed' | 'none')[]; review?: 'none' | 'pending' | 'lost' | 'unlaunched' | ReviewFinding[] | AttemptReceipt['ending'];
+  claim?: 'once' | 'again'; unchecked?: boolean;
+  /** The review came after this many rounds; by default after all of them. */
+  after?: number;
+  /** The last round's author left the tree it was given. */
+  still?: boolean;
+  /** No author session gave a final answer. */
+  silent?: boolean;
 };
-const journal = { root: '/synthetic', database: '/synthetic/state.sqlite' };
-const f = { brief: coreProjection().brief, ref: {path:'authored/ref',sha256:'a'.repeat(64)}, plan: coreProjection().plan.plan,
-  projection: async () => coreProjection() };
-const stage = (id: string, purpose: 'work' | 'gate' = 'work', after: string[] = []) => ({ id, role:'author', purpose, after,
- ...(purpose === 'gate' ? {commands:[]} : {instruction:'Finite declared obligation'}) });
-function completedDecisionFixture() { return coreProjection(true); }
-const endings: Array<[
-  AttemptReceipt['ending'],
-  string,
-  string?
-]> = [
-  ['delivered', 'settled'], ['invalid_answer', 'retry', 'correction'], ['work_failed', 'park', 'recovery_unknown'],
-  ['technical_failure', 'park', 'recovery_unknown'], ['auth', 'park', 'recovery_unknown'], ['refused', 'park', 'recovery_unknown'],
-  ['input_too_large', 'park', 'recovery_unknown'], ['quota', 'park', 'recovery_unknown'], ['duration', 'park', 'recovery_unknown'],
-  ['cancelled', 'stop', 'cancelled'], ['isolation_failure', 'stop', 'isolation_refused'], ['closure_unknown', 'park', 'recovery_unknown'],
-   ['provider_unknown', 'park', 'recovery_unknown'],
-];
-it.each(endings)('preserves the pure retry decision for %s', async (ending, kind, detail) => {
-  const p = await f.projection();
-  const receipt: AttemptReceipt = { address: { run: 'Run', stage: 'work', attempt: 'Attempt', invocation: 1 }, ending,
-   before: 'a'.repeat(64), after: 'a'.repeat(64), audit: f.ref, closure: 'dead', usage: { state: 'unknown', raw: [] }, evidence: [],
-   inputChars: 1, resetAt: '2030-01-01T00:00:00Z' };
-  const result = decideRetry({ projection: p, receipt });
-  expect(result.kind).toBe(kind);
-  if (result.kind === 'retry')
-    expect(result.charge).toBe(detail);
-  if (result.kind === 'park' || result.kind === 'stop')
-    expect(result.conclusion.reason).toBe(detail);
-});
-it('retains duplicate gate-transition and undeclared-blocked refusal', async () => {
-  const p = await completedDecisionFixture(), checkpoint = p.checkpoints.at(-1)!;
-  expect(decideNext({ ...p, transitions: [...p.transitions, p.transitions[0]] })).toMatchObject({ ok: false, kind: 'invalid' });
-  const changed = { ...p, attempts: p.attempts.map(r => r.answer?.kind === 'gate' ? { ...r, answer: { kind: 'gate' as const, answer: {
-   ...r.answer.answer, outcome: 'accepted_blocked' as const } } } : r) };
-  expect((await decidePublication(journal, changed, checkpoint, { preserved: true, artifacts: [], detail: '' })).ok).toBe(false);
+function run({ checks = [], review = 'none', claim, unchecked = false, after, still = false, silent = false }: Facts = {}): RunProjection {
+  const p = coreProjection(), base = p.brief.declaration;
+  const declaration = { ...base, results: [{ id: 'once', text: 'Once' }, { id: 'again', text: 'Again', continue: true }] };
+  const brief = { ...p.brief, declaration };
+  const stages = [...p.plan.plan.stages, ...(review === 'none' ? [] : [{ id: 'review', role: 'author', purpose: 'review' as const, after: ['work'], commands: [] }])];
+  const attempt = (stage: string, name: string, answer: StageAnswer | undefined, ending: AttemptReceipt['ending'] = 'delivered'): AttemptReceipt => ({
+    address: { run: p.run, stage, attempt: name, invocation: 1 }, ending, closure: 'dead', before: tree, after: tree, audit: p.brief.bytes,
+    evidence: [], usage: { state: 'unknown', raw: [] }, inputChars: 1, ...(answer ? { answer } : {}) });
+  const author = (name: string) => silent ? attempt('work', name, undefined, 'quota') : attempt('work', name, { kind: 'work',
+    answer: { status: 'delivered', summary: '', caveats: [], remainingWork: [], blocks: null, ...(claim ? { result: claim } : {}) } });
+  const attempts = checks.map((_, index) => author('Round' + (index + 1)));
+  if (unchecked) attempts.push(author('Unchecked'));
+  if (Array.isArray(review)) attempts.push(attempt('review', 'Review', { kind: 'review', answer: { summary: '', findings: review } }));
+  else if (!['none', 'pending', 'lost', 'unlaunched'].includes(review)) attempts.push(attempt('review', 'Review', undefined, review as AttemptReceipt['ending']));
+  if (after !== undefined) attempts.splice(after, 0, attempts.pop()!);
+  const checkpoints = attempts.map((receipt, index) => ({ id: 'Checkpoint' + (index + 1), address: receipt.address, parent: null, state: 'safe' as const,
+    manifest: p.brief.bytes, tree: still && receipt.address.attempt === 'Round' + checks.length ? tree : 'c'.repeat(64), brief: brief.digest, inputHashes: [],
+    evidence: [] }));
+  const invoked = [...attempts.map(receipt => receipt.address),
+    ...(review === 'lost' || review === 'unlaunched' ? [{ run: p.run, stage: 'review', attempt: 'Unreturned', invocation: 1 }] : [])];
+  return { ...p, brief, plan: { ...p.plan, plan: { stages } }, attempts, checkpoints,
+    invocations: invoked.map(address => ({ charge: 'work' as const, address: { kind: 'stage' as const, ...address } })),
+    rounds: checks.map((check, index) => { const at = attempts.findIndex(item => item.address.attempt === 'Round' + (index + 1));
+      return { round: index + 1, address: attempts[at].address, checkpoint: 'Checkpoint' + (at + 1), check }; }) };
+}
+/** What the host launched: every reserved session except an unlaunched review. */
+const labelled = (p: RunProjection, facts: Facts, attempts = p.attempts) => ({ stages: p.plan.plan.stages, rounds: p.rounds!, attempts,
+  checkpoints: p.checkpoints, launched: p.invocations.flatMap(item => item.address.kind === 'stage'
+    && !(facts.review === 'unlaunched' && item.address.attempt === 'Unreturned') ? [item.address] : []) });
+const step = (projection: RunProjection, remaining: number | null) => {
+  const next = decideNext(projection, remaining);
+  if (!next.ok) throw new Error(next.detail);
+  return next.value.kind === 'stage' ? next.value.stage.purpose : next.value.kind;
+};
+
+it.each([
+  ['nothing has run', {}, 100, 'work'],
+  ['an author session ended and its check has not run', { unchecked: true }, 100, 'check'],
+  ['the check is owed even when time is up', { unchecked: true }, 0, 'check'],
+  ['the check failed with time left', { checks: ['failed'] }, 100, 'work'],
+  ['the check failed with no time left', { checks: ['failed'] }, 0, 'deliver'],
+  ['the check failed with no run duration: only an operator resume reaches this', { checks: ['failed'] }, null, 'work'],
+  ['the check passed and no review is declared', { checks: ['passed'] }, 100, 'deliver'],
+  ['no required command: deliver when the author stops', { checks: ['none'] }, 100, 'deliver'],
+  ['the check passed and the review has not run', { checks: ['passed'], review: 'pending' }, 100, 'review'],
+  ['the review has no time left', { checks: ['passed'], review: 'pending' }, 0, 'deliver'],
+  ['a failed check is never reviewed', { checks: ['failed'], review: 'pending' }, 100, 'work'],
+  ['a reproducible failure asks for a round', { checks: ['passed'], review: [finding()] }, 100, 'work'],
+  ['a reproducible failure with no time left', { checks: ['passed'], review: [finding()] }, 0, 'deliver'],
+  ['a finding without output asks for nothing', { checks: ['passed'], review: [finding('node check.mjs', ' ')] }, 100, 'deliver'],
+  ['a finding without a command asks for nothing', { checks: ['passed'], review: [finding('')] }, 100, 'deliver'],
+  ['a review timeout is not repeated', { checks: ['passed'], review: 'time_box' }, 100, 'deliver'],
+  ['an invalid review answer is not repeated', { checks: ['passed'], review: 'invalid_answer' }, 100, 'deliver'],
+  ['a round changed the tree after a review with findings', { checks: ['passed', 'passed'], review: [finding()], after: 1 }, 100, 'review'],
+  ['a round changed the tree after a review that left only notes', { checks: ['passed', 'passed'], review: [finding('', '')], after: 1 }, 100, 'deliver'],
+  ['that changed tree has no run duration', { checks: ['passed', 'passed'], review: [finding()], after: 1 }, null, 'deliver'],
+  ['that changed tree has no time left', { checks: ['passed', 'passed'], review: [finding()], after: 1 }, 0, 'deliver'],
+  ['that changed tree fails the check', { checks: ['passed', 'failed'], review: [finding()], after: 1 }, 100, 'work'],
+  ['the round after the findings changed nothing', { checks: ['passed', 'passed'], review: [finding()], after: 1, still: true }, 100, 'deliver'],
+  ['a later review reports findings again', { checks: ['passed', 'passed'], review: [finding()] }, 100, 'work'],
+  ['a round changed the tree after a review with no findings', { checks: ['passed', 'passed'], review: [], after: 1 }, 100, 'deliver'],
+  ['a round changed the tree after a review that gave no answer', { checks: ['passed', 'passed'], review: 'time_box', after: 1 }, 100, 'deliver'],
+  ['a claim without continue ends at the pass', { checks: ['passed'], claim: 'once' }, 100, 'deliver'],
+  ['a continue claim keeps improving after a pass', { checks: ['passed'], claim: 'again' }, 100, 'work'],
+  ['a continue claim has no run duration to bound it: the pass delivers', { checks: ['passed'], claim: 'again' }, null, 'deliver'],
+  ['continue stops when time is up', { checks: ['passed'], claim: 'again' }, 0, 'deliver'],
+  ['continue needs a check to keep passing', { checks: ['none'], claim: 'again' }, 100, 'deliver'],
+  ['a continue claim came with an unchanged tree: nothing more to add', { checks: ['passed', 'passed'], claim: 'again', still: true }, 100, 'deliver'],
+  ['a session changed nothing and failed after a pass: only an operator resume reaches this', { checks: ['passed', 'failed'], still: true }, 100, 'work'],
+  ['that earlier pass is not reviewed over a later failed round', { checks: ['passed', 'failed'], review: 'pending', still: true }, 100, 'work'],
+  ['a session changed nothing and no tree has passed: only an operator resume reaches this', { checks: ['failed'], still: true }, 100, 'work'],
+  ['with no required command, a final answer came with an unchanged tree', { checks: ['none'], still: true }, 100, 'deliver'],
+  ['with no required command and no final answer: only an operator resume reaches this', { checks: ['none'], silent: true }, null, 'work'],
+  ['with no required command and no final answer, time up', { checks: ['none'], silent: true }, 0, 'deliver'],
+] as const)('next step when %s', (_name, facts, remaining, expected) => {
+  expect(step(run(facts as unknown as Facts), remaining)).toBe(expected);
 });
 
+it('does not ask a second round for a review failure an author session has already answered', () => {
+  const p = run({ checks: ['passed'], review: [finding()] });
+  expect(reviewFailure(p)).toEqual([finding()]);
+  const answered = { ...p.attempts[0], address: { ...p.attempts[0].address, attempt: 'Answer' } };
+  expect(reviewFailure({ ...p, attempts: [...p.attempts, answered] })).toEqual([]);
+});
 
-it('blocks open reservations but admits author repair after command reconciliation', () => {
+it('keeps what every answered review reported with the round it followed', () => {
+  // Each review saw the tree the round before it left.
+  const p = run({ checks: ['passed', 'passed'], review: [finding()], after: 1 }), [first, review, second] = p.attempts;
+  const left = (attempt: string) => (attempt === 'Round2' ? '2' : '1').repeat(64);
+  const checkpoints = p.checkpoints.map(item => ({ ...item, tree: left(item.address.attempt) }));
+  const seen = { ...review, before: left('Round1') };
+  const again = { ...review, before: left('Round2'), address: { ...review.address, attempt: 'Again' },
+    answer: { kind: 'review' as const, answer: { summary: '', findings: [finding('', '')] } } };
+  const lost = { ...again, address: { ...review.address, attempt: 'Lost' }, answer: undefined };
+  expect(reviewHistory({ ...p, checkpoints, attempts: [first, seen, second, again, lost] })).toEqual([
+    { round: 1, findings: [finding()] }, { round: 2, findings: [finding('', '')] }]);
+});
+
+it('names one round for a review everywhere, although a later round left the tree it saw', () => {
+  // The review followed round 1. Round 2 changed nothing; round 3 changed the tree.
+  const p = run({ checks: ['passed', 'passed', 'passed'], review: [finding()], after: 1 });
+  const checkpoints = p.checkpoints.map(item => ({ ...item, tree: item.address.attempt === 'Round3' ? 'c'.repeat(64) : tree }));
+  const facts = deliveryFacts({ ...labelled({ ...p, checkpoints }, {}), required: true }, 'completed');
+  expect(reviewHistory({ ...p, checkpoints }).map(review => review.round)).toEqual([1]);
+  expect(facts.lastReview).toEqual({ round: 1, failures: 1, notes: 0 });
+  expect(facts.notes[0]).toContain('(reported on the tree of round 1; not re-checked)');
+});
+
+it('names no round for a review whose tree no earlier round left', () => {
+  const p = run({ checks: ['passed', 'passed'], review: [finding()], after: 1 });
+  const checkpoints = p.checkpoints.map(item => ({ ...item, tree: 'd'.repeat(64) }));
+  const facts = deliveryFacts({ ...labelled({ ...p, checkpoints }, {}), required: true }, 'completed');
+  expect(reviewHistory({ ...p, checkpoints }).map(review => review.round)).toEqual([undefined]);
+  expect(facts.lastReview).toEqual({ failures: 1, notes: 0 });
+  expect(facts.notes[0]).toContain('(reported on an earlier tree; not re-checked)');
+});
+
+it('reads the attempts a bounded number of times however many reviews answered', () => {
+  const p = run({ checks: ['passed'], review: [finding()] });
+  const many = Array.from({ length: 64 }, () => p.attempts).flat();
+  let reads = 0;
+  const attempts = new Proxy(many, { get: (target, key, receiver) => {
+    if (typeof key === 'string' && /^\d+$/.test(key)) reads++;
+    return Reflect.get(target, key, receiver);
+  } });
+  expect(deliveryPaths('/delivery', attempts).reviews).toBe('/delivery/reviews.json');
+  expect(reviewHistory({ ...p, attempts })).toHaveLength(64);
+  expect(reads).toBeLessThanOrEqual(2 * many.length);
+});
+
+it('gives pending guidance a round before delivery; the addressed native delivery releases it', () => {
+  const p = run({ checks: ['passed'] }), address = p.attempts[0].address;
+  const guide = { id: 'Guide', kind: 'guide' as const, run: p.run, unit: p.launch.unit, expectedCursor: p.cursor,
+    intervention: { kind: 'guide' as const, address, content: p.brief.bytes } };
+  expect(step({ ...p, intents: [guide] }, 100)).toBe('work');
+  expect(step({ ...p, intents: [guide], guideDeliveries: [{ guide: 'Guide', invocation: address }] }, 100)).toBe('deliver');
+});
+
+it.each(['quota', 'time_box', 'invalid_answer'] as const)('checks the pinned tree of an author session ending %s and claims nothing for it', ending => {
+  // As an attempt records it: only a final answer is an answer.
+  const p = run({ checks: ['passed'], claim: 'again' }), receipt = { ...p.attempts[0], ending, answer: undefined };
+  expect(step({ ...p, rounds: [], attempts: [receipt] }, 100)).toBe('check');
+  const ended = { ...p, attempts: [receipt] };
+  expect(step(ended, 100)).toBe('deliver');
+  expect(deliveryFacts({ ...labelled(p, {}, [receipt]), required: true }, 'completed')).not.toHaveProperty('authorResult');
+});
+
+it('refuses to route over an open command reservation and routes again once it is closed', () => {
+  const p = run({ unchecked: true });
+  const reservation = { key: { tree, declaration: tree, inputHashes: [], context: tree }, identity: 'Check',
+    invocation: { charge: 'command' as const, address: { kind: 'stage' as const, ...p.attempts[0].address } }, state: 'uncertain' as const };
+  expect(decideNext({ ...p, reservations: [reservation] }, null))
+    .toMatchObject({ ok: false, kind: 'unknown', detail: expect.stringContaining('flowcrew resume') });
+  expect(step({ ...p, reservations: [{ ...reservation, state: 'closed-unmeasured' as const }] }, null)).toBe('check');
+});
+
+it.each([
+  ['work', 'provider_unknown', 'dead', undefined],
+  ['work', 'quota', 'dead', undefined],
+  ['work', 'auth', 'dead', undefined],
+  ['work', 'closure_unknown', 'unknown', { status: 'parked', reason: 'recovery_unknown' }],
+  ['work', 'cancelled', 'dead', { status: 'cancelled', reason: 'cancelled' }],
+  ['work', 'invalid_answer', 'dead', undefined],
+  ['work', 'time_box', 'dead', undefined],
+  ['review', 'provider_unknown', 'dead', undefined],
+  ['review', 'quota', 'dead', undefined],
+  ['review', 'time_box', 'dead', undefined],
+  ['review', 'invalid_answer', 'dead', undefined],
+  ['review', 'closure_unknown', 'unknown', { status: 'parked', reason: 'recovery_unknown' }],
+] as const)('a %s session ending %s (closure %s) stops the run only as stated', (purpose, ending, closure, expected) => {
   const p = coreProjection();
-  const reservation = {key:{tree:'a'.repeat(64),declaration:'b'.repeat(64),inputHashes:[],context:'c'.repeat(64)},
-    identity:'Check',invocation:{charge:'command' as const,address:{kind:'stage' as const,run:p.run,stage:'work',attempt:'Interrupted',invocation:1}},state:'uncertain' as const};
-  const plan = {...p.plan,plan:{...p.plan.plan,stages:p.plan.plan.stages.map(stage=>stage.id==='work'?{...stage,commands:['Check']}:stage)}};
-  const brief={...p.brief,declaration:{...p.brief.declaration,commands:[{id:'Check',argv:['synthetic-check'],env:{},inputs:[],required:false}]}};
-  const current = {...p,brief,launch:{...p.launch,brief},plan,reservations:[reservation]};
-  expect(decideNext(current)).toMatchObject({ok:false,kind:'unknown',detail:expect.stringContaining('flowcrew resume')});
-  const closed = {...current,reservations:[{...reservation,state:'closed-unmeasured' as const}]};
-  expect(decideNext(closed)).toMatchObject({ok:true,value:{kind:'stage',stage:{id:'work'}}});
-  const replaced = {...closed,plan:p.plan};
-  expect(decideNext(replaced)).toMatchObject({ok:true,value:{kind:'stage',stage:{id:'work'}}});
-  expect(replaced.reservations[0].state).toBe('closed-unmeasured');
+  const receipt: AttemptReceipt = { address: { run: p.run, stage: purpose, attempt: 'Attempt', invocation: 1 }, ending, closure,
+    before: tree, after: tree, audit: p.brief.bytes, evidence: [], usage: { state: 'unknown', raw: [] }, inputChars: 1 };
+  const settlement = { ok: true as const, value: { projection: p, stage: p.plan.plan.stages[0], receipt,
+    frozen: { state: 'unchanged' as const, inputs: [], evidence: [] } } };
+  const stop = attemptStop(p, receipt, settlement);
+  if (expected) expect(stop).toMatchObject(expected);
+  else expect(stop).toBeUndefined();
 });
 
-it('admits an engine-required final command after reconciliation even when the authored command list is empty', () => {
-  const p = coreProjection();
-  const reservation = {key:{tree:'a'.repeat(64),declaration:'b'.repeat(64),inputHashes:[],context:'c'.repeat(64)},
-    identity:'Check',invocation:{charge:'command' as const,address:{kind:'stage' as const,run:p.run,stage:'gate',attempt:'Interrupted',invocation:1}},state:'closed-unmeasured' as const};
-  const final = {...p,plan:p.plan,brief:{...p.brief,declaration:{...p.brief.declaration,commands:[
-    {id:'Check',argv:['check'],env:{},inputs:[],required:true}]}},
-    stageStates:p.stageStates.map(state=>state.stage==='work'?{...state,state:'settled' as const,completed:true}:state),
-    reservations:[{...reservation,state:'closed-unmeasured' as const,invocation:{...reservation.invocation,
-      address:{...reservation.invocation.address,stage:'gate'}}}]};
-  expect(decideNext(final)).toMatchObject({ok:true,value:{kind:'stage',stage:{id:'gate'},context:{final:true}}});
-  expect(final.plan.plan.stages.find(stage=>stage.id==='gate')?.commands).toEqual([]);
+it.each([
+  ['a passing tree', { checks: ['passed'] }, 'completed', 'passed', 'none'],
+  ['no required command', { checks: ['none'] }, 'completed', 'none', 'none'],
+  ['no passing tree', { checks: ['failed'] }, 'command_nonzero', 'not_passed', 'none'],
+  ['a passing tree before a failed round', { checks: ['passed', 'failed'] }, 'completed', 'passed', 'none'],
+  ['a failed round landed over an earlier pass', { checks: ['passed', 'failed'] }, 'command_nonzero', 'passed', 'none'],
+  ['a review with no findings', { checks: ['passed'], review: [] }, 'completed', 'passed', 'no_failure'],
+  ['a review note', { checks: ['passed'], review: [finding('')] }, 'completed', 'passed', 'no_failure'],
+  ['a review finding with no required command', { checks: ['none'], review: [finding()] }, 'completed', 'none', 'failures'],
+  ['a review timeout', { checks: ['passed'], review: 'time_box' }, 'completed', 'passed', 'unavailable'],
+  ['an invalid review answer', { checks: ['passed'], review: 'invalid_answer' }, 'completed', 'passed', 'unavailable'],
+  ['a declared review that was never attempted', { checks: ['passed'], review: 'pending' }, 'completed', 'passed', 'none'],
+  ['a review the provider could not run', { checks: ['passed'], review: 'quota' }, 'completed', 'passed', 'unavailable'],
+  ['a review that was launched and left no receipt', { checks: ['passed'], review: 'lost' }, 'completed', 'passed', 'unavailable'],
+  ['a review that was reserved and never launched', { checks: ['passed'], review: 'unlaunched' }, 'cancelled', 'passed', 'none'],
+  ['a failed check under a declared review that was never attempted', { checks: ['failed'], review: 'pending' }, 'command_nonzero', 'not_passed', 'none'],
+] as const)('labels the delivery of %s', (_name, facts, reason, check, review) => {
+  const p = run(facts as unknown as Facts);
+  expect(deliveryFacts({ ...labelled(p, facts as unknown as Facts), required: check !== 'none' }, reason).delivery).toEqual({ check, review });
 });
 
-
-
-
-it('marks an interrupted required request incomplete instead of substituting an older success at delivery', async () => {
-  const p=coreProjection(true),checkpoint=p.checkpoints.at(-1)!,ref=checkpoint.manifest;
-  const command={id:'Check',argv:['synthetic-check'],env:{},inputs:[],required:true};
-  const key={tree:checkpoint.tree,declaration:commandDeclarationIdentity(command),inputHashes:[],context:'d'.repeat(64),
-    generation:{...ref,sha256:checkpoint.tree}};
-  const receipt={key,command:'Check',execution:{state:'complete' as const,exit:0},stdout:ref,stderr:ref,before:checkpoint.tree,
-    after:checkpoint.tree,delta:ref,spent:{durationMs:1}};
-  const invocation={charge:'command' as const,address:{kind:'stage' as const,...checkpoint.address}};
-  const measured={key,identity:'Check',state:'committed' as const,invocation,receipt};
-  const current={...p,brief:{...p.brief,declaration:{...p.brief.declaration,commands:[command]}},
-    reservations:[measured],commands:[receipt],lineage:[{kind:'command' as const,receipt},{kind:'checkpoint' as const,checkpoint}]};
-  expect(await decidePublication(journal,current,checkpoint,{preserved:true,artifacts:[],detail:''}))
-    .toMatchObject({ok:true,value:{status:'complete'}});
-  const unknown={key:{...key,context:'f'.repeat(64)},identity:'Check',
-    invocation:{...invocation,address:{...invocation.address,attempt:'Interrupted'}},state:'closed-unmeasured' as const};
-  for (const address of [unknown.invocation.address, invocation.address]) {
-    const previous = address === invocation.address ? measured
-      : {...measured,invocation:{...invocation,address:{...invocation.address,attempt:'Older'}}};
-    const result = await decidePublication(journal,{...current,reservations:[previous,
-      {...unknown,invocation:{...invocation,address}}]},checkpoint,{preserved:true,artifacts:[],detail:''});
-    expect(result).toMatchObject({ok:true,value:{status:'incomplete',reason:'command_unfinished',
-      detail:expect.not.stringContaining('flowcrew resume')}});
-    if (result.ok) expect(result.value.detail).toContain(JSON.stringify(address));
-  }
-});
-
-
-it('spent requests belong to the reserving attempt across corrections and resumes', () => {
-  const p=coreProjection(), address={run:'Run',stage:'gate',attempt:'Interrupted',invocation:1};
-  const invocation={charge:'command' as const,address:{kind:'stage' as const,...address}};
-  const reservation={identity:'Check',key:{tree:'a'.repeat(64),declaration:'b'.repeat(64),inputHashes:[],context:'c'.repeat(64)},
-    invocation,state:'closed-unmeasured' as const};
-  const projection={...p,reservations:[reservation],attempts:[],checkpoints:[],invocations:[invocation]};
-  const resume={seq:2,payload:{type:'control_intent',intent:{id:'Resume',kind:'resume',run:'Run',unit:p.launch.unit,expectedCursor:1}}};
-  const spent = (candidate: typeof address) => commandInterrupted(projection,candidate,'Check');
-  expect(spent(address)).toBe(true);
-  expect(spent({...address,invocation:2})).toBe(true);
-  for(const candidate of [{...address,attempt:'Next'}, {...address,stage:'other'}, {...address,run:'Other'}])
-    expect(spent(candidate)).toBe(false);
-  projection.intents.push(resume.payload.intent as never);
-  expect(spent(address)).toBe(true);
-  expect(spent({...address,attempt:'Next'})).toBe(false);
-  projection.reservations.push({...reservation,invocation:{...invocation,address:{...invocation.address,attempt:'Next'}}});
-  expect(spent({...address,attempt:'Next'})).toBe(true);
-});
-
-it.each([false,true])('required failure disposition considers the whole set: reverse=%s', async reverse => {
-  const p=coreProjection(true),checkpoint=p.checkpoints.at(-1)!,ref=checkpoint.manifest;
-  const commands=['Measured','Interrupted'].map(id=>({id,argv:['synthetic-check'],env:{},inputs:[],required:true}));
-  const key={tree:checkpoint.tree,declaration:commandDeclarationIdentity(commands[0]),inputHashes:[],context:'d'.repeat(64),generation:{...ref,sha256:checkpoint.tree}};
-  const receipt={key,command:'Measured',execution:{state:'complete' as const,exit:7},stdout:ref,stderr:ref,before:checkpoint.tree,
-    after:checkpoint.tree,delta:ref,spent:{durationMs:1}};
-  const invocation={charge:'command' as const,address:{kind:'stage' as const,...checkpoint.address}};
-  const measured={key,identity:'Measured',state:'committed' as const,invocation,receipt};
-  const unknown={key:{...key,context:'f'.repeat(64)},identity:'Interrupted',state:'closed-unmeasured' as const,invocation};
-  const current={...p,brief:{...p.brief,declaration:{...p.brief.declaration,commands:reverse?[...commands].reverse():commands}},
-    reservations:[measured,unknown],commands:[receipt],lineage:[{kind:'command' as const,receipt},{kind:'checkpoint' as const,checkpoint}]};
-  const result=await decidePublication(journal,current,checkpoint,{preserved:true,artifacts:[],detail:''});
-  expect(result).toMatchObject({ok:true,value:{status:'incomplete',reason:'command_nonzero'}});
-  if(result.ok){expect(result.value.detail).toContain('Measured: exit 7');expect(result.value.detail).toContain('Interrupted: interrupted request');
-    expect(result.value.detail).not.toContain('flowcrew resume');}
-  const interrupted=await decidePublication(journal,{...current,reservations:[unknown,{...unknown,identity:'Measured'}],commands:[],lineage:[]},
-    checkpoint,{preserved:true,artifacts:[],detail:''});
-  expect(interrupted).toMatchObject({ok:true,value:{status:'incomplete',reason:'command_unfinished',detail:expect.not.stringContaining('flowcrew resume')}});
-});
-
-it.each([false,true])('publication reason is canonical across terminal failures: reverse=%s', async reverse => {
-  const p=coreProjection(true),checkpoint=p.checkpoints.at(-1)!,ref=checkpoint.manifest;
-  const commands=['Measured','Missing'].map(id=>({id,argv:['synthetic-check'],env:{},inputs:[],required:true}));
-  const key={tree:checkpoint.tree,declaration:commandDeclarationIdentity(commands[0]),inputHashes:[],context:'d'.repeat(64),generation:{...ref,sha256:checkpoint.tree}};
-  const receipt={key,command:'Measured',execution:{state:'complete' as const,exit:7},stdout:ref,stderr:ref,before:checkpoint.tree,
-    after:checkpoint.tree,delta:ref,spent:{durationMs:1}};
-  const invocation={charge:'command' as const,address:{kind:'stage' as const,...checkpoint.address}};
-  const current={...p,brief:{...p.brief,declaration:{...p.brief.declaration,commands:reverse?[...commands].reverse():commands}},
-    reservations:[{key,identity:'Measured',state:'committed' as const,invocation,receipt}],commands:[receipt],
-    lineage:[{kind:'command' as const,receipt},{kind:'checkpoint' as const,checkpoint}]};
-  const result=await decidePublication(journal,current,checkpoint,{preserved:true,artifacts:[],detail:''});
-  expect(result).toMatchObject({ok:true,value:{status:'incomplete',reason:'command_missing'}});
-  if(result.ok)expect(result.value.detail).toBe('Missing: missing applicable committed receipt for delivery tree; Measured: exit 7');
-});
-
-it.each(['closed-unmeasured','signalled'] as const)('failed output preservation precedes unfinished command evidence: %s', async kind => {
-  const p=coreProjection(true),checkpoint=p.checkpoints.at(-1)!;
-  const command={id:'Check',argv:['synthetic-check'],env:{},inputs:[],required:true};
-  const invocation={charge:'command' as const,address:{kind:'stage' as const,...checkpoint.address}};
-  const ref=checkpoint.manifest;
-  const key={tree:checkpoint.tree,declaration:commandDeclarationIdentity(command),inputHashes:[],context:'d'.repeat(64),generation:{...ref,sha256:checkpoint.tree}};
-  const receipt={key,command:'Check',execution:{state:'unfinished' as const,reason:'signalled' as const,signal:'SIGTERM'},
-    stdout:ref,stderr:ref,before:checkpoint.tree,after:checkpoint.tree,delta:ref,spent:{durationMs:1}};
-  const current={...p,brief:{...p.brief,declaration:{...p.brief.declaration,commands:[command]}},
-    reservations:[kind==='signalled'?{key,identity:'Check',state:'committed' as const,invocation,receipt}
-      :{key,identity:'Check',state:'closed-unmeasured' as const,invocation}],
-    commands:kind==='signalled'?[receipt]:[],
-    lineage:kind==='signalled'?[{kind:'command' as const,receipt},{kind:'checkpoint' as const,checkpoint}]:[]};
-  const result=await decidePublication(journal,current,checkpoint,{preserved:false,artifacts:[],detail:'Output bytes not preserved'});
-  expect(result).toMatchObject({ok:true,value:{status:'incomplete',reason:'outputs_unpreserved'}});
-  if(result.ok){expect(result.value.detail).toContain(kind==='signalled'?`Check: ${JSON.stringify(receipt.execution)}`:'Check: interrupted request');
-    expect(result.value.detail).toContain('Output bytes not preserved');
-    expect(result.value.detail).not.toContain('flowcrew resume');}
-
-});
-
-it.each(['accepted','unapplied','rejected_repairable'] as const)('a pending gate retires applicability of its %s review and repair return',outcome=>{
-  const p=completedDecisionFixture();
-  const receipt=p.attempts[0];
-  const answer=receipt.answer!;
-  const changed={...p,stageStates:p.stageStates.map(state=>state.stage === 'gate' ? {...state,state:'pending' as const} : state),
-    attempts:[{...receipt,answer:answer.kind === 'gate' ? {...answer,answer:{...answer.answer,outcome:outcome === 'rejected_repairable' ? outcome : 'accepted' as const}} : answer}],
-    transitions:outcome === 'unapplied' ? [] : p.transitions.map(transition=>({...transition,outcome:outcome === 'rejected_repairable' ? outcome : 'accepted' as const,next:outcome === 'rejected_repairable' ? 'repair' : null}))};
-  expect(decideNext(changed)).toMatchObject({ok:true,value:{kind:'stage',stage:{id:'gate'}}});
-});
-it('pending guidance chooses an author before delivery; the addressed native delivery releases it',()=>{
-  const p=completedDecisionFixture(),address=p.attempts[0].address;
-  const guide={id:'Guide',kind:'guide' as const,run:p.run,unit:p.launch.unit,expectedCursor:p.cursor,
-    intervention:{kind:'guide' as const,address,content:p.brief.bytes}};
-  expect(decideNext({...p,intents:[guide]})).toMatchObject({ok:true,value:{kind:'stage',stage:{id:'work'},context:{purpose:'work',final:false}}});
-  expect(decideNext({...p,intents:[guide],guideDeliveries:[{guide:'Guide',invocation:{...address,stage:'work'}}]})).toMatchObject({ok:true,value:{kind:'publication'}});
+it('delivers a passing tree as complete and anything else as incomplete with the check output', () => {
+  expect(deliveryConclusion(run({ checks: ['passed', 'failed'] }), preserved, true, failure))
+    .toEqual({ status: 'complete', reason: 'completed', detail: 'Run time limit reached. Delivery is the tree of round 1, which passed the check.' });
+  expect(deliveryConclusion(run({ checks: ['none'] }), preserved, false, failure))
+    .toEqual({ status: 'complete', reason: 'completed', detail: 'Delivery is the tree of round 1; the brief declares no required command.' });
+  expect(deliveryConclusion(run({ checks: ['failed'] }), preserved, true, failure)).toEqual({ status: 'incomplete', reason: 'command_nonzero',
+    detail: 'Run time limit reached. No round passed the check. Delivery is the current tree.\nCheck: exit 1' });
+  expect(deliveryConclusion(run({ checks: ['none'], silent: true }), preserved, true, { reason: 'attempt_failed', detail: 'No command' }))
+    .toEqual({ status: 'incomplete', reason: 'attempt_failed',
+      detail: 'Run time limit reached. No final answer vouches for the tree. Delivery is the current tree.\nNo command' });
+  expect(deliveryConclusion(run({ checks: ['passed'] }), { preserved: false, artifacts: [], detail: 'Output missing: final.json' }, false, failure))
+    .toEqual({ status: 'incomplete', reason: 'outputs_unpreserved', detail: 'Output missing: final.json' });
 });

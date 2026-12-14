@@ -2,9 +2,9 @@ import { DatabaseSync } from 'node:sqlite';
 import { existsSync } from 'node:fs';
 import { execFileSync, spawn, spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { access, chmod, cp, mkdir, mkdtemp, readFile, readdir, rm, stat, symlink, lstat, writeFile } from 'node:fs/promises';
+import { access, chmod, cp, mkdir, mkdtemp, readFile, readdir, rename, rm, stat, symlink, lstat, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
-import { join, resolve } from 'node:path';
+import { dirname, join, resolve } from 'node:path';
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import { main, executeOperation, type MainContext } from '../../dist-rewrite/ops/main.js';
 import * as state from '../../dist-rewrite/records/state.js';
@@ -13,6 +13,7 @@ import * as host from '../../dist-rewrite/host/process.js';
 import * as evidence from '../../dist-rewrite/records/evidence.js';
 import { readEvidence } from '../../dist-rewrite/records/evidence.js';
 import { openJournal, readEvents, readProjection } from '../../dist-rewrite/records/state.js';
+import { publicTestTimeoutMs } from './fixtures/public-cli.mjs';
 
 
 // The public entry end to end, as an operator uses it. Every lifecycle action goes through `main`; the provider is a test-owned
@@ -34,7 +35,7 @@ async function invoke(...args: string[]) {
 const route = 'app/[id]/page.tsx';
 const declaration = { criteria: [{ id: 'delivered', text: 'The page is rewritten.' }],
   inputs: [{ id: 'page', path: route, kind: 'file', frozen: false }], outputs: [{ path: route, kind: 'file', existing: 'update' }],
-  commands: [], results: [], allowBlocked: false };
+  commands: [], results: [], allowBlocked: false, review: true };
 const briefBytes = Buffer.concat([Buffer.from([0xef, 0xbb, 0xbf]),
   Buffer.from(('---\n' + JSON.stringify(declaration) + '\n---\n# Rewrite the page\nKeep it short.\n').replaceAll('\n', '\r\n'))]);
 
@@ -45,17 +46,17 @@ beforeEach(async () => {
   await mkdir(bin);
   await writeFile(join(source, route), 'original page\n'); await writeFile(join(source, 'app', 'd', 'page.tsx'), 'sibling a glob would match\n');
   await writeFile(join(root, 'brief.md'), briefBytes);
-  await writeFile(join(root, 'config.json'), JSON.stringify({ roles: ['plan', 'work', 'gate'].map(id => ({ id, description: id,
-    prompt: 'Return ' + id, backend: 'claude', model: 'synthetic', effort: 'low' })) }));
+  await writeFile(join(root, 'config.json'), JSON.stringify({ roles: ['plan', 'work', 'review'].map(id => ({ id, description: id,
+    backend: 'claude', model: 'synthetic', effort: 'low' })) }));
   await cp(new URL('./fixtures/provider-protocol.mjs', import.meta.url), join(bin, 'provider-protocol.mjs'));
   await writeFile(join(bin, 'package.json'), '{"type":"module"}\n');
-  // Author: rewrite the route file and say so; gate: wait to be cancelled. No model is ever called.
+  // Author: rewrite the route file and say so; review: wait to be cancelled. No model is ever called.
   await writeFile(join(bin, 'claude'), `#!${process.execPath}
 import fs from 'node:fs';
 import { providerProtocol, nativePrompt } from './provider-protocol.mjs';
 await providerProtocol('claude', async message => {
   const prompt = nativePrompt('claude', message);
-  if (prompt.kind === 'gate') { fs.writeFileSync(${JSON.stringify(join(root, 'gate-reached'))}, 'yes'); await new Promise(() => {}); }
+  if (prompt.kind === 'review') { fs.writeFileSync(${JSON.stringify(join(root, 'review-reached'))}, 'yes'); await new Promise(() => {}); }
   fs.writeFileSync(${JSON.stringify(route)}, 'rewritten page\\n');
   fs.writeFileSync('app/d/page.tsx', 'changed sibling\\n'); // not declared: only a pattern reading of the route path would take it
   const answer = { status: 'delivered', summary: 'Rewrote the page', caveats: [], remainingWork: [], blocks: null };
@@ -162,6 +163,380 @@ it('setup records the run; status shows its digest and project; the brief prints
   expect(await readFile(join(source, route), 'utf8')).toBe('original page\n');
 }, 120_000);
 
+it.each(['complete', 'cancel', 'interrupted cancel'])('keeps improving over fresh author sessions and retains the last passing tree on %s', async mode => {
+  const cancel = mode.includes('cancel');
+  const outside = join(root, 'exact-output'), entered = join(root, 'later-author');
+  const template = join(context.environment.HOME, '.config', 'flowcrew', 'templates', 'research');
+  const prompts = { work: Buffer.from('Write the measured result.\r\n'), review: Buffer.from('Review the measured result.\n') };
+  await mkdir(template, { recursive: true });
+  for (const [purpose, bytes] of Object.entries(prompts)) await writeFile(join(template, purpose + '.md'), bytes);
+  // The run time only bounds the rounds here: every session claims or is cancelled long before it ends.
+  const metadata = { ...declaration, review: false, runDurationMs: publicTestTimeoutMs,
+    outputs: [...declaration.outputs, { path: outside, kind: 'file', existing: 'create' }],
+    results: [{ id: 'again', text: 'Another improvement is worthwhile.', continue: true }, { id: 'done', text: 'Finish.' }],
+    commands: [{ id: 'Measure', required: true, inputs: [], env: {},
+      argv: [process.execPath, '-e', `process.stdout.write(require('node:fs').readFileSync(${JSON.stringify(route)}))`] }] };
+  const brief = join(root, 'brief.md');
+  if (!cancel) execFileSync('git', ['init', '-q', root], { env: { PATH: process.env.PATH } }); // The project is a subdirectory of a Git work tree.
+  await writeFile(brief, '---\n' + JSON.stringify(metadata) + '\n---\nRepeat the measured work.\n');
+  await writeFile(join(bin, 'claude'), `#!${process.execPath}
+import fs from 'node:fs';
+import assert from 'node:assert/strict';
+import { providerProtocol, nativePrompt } from './provider-protocol.mjs';
+const route = ${JSON.stringify(route)}, outside = ${JSON.stringify(outside)};
+await providerProtocol('claude', async message => {
+  const prompt = nativePrompt('claude', message);
+  assert.equal(prompt.kind, 'work');
+  assert.equal(prompt.instruction, 'Write the measured result.');
+  assert(message.includes('Repeat the measured work.'));
+  assert(message.includes('claiming it asks for another round once the check passes'));
+  // A passing round hands the next session the tree and nothing else.
+  assert(!process.argv.includes('--resume') && !process.argv.includes('--continue'));
+  assert.deepEqual(message.match(/^## .*$/gm), ['## Criteria', '## Results', '## Declared inputs', '## Declared outputs', '## Declared commands',
+    '## Remaining time', '## Working copy']);
+  const found = fs.readFileSync(route, 'utf8');
+  const round = found === 'original page\\n' ? 1 : Number(/candidate (\\d+)/.exec(found)[1]) + 1;
+  fs.writeFileSync(route, 'candidate ' + round + '\\n');
+  fs.writeFileSync(outside, 'external ' + round);
+  if (round === 2 && ${cancel}) {
+    fs.writeFileSync('unaccepted.txt', 'later write');
+    fs.writeFileSync(${JSON.stringify(entered)}, 'yes');
+    await new Promise(() => {});
+  }
+  const answer = {status:'delivered',summary:'Recorded candidate ' + round,caveats:[],remainingWork:[],blocks:null,result:round === 3 ? 'done' : 'again'};
+  console.log(JSON.stringify({type:'result',subtype:'success',is_error:false,structured_output:{kind:prompt.kind,answer},
+    usage:{input_tokens:1,output_tokens:1},total_cost_usd:0}));
+});`, { mode: 0o755 });
+  const prepared = await invoke('setup', brief, '--config', join(root, 'config.json'), '--template', 'research');
+  expect(prepared.exit, prepared.stderr).toBe(0);
+  const { run } = prepared.json();
+  const project = join(context.storeRoot, 'work', run, 'project');
+  const round = mode === 'complete' ? 3 : 1;
+  try {
+    expect(prepared.json().template).toEqual({ name: 'research', source: 'user', path: template,
+      digest: sha(Buffer.concat([Buffer.from(prompts.work.length + ':'), prompts.work, prompts.review])) });
+    for (const [purpose, bytes] of Object.entries(prompts)) {
+      expect(await readFile(join(context.storeRoot, 'pins', run, 'config', 'template', purpose + '.md'))).toEqual(bytes);
+      await writeFile(join(template, purpose + '.md'), 'Changed after setup.');
+    }
+    const started = await invoke('start', run);
+    expect(started.exit, started.stderr).toBe(0);
+    const journal = get(await openJournal({ database: join(context.home, 'state.sqlite'), storeRoot: context.storeRoot, run }, 'read'));
+    if (cancel) {
+      await vi.waitFor(() => expect(existsSync(entered)).toBe(true), { timeout: publicTestTimeoutMs, interval: 250 });
+      if (mode === 'interrupted cancel') {
+        const owner = get(state.readHostState(journal)).observation!.owner!;
+        expect(await host.observeController(owner)).toBe('active');
+        process.kill(owner.pid, 'SIGKILL');
+        await vi.waitFor(async () => expect(await host.observeController(owner)).toBe('inactive'));
+      }
+      const cancelled = await invoke('cancel', run);
+      expect(cancelled.exit, cancelled.stderr).toBe(0);
+      expect(cancelled.json().observation.state).toBe('inactive');
+      expect(existsSync(join(project, 'unaccepted.txt'))).toBe(false);
+    }
+    const status = cancel ? 'cancelled' : 'complete';
+    await vi.waitFor(async () => {
+      expect(get(await readProjection(journal)).status).toBe(status);
+      expect(await readFile(join(project, route), 'utf8')).toBe(`candidate ${round}\n`);
+      expect(await readFile(outside, 'utf8')).toBe(`external ${round}`);
+    }, { timeout: publicTestTimeoutMs, interval: 250 });
+    expect((await invoke('status', run)).json()).toMatchObject({ acceptedRound: round, status,
+      ...(cancel ? {} : { delivery: { check: 'passed', review: 'none' }, authorResult: 'done' }) });
+    const projection = get(await readProjection(journal));
+    if (!cancel) {
+      expect(projection.attempts.map(attempt => attempt.address.stage)).toEqual(['work', 'work', 'work']);
+      expect(projection.commands.map(command => command.execution)).toEqual(Array(3).fill({ state: 'complete', exit: 0 }));
+    }
+  } finally { await reclaimed(run); }
+  expect(await readFile(join(context.storeRoot, 'deliveries', run, 'project', route), 'utf8')).toBe(`candidate ${round}\n`);
+}, 2 * publicTestTimeoutMs);
+
+// Wall-clock ends are the real wiring this case owns: the author and its detached descendant are stopped at the deadline, and the check of
+// the tree it left starts after it and runs to its own exit; its declared durationMs, which it passes, is recorded as a notice and stops
+// nothing. Only the author's own start-up must fit inside the box. The order-sensitive run-limit sequences run on the injected clock in
+// spec/native/rewrite-core-delivery.test.ts.
+it('stops the author at the run limit, checks the tree it left past the limit and delivers it as passed', async () => {
+  const box = 60_000;
+  await writeFile(join(root, 'brief.md'), '---\n' + JSON.stringify({
+    ...declaration, review: false, runDurationMs: box,
+    commands: [{id:'Measure',required:true,inputs:[],env:{},durationMs:1_000,argv:[process.execPath,'-e',
+      `setTimeout(() => process.exit(require('node:fs').readFileSync(${JSON.stringify(route)}, 'utf8') === 'stopped' ? 0 : 1), 3_000)`]}],
+  }) + '\n---\nMeasure the candidate.\n');
+  await writeFile(join(bin, 'claude'), `#!${process.execPath}
+import fs from 'node:fs';
+import assert from 'node:assert/strict';
+import { spawn } from 'node:child_process';
+import { providerProtocol, nativePrompt } from './provider-protocol.mjs';
+await providerProtocol('claude', async message => {
+  const remaining = Number(/^(\\d+) ms of run time remain/.exec(nativePrompt('claude', message).section('Remaining time'))[1]);
+  assert(remaining <= ${box} && remaining > 0);
+  fs.writeFileSync(${JSON.stringify(route)},'stopped');
+  fs.writeFileSync('partial','retained at the time box');
+  const child = spawn(process.execPath, ['-e','setInterval(() => {}, 50)'], {detached:true,stdio:'ignore'});
+  fs.writeFileSync('descendant', String(child.pid));
+  await new Promise(() => {});
+});`, {mode:0o755});
+  const prepared = await invoke('setup',join(root,'brief.md'),'--config',join(root,'config.json'));
+  expect(prepared.exit, prepared.stderr).toBe(0);
+  const {run} = prepared.json(), project = join(context.storeRoot,'work',run,'project');
+  const journal = get(await openJournal({database:join(context.home,'state.sqlite'),storeRoot:context.storeRoot,run},'read'));
+  try {
+    const started = await invoke('start',run);
+    expect(started.exit,started.stderr).toBe(0);
+    await vi.waitFor(async () => expect(['complete','incomplete','parked','failed']).toContain(
+      get(await readProjection(journal)).status), {timeout:publicTestTimeoutMs, interval:500});
+    expect((await invoke('status',run)).json()).toMatchObject({status:'complete',acceptedRound:1,
+      delivery:{check:'passed',review:'none'},checks:[{id:'Measure',exit:0}]});
+    const p = get(await readProjection(journal));
+    expect(p.conclusion?.detail).toBe('Run time limit reached. Delivery is the tree of round 1, which passed the check.');
+    expect(p.attempts.map(item=>item.ending)).toEqual(['time_box']);
+    expect(p.commands.map(command=>command.execution)).toEqual([{state:'complete',exit:0}]);
+    const events = get(await readEvents(journal,0));
+    expect(events.filter(event => event.payload.type === 'command_limit')).toHaveLength(1);
+    // The launch timer stops the running author and nothing else.
+    const stopped = events.filter(event => event.payload.type === 'process' && event.payload.receipt.terminationCause !== undefined);
+    expect(stopped).toEqual([expect.objectContaining({payload:expect.objectContaining({receipt:expect.objectContaining({
+      state:'closed',terminationCause:'duration',guarantee:expect.stringMatching(/^(marker|cgroup)$/),
+    })})})]);
+    const child = await readFile(join(project,'descendant'),'utf8');
+    const alive = spawnSync('ps',['-o','stat=','-p',child],{encoding:'utf8'}).stdout.trim();
+    expect(!alive || alive.startsWith('Z'), 'the time-boxed descendant is still running').toBe(true);
+    expect(await readFile(join(project,route),'utf8')).toBe('stopped');
+    expect(existsSync(join(project,'partial'))).toBe(true);
+  } finally { await reclaimed(run); }
+  expect(await readFile(join(context.storeRoot,'deliveries',run,'project',route),'utf8')).toBe('stopped');
+}, 2 * publicTestTimeoutMs);
+
+// The command runs longer than the whole box and then fails, so it ends past the limit however long the author took to start: nothing
+// here has to fit inside the box. A second round would have to, so that sequence runs on the injected clock in
+// spec/native/rewrite-core-delivery.test.ts.
+it('lets a required command outlive the run limit, takes its own exit and starts no round after it', async () => {
+  const box = 60_000;
+  await writeFile(join(root, 'brief.md'), '---\n' + JSON.stringify({
+    ...declaration, review: false, runDurationMs: box,
+    commands: [{id:'Measure',required:true,inputs:[],env:{},argv:[process.execPath,'-e', `setTimeout(() => process.exit(1), ${box + 1_000})`]}],
+  }) + '\n---\nMeasure the candidate.\n');
+  await writeFile(join(bin, 'claude'), `#!${process.execPath}
+import fs from 'node:fs';
+import { providerProtocol, nativePrompt } from './provider-protocol.mjs';
+await providerProtocol('claude', async message => {
+  fs.writeFileSync(${JSON.stringify(route)}, 'candidate');
+  const answer = {status:'delivered',summary:'Recorded a candidate',caveats:[],remainingWork:[],blocks:null};
+  console.log(JSON.stringify({type:'result',subtype:'success',is_error:false,structured_output:{kind:nativePrompt('claude', message).kind,answer},
+    usage:{input_tokens:1,output_tokens:1},total_cost_usd:0}));
+});`, {mode:0o755});
+  const prepared = await invoke('setup',join(root,'brief.md'),'--config',join(root,'config.json'));
+  expect(prepared.exit, prepared.stderr).toBe(0);
+  const {run} = prepared.json();
+  const journal = get(await openJournal({database:join(context.home,'state.sqlite'),storeRoot:context.storeRoot,run},'read'));
+  try {
+    const started = await invoke('start',run);
+    expect(started.exit,started.stderr).toBe(0);
+    await vi.waitFor(async () => expect(['complete','incomplete','parked','failed']).toContain(
+      get(await readProjection(journal)).status), {timeout:publicTestTimeoutMs, interval:500});
+    expect((await invoke('status',run)).json()).toMatchObject({status:'incomplete',stopReason:'command_nonzero',
+      delivery:{check:'not_passed',review:'none'},checks:[{id:'Measure',exit:1}]});
+    const p = get(await readProjection(journal));
+    expect(p.rounds?.map(round=>round.check)).toEqual(['failed']);
+    expect(p.commands.map(command=>command.execution)).toEqual([{state:'complete',exit:1}]);
+    expect(p.attempts).toHaveLength(1);
+    expect(p.conclusion?.detail).toContain('Run time limit reached. No round passed the check. Delivery is the current tree.');
+  } finally { await reclaimed(run); }
+}, 2 * publicTestTimeoutMs);
+
+it.each([
+  ['a symlink in the delivered round', "if (round === '1') link();", 'incomplete', { check: 'passed', unreadable: ['report.md'] }],
+  ['a symlink in a later round that failed', "if (round === '2') link();", 'complete', { check: 'passed' }],
+  ['unreadable for its own account', "fs.chmodSync('report.md', fs.statSync('report.md').mode & 0o377);", 'parked', { check: 'not_passed' }],
+] as const)('an output left as %s does not withhold the delivery', async (_name, spoil, ending, expected) => {
+  await writeFile(join(root, 'brief.md'), '---\n' + JSON.stringify({ ...declaration, review: false,
+    outputs: [...declaration.outputs, { path: 'report.md', kind: 'file', existing: 'create' }],
+    results: [{ id: 'again', text: 'Another round is worthwhile.', continue: true }, { id: 'last', text: 'Nothing is left.' }],
+    commands: [{ id: 'Round1', required: true, inputs: [], env: {}, argv: [process.execPath, '-e',
+      `process.exit(require('node:fs').readFileSync(${JSON.stringify(route)}, 'utf8').includes('round 1') ? 0 : 1)`] }],
+  }) + '\n---\nWrite the report.\n');
+  await writeFile(join(bin, 'claude'), `#!${process.execPath}
+import fs from 'node:fs';
+import { providerProtocol, nativePrompt } from './provider-protocol.mjs';
+await providerProtocol('claude', async message => {
+  const round = fs.readFileSync(${JSON.stringify(route)}, 'utf8') === 'original page\\n' ? '1' : '2';
+  fs.writeFileSync(${JSON.stringify(route)}, 'round ' + round + '\\n');
+  const link = () => { fs.renameSync('report.md', 'report-v2.md'); fs.symlinkSync('report-v2.md', 'report.md'); };
+  fs.rmSync('report.md', { force: true }); fs.writeFileSync('report.md', 'report\\n');
+  ${spoil}
+  const answer = { status: 'delivered', summary: 'Wrote round ' + round, caveats: [], remainingWork: [], blocks: null,
+    result: '${ending === 'complete' ? 'again' : 'last'}' };
+  console.log(JSON.stringify({ type: 'result', subtype: 'success', is_error: false, structured_output: { kind: nativePrompt('claude', message).kind, answer },
+    usage: { input_tokens: 1, output_tokens: 1 }, total_cost_usd: 0 }));
+});`, { mode: 0o755 });
+  const prepared = await invoke('setup', join(root, 'brief.md'), '--config', join(root, 'config.json'));
+  expect(prepared.exit, prepared.stderr).toBe(0);
+  const { run } = prepared.json();
+  const started = await invoke('start', run); expect(started.exit, started.stderr).toBe(0);
+  const status = async () => (await invoke('status', run)).json();
+  await vi.waitFor(async () => expect((await status()).status).toBe(ending), { timeout: publicTestTimeoutMs, interval: 500 });
+  const exit = expected.check === 'passed' ? 0 : null; // the unreadable tree stops the round before any command runs
+  expect((await status()).checks).toEqual([{ id: 'Round1', exit }]);
+  await reclaimed(run);
+  const { deliveryPaths, delivery, checks } = await status();
+  expect(checks).toEqual([{ id: 'Round1', exit }]);
+  const manifest = JSON.parse(await readFile(join(deliveryPaths.directory, 'manifest.json'), 'utf8'));
+  expect({ check: delivery.check, ...(manifest.unreadable ? { unreadable: manifest.unreadable } : {}) }).toEqual(expected);
+  expect(manifest.outputs.map((output: { path: string }) => output.path)).toEqual('unreadable' in expected ? [route] : [route, 'report.md']);
+  expect(await readFile(deliveryPaths.patch, 'utf8')).toContain('+round 1');
+}, 2 * publicTestTimeoutMs);
+
+// pytest had run in the source before setup: its cache directory ignores itself, so Git never tracks it.
+it('delivers a patch of the changed tracked file only when the source holds a self-ignored cache, and git apply --3way takes it', async () => {
+  const git = (...args: string[]) => execFileSync('git', ['-C', source, '-c', 'user.name=T', '-c', 'user.email=t@example.com', ...args],
+    { encoding: 'utf8', env: { PATH: process.env.PATH } });
+  git('init', '-q'); git('add', '.'); git('commit', '-qm', 'base');
+  const cache = join(source, '.pytest_cache');
+  await mkdir(join(cache, 'v', 'cache'), { recursive: true });
+  await writeFile(join(cache, '.gitignore'), '# Created by pytest automatically.\n*\n');
+  await writeFile(join(cache, 'v', 'cache', 'nodeids'), '[]');
+  await writeFile(join(root, 'brief.md'), '---\n' + JSON.stringify({ ...declaration, review: false }) + '\n---\nRewrite the page.\n');
+  await writeFile(join(bin, 'claude'), `#!${process.execPath}
+import fs from 'node:fs';
+import { providerProtocol, nativePrompt } from './provider-protocol.mjs';
+await providerProtocol('claude', async message => {
+  fs.writeFileSync(${JSON.stringify(route)}, 'rewritten page\\n');
+  const answer = { status: 'delivered', summary: 'Rewrote the page', caveats: [], remainingWork: [], blocks: null };
+  console.log(JSON.stringify({ type: 'result', subtype: 'success', is_error: false, structured_output: { kind: nativePrompt('claude', message).kind, answer },
+    usage: { input_tokens: 1, output_tokens: 1 }, total_cost_usd: 0 }));
+});`, { mode: 0o755 });
+  const prepared = await invoke('setup', join(root, 'brief.md'), '--config', join(root, 'config.json'));
+  expect(prepared.exit, prepared.stderr).toBe(0);
+  const { run } = prepared.json();
+  const started = await invoke('start', run); expect(started.exit, started.stderr).toBe(0);
+  const status = async () => (await invoke('status', run)).json();
+  await vi.waitFor(async () => expect((await status()).status).toBe('complete'), { timeout: publicTestTimeoutMs, interval: 500 });
+  const { patch } = (await status()).deliveryPaths;
+  expect((await readFile(patch, 'utf8')).match(/^diff --git .*$/gm)).toEqual([`diff --git a/${route} b/${route}`]);
+  git('apply', '--3way', patch);
+  expect(git('diff', '--cached', '--name-only').trim()).toBe(route);
+  expect(await readFile(join(source, route), 'utf8')).toBe('rewritten page\n');
+  expect(await readFile(join(cache, 'v', 'cache', 'nodeids'), 'utf8')).toBe('[]');
+  for (const command of ['cancel', 'land']) { const ended = await invoke(command, run); expect(ended.exit, ended.stderr).toBe(0); }
+}, 2 * publicTestTimeoutMs);
+
+// Real provider streams that report a failure. The engine reads no event to decide what happens next: it looks at the tree.
+it('checks the tree of a Claude author that used a tool and then reported error_max_structured_output_retries', async () => {
+  await writeFile(join(root, 'brief.md'), '---\n' + JSON.stringify({ ...declaration, review: false,
+    commands: [{id:'Measure',required:true,inputs:[],env:{},argv:[process.execPath,'-e',
+      `process.exit(require('node:fs').readFileSync(${JSON.stringify(route)}, 'utf8') === 'rewritten' ? 0 : 1)`]}],
+  }) + '\n---\nRewrite the page.\n');
+  await writeFile(join(bin, 'claude'), `#!${process.execPath}
+import fs from 'node:fs';
+import { providerProtocol } from './provider-protocol.mjs';
+await providerProtocol('claude', async () => {
+  console.log(JSON.stringify({type:'assistant',message:{content:[{type:'tool_use',id:'one',name:'Write',input:{}}]}}));
+  fs.writeFileSync(${JSON.stringify(route)}, 'rewritten');
+  console.log(JSON.stringify({type:'result',subtype:'error_max_structured_output_retries',is_error:true,
+    usage:{input_tokens:1,output_tokens:1},total_cost_usd:0}));
+});`, {mode:0o755});
+  const prepared = await invoke('setup',join(root,'brief.md'),'--config',join(root,'config.json'));
+  expect(prepared.exit, prepared.stderr).toBe(0);
+  const {run} = prepared.json();
+  const journal = get(await openJournal({database:join(context.home,'state.sqlite'),storeRoot:context.storeRoot,run},'read'));
+  try {
+    const started = await invoke('start',run);
+    expect(started.exit,started.stderr).toBe(0);
+    await vi.waitFor(async () => expect(['complete','incomplete','parked','failed']).toContain(
+      get(await readProjection(journal)).status), {timeout:publicTestTimeoutMs, interval:250});
+    const status = (await invoke('status',run)).json();
+    expect(status).toMatchObject({status:'complete',delivery:{check:'passed',review:'none'}});
+    expect(status).not.toHaveProperty('authorResult');
+    const p = get(await readProjection(journal));
+    expect(p.attempts.map(item=>item.ending)).toEqual(['provider_unknown']);
+    expect(p.commands.map(command=>command.execution)).toEqual([{state:'complete',exit:0}]);
+  } finally { await reclaimed(run); }
+}, 2 * publicTestTimeoutMs);
+
+// The failed turn's process outlives the run limit, so the receipt says time_box. Nothing was written and nothing can be checked.
+it('does not complete a run with no required command whose Codex turn failed and wrote nothing, even past the run limit', async () => {
+  await writeFile(join(root, 'brief.md'), '---\n' + JSON.stringify({ ...declaration, review: false, runDurationMs: 8_000 })
+    + '\n---\nRewrite the page.\n');
+  await writeFile(join(bin, 'codex'), `#!${process.execPath}
+import fs from 'node:fs';
+fs.readFileSync(0, 'utf8');
+console.log(JSON.stringify({type:'turn.failed',error:{message:'synthetic'}}));
+setInterval(() => {}, 1000);
+`, {mode:0o755});
+  const prepared = await invoke('setup',join(root,'brief.md'),'--config',join(root,'config.json'),'--backend','codex');
+  expect(prepared.exit, prepared.stderr).toBe(0);
+  const {run} = prepared.json();
+  const journal = get(await openJournal({database:join(context.home,'state.sqlite'),storeRoot:context.storeRoot,run},'read'));
+  try {
+    const started = await invoke('start',run);
+    expect(started.exit,started.stderr).toBe(0);
+    await vi.waitFor(async () => expect(['complete','incomplete','parked','failed']).toContain(
+      get(await readProjection(journal)).status), {timeout:publicTestTimeoutMs, interval:250});
+    expect((await invoke('status',run)).json()).toMatchObject({status:'incomplete',delivery:{check:'none',review:'none'}});
+    const p = get(await readProjection(journal));
+    expect(p.attempts.map(item=>item.ending)).toEqual(['time_box']);
+    expect(p.rounds).toMatchObject([{check:'none'}]);
+  } finally { await reclaimed(run); }
+}, 2 * publicTestTimeoutMs);
+
+it('parks a run with no required command whose Codex turn wrote part of its work and then failed', async () => {
+  await writeFile(join(root, 'brief.md'), '---\n' + JSON.stringify({ ...declaration, review: false, runDurationMs: 600_000 })
+    + '\n---\nRewrite the page.\n');
+  await writeFile(join(bin, 'codex'), `#!${process.execPath}
+import fs from 'node:fs';
+fs.readFileSync(0, 'utf8');
+fs.writeFileSync(${JSON.stringify(route)}, 'partial work');
+console.log(JSON.stringify({type:'turn.failed',error:{message:'synthetic'}}));
+`, {mode:0o755});
+  const prepared = await invoke('setup',join(root,'brief.md'),'--config',join(root,'config.json'),'--backend','codex');
+  expect(prepared.exit, prepared.stderr).toBe(0);
+  const {run} = prepared.json();
+  const journal = get(await openJournal({database:join(context.home,'state.sqlite'),storeRoot:context.storeRoot,run},'read'));
+  try {
+    const started = await invoke('start',run);
+    expect(started.exit,started.stderr).toBe(0);
+    await vi.waitFor(async () => expect(['complete','incomplete','parked','failed']).toContain(
+      get(await readProjection(journal)).status), {timeout:publicTestTimeoutMs, interval:250});
+    expect((await invoke('status',run)).json()).toMatchObject({status:'parked',stopReason:'attempt_failed'});
+    expect(await readFile(join(context.storeRoot,'work',run,'project',route),'utf8')).toBe('partial work');
+  } finally { await reclaimed(run); }
+}, 2 * publicTestTimeoutMs);
+
+// The whole chain of the launch record: the adapter names the attempt, the host records it, the journal labels the delivery.
+// The author's round and the review's launch must fit in the run time on the slowest CI runner (macOS took over 15 s); the
+// review then hangs until the run limit.
+it('labels a declared review that a real launch ran past the run limit delivery.review unavailable', async () => {
+  await writeFile(join(root, 'brief.md'), '---\n' + JSON.stringify({ ...declaration, review: true, runDurationMs: 60_000 })
+    + '\n---\nRewrite the page.\n');
+  await writeFile(join(bin, 'codex'), `#!${process.execPath}
+import fs from 'node:fs';
+const asked = fs.readFileSync(0, 'utf8');
+if (asked.includes('## Change under review')) setInterval(() => {}, 1000);
+else {
+  fs.writeFileSync(${JSON.stringify(route)}, 'rewritten');
+  console.log(JSON.stringify({type:'item.completed',item:{type:'agent_message',text:JSON.stringify({kind:'work',
+    answer:{status:'delivered',summary:'Rewritten',caveats:[],remainingWork:[],blocks:null}})}}));
+  console.log(JSON.stringify({type:'turn.completed',usage:{input_tokens:1,output_tokens:1}}));
+}
+`, {mode:0o755});
+  const prepared = await invoke('setup',join(root,'brief.md'),'--config',join(root,'config.json'),'--backend','codex');
+  expect(prepared.exit, prepared.stderr).toBe(0);
+  const {run} = prepared.json();
+  const journal = get(await openJournal({database:join(context.home,'state.sqlite'),storeRoot:context.storeRoot,run},'read'));
+  try {
+    const started = await invoke('start',run);
+    expect(started.exit,started.stderr).toBe(0);
+    await vi.waitFor(async () => expect(['complete','incomplete','parked','failed']).toContain(
+      get(await readProjection(journal)).status), {timeout:publicTestTimeoutMs, interval:250});
+    expect((await invoke('status',run)).json()).toMatchObject({status:'complete',delivery:{check:'none',review:'unavailable'}});
+    const p = get(await readProjection(journal));
+    expect(p.attempts.map(item=>item.ending)).toEqual(['delivered','time_box']);
+    expect(get(await readEvents(journal,0)).flatMap(event => event.payload.type === 'ownership' && event.payload.owner.attempt
+      ? [event.payload.owner.attempt.stage] : []).filter((stage,index,all) => all.indexOf(stage) === index)).toEqual(['work','review']);
+  } finally { await reclaimed(run); }
+}, 2 * publicTestTimeoutMs);
+
 // Package acceptance owns the dependency inventory; these cases own controller closure and final writes.
 async function controllerRuntime() {
   const runtime = join(root,'runtime-fixture'), engine = new URL('../../dist-rewrite/',import.meta.url);
@@ -183,7 +558,7 @@ it.each(['immediate', 'stopped executor', 'killed controller'])('round 10 %s can
   try {
     const start = cli('start', run); expect(start.status, start.stderr).toBe(0);
     if (mode === 'stopped executor') {
-      while (!existsSync(join(root, 'gate-reached'))) await new Promise(done => setTimeout(done, 10));
+      while (!existsSync(join(root, 'review-reached'))) await new Promise(done => setTimeout(done, 10));
       const journal = get(await openJournal({database:join(context.home, 'state.sqlite'),storeRoot:context.storeRoot,run}, 'read'));
       const ownership = get(await readEvents(journal, 0)).findLast(event => event.payload.type === 'ownership');
       if (ownership?.payload.type !== 'ownership') throw Error('No recorded executor');
@@ -237,7 +612,7 @@ it('cancel waits for a controller paused before final writes and land retains it
   const journal = get(await openJournal({database:join(context.home,'state.sqlite'),storeRoot:context.storeRoot,run},'read'));
   let cancelled: Promise<number | null> | undefined;
   try {
-    while (!existsSync(join(root,'gate-reached'))) await new Promise(done=>setTimeout(done,10));
+    while (!existsSync(join(root,'review-reached'))) await new Promise(done=>setTimeout(done,10));
     expect(await host.observeController(controller)).toBe('active');
     // Pause between journal writes, so the test does not freeze SQLite's global writer itself.
     const barrier = new DatabaseSync(journal.database);
@@ -292,7 +667,7 @@ import {providerProtocol,nativePrompt} from './provider-protocol.mjs';
 await providerProtocol('claude', async message => {
  const {kind}=nativePrompt('claude',message);
  if(kind==='work')fs.writeFileSync(${JSON.stringify(route)},'completed delivery\\n');
- const answer=kind==='gate'?{outcome:'accepted',reason:'Observed',criteria:{delivered:{status:'pass',evidence:'file and command'}},findings:[],remainingWork:[]}
+ const answer=kind==='review'?{summary:'Observed the file and command',findings:[]}
  :{status:'delivered',summary:'Delivered',caveats:[],remainingWork:[],blocks:null};
  console.log(JSON.stringify({type:'result',subtype:'success',is_error:false,structured_output:{kind,answer},
  usage:{input_tokens:1,output_tokens:1,cache_read_input_tokens:0,cache_creation_input_tokens:0},total_cost_usd:0}));
@@ -313,7 +688,10 @@ await providerProtocol('claude', async message => {
     const location = {database:join(context.home,'state.sqlite'),storeRoot:context.storeRoot,run};
     const journal = get(await openJournal(location,'read')), before = get(await readProjection(journal)), history = get(await readEvents(journal,0));
     expect(before.status).toBe('complete');
-    expect((await invoke('status',run)).json()).toMatchObject({heldSpacePending:true});
+    const shown = (await invoke('status',run)).json();
+    expect(shown).toMatchObject({heldSpacePending:true});
+    // The controller is still flushing and the run already shows as ended: its delivery must be readable now.
+    expect(await readFile(shown.deliveryPaths.patch,'utf8')).toContain('completed delivery');
     for (const rows of [before.attempts,before.received,before.commands,before.intervals]) expect(rows.length).toBeGreaterThan(0);
     expect(before.intervals.every(interval=>interval.spentMs!==null)).toBe(true);
     db = new DatabaseSync(location.database);
@@ -366,7 +744,7 @@ it('start launches the recorded run, not the files setup read: the brief is dele
   expect((await invoke('status', run)).json()).toMatchObject({ requester: 'frontend:session_1', briefDigest });
   const until = async (probe: () => Promise<boolean>) => { for (let waited = 0; !await probe(); waited += 50) {
     if (waited > 90_000) throw new Error('timed out'); await new Promise(done => setTimeout(done, 50)); } };
-  await until(() => access(join(root, 'gate-reached')).then(() => true, () => false));
+  await until(() => access(join(root, 'review-reached')).then(() => true, () => false));
   expect([0, 3]).toContain((await invoke('cancel', run)).exit);
   let landed = await invoke('land', run);
   await until(async () => (landed = await invoke('land', run)).exit === 0);
@@ -388,6 +766,7 @@ it('a run stored with a run-wide backend by an earlier version still starts, can
     if (!value || typeof value !== 'object') return value;
     const out: any = Object.fromEntries(Object.entries(value).map(([key, item]) => [key, stamp(item)]));
     if ('interpretation' in out && 'preferences' in out || 'tree' in out && 'commands' in out || 'setup' in out && 'roles' in out) out.backend = 'claude';
+    if ('setup' in out && 'roles' in out) out.roles = out.roles.map((role: object) => ({ ...role, prompt: 'Archived prompt' }));
     return out;
   };
   let stamped = 0;
@@ -403,12 +782,13 @@ it('a run stored with a run-wide backend by an earlier version still starts, can
   const location = { database: join(context.home, 'state.sqlite'), storeRoot: context.storeRoot, run };
   const projection = get(await readProjection(get(await openJournal(location, 'read'))));
   expect(projection.launch).toMatchObject({ backend: 'claude', setup: { backend: 'claude' } });
+  expect(projection.launch.roles.every(role => !Object.hasOwn(role, 'prompt'))).toBe(true);
   expect(projection.authority).toMatchObject({ backend: 'claude' });
   const started = await invoke('start', run);
   expect(started.exit, started.stderr).toBe(0);
   const until = async (probe: () => Promise<boolean>) => { for (let waited = 0; !await probe(); waited += 50) {
     if (waited > 90_000) throw new Error('timed out'); await new Promise(done => setTimeout(done, 50)); } };
-  await until(() => access(join(root, 'gate-reached')).then(() => true, () => false)); // the stored claude preferences were found for every role
+  await until(() => access(join(root, 'review-reached')).then(() => true, () => false)); // the stored claude preferences were found for every role
   const resumed = await invoke('resume', run); // the stored run resumes under its stored preferences and is still not refused
   expect(resumed.exit, resumed.stderr).toBe(0);
   expect((await invoke('status', run)).json()).not.toMatchObject({ status: 'refused' });
@@ -422,7 +802,7 @@ it('a run stored with a run-wide backend by an earlier version still starts, can
 
 
 // Snapshot the durable outcome, independent of which API, process or storage engine wrote it.
-async function durable() {
+async function durable(...paths: string[]) {
   const files: Record<string, unknown> = {};
   const walk = async (path: string) => {
     const info = await lstat(path).catch(error => { if (error.code !== 'ENOENT') throw error; return null; });
@@ -430,7 +810,7 @@ async function durable() {
     files[path.slice(root.length)] = info.isDirectory() ? 'directory' : { mode: info.mode, bytes: sha(await readFile(path)) };
     if (info.isDirectory()) for (const name of (await readdir(path)).sort()) await walk(join(path, name));
   };
-  await walk(context.storeRoot); await walk(context.home);
+  for (const path of paths.length ? paths : [context.storeRoot, context.home]) await walk(path);
   return files;
 }
 function localEntry() {
@@ -472,11 +852,12 @@ it('kind, digest, outputs and dependencies use the imported copy when the source
       { id: 'kind', path: 'kind.txt', kind: 'file', frozen: true },
       { id: 'digest', path: 'digest.txt', kind: 'file', frozen: true, sha256: sha(Buffer.from('copied digest')) }
     ], outputs: [{ path: 'output.txt', kind: 'file', existing: 'update' }],
-      commands: [{ id: 'check', argv: ['/bin/true'], env: {}, inputs: [], required: false, dependsOn: ['deps/config'] }] };
+      commands: [{ id: 'check', argv: [process.execPath, '-e', ''], env: {}, inputs: [], required: false, dependsOn: ['deps/config'] }] };
     for (const [path, bytes] of [['kind.txt', 'copied kind'], ['digest.txt', 'copied digest'], ['output.txt', 'copied output']])
       await writeFile(join(source, path), bytes);
     await mkdir(join(source, 'deps')); await writeFile(join(source, 'deps', 'config'), 'copied dependency');
     await writeFile(join(root, 'brief.md'), '---\n' + JSON.stringify(metadata) + '\n---\nCopy decides.');
+    await cp(source, join(root, 'imported'), { recursive: true });
     // Idempotent so a duplicate admission reaches the assertion, never an rm/EISDIR error.
     const changeLive = async () => {
       await rm(join(source, 'kind.txt'), { recursive: true, force: true }); await mkdir(join(source, 'kind.txt'));
@@ -512,6 +893,7 @@ it('kind, digest, outputs and dependencies use the imported copy when the source
     expect((await invoke('status', run)).json()).toMatchObject({ status: 'pending', requester: 'opaque identity with spaces' });
     expect((await invoke('status', run, '--brief')).exit).toBe(0);
     expect(await durable(), 'status and brief inspection must be read-only').toEqual(before);
+    await rm(source, { recursive: true }); await rename(join(root, 'imported'), source);
     await reclaimed(run);
     expect(await readFile(join(context.storeRoot, 'deliveries', run, 'project', 'output.txt'), 'utf8')).toBe('copied output');
   }, 26 * 60_000);
@@ -519,9 +901,30 @@ it('kind, digest, outputs and dependencies use the imported copy when the source
 async function reclaimed(run: string) {
   const listed = await invoke('status'); expect(listed.exit, listed.stderr).toBe(0);
   expect(listed.json()).toEqual(expect.arrayContaining([expect.objectContaining({ ok: true, value: expect.objectContaining({ run }) })]));
-  for (const command of ['cancel', 'land']) {
-    const result = await invoke(command, run); expect(result.exit, result.stderr).toBe(0);
+  const shown = async () => (await invoke('status', run)).json();
+  const ended = await shown();
+  if (['complete', 'incomplete'].includes(ended.status)) expect(ended.deliveryPaths, 'the delivery exists as soon as the run shows as ended').toBeDefined();
+  if (ended.status === 'parked') expect(ended.deliveryPaths, 'a parked run has not ended').toBeUndefined();
+  const cancelled = await invoke('cancel', run); expect(cancelled.exit, cancelled.stderr).toBe(0);
+  const { deliveryPaths, plan } = await shown();
+  const directory = join(context.storeRoot, 'deliveries', run);
+  // Every admitted run has one delivery once it ended; a preparation that was never admitted has none.
+  expect(deliveryPaths).toEqual(plan ? { directory, patch: join(directory, 'changes.patch') } : undefined);
+  if (ended.deliveryPaths) expect(deliveryPaths).toEqual(ended.deliveryPaths);
+  const delivered = plan && await durable(directory);
+  if (plan) {
+    expect(Object.keys(delivered)).toEqual(expect.arrayContaining(['changes.patch', 'manifest.json'].map(name => join(directory, name).slice(root.length))));
+    const project = join(context.storeRoot, 'work', run, 'project'), original = join(root, 'original');
+    await cp(ended.sourceProject, original, { recursive: true });
+    if ((await stat(deliveryPaths.patch)).size) execFileSync('git', ['apply', deliveryPaths.patch], { cwd: ended.sourceProject,
+      env: { PATH: process.env.PATH, GIT_CEILING_DIRECTORIES: dirname(root) } }); // the suite's directory is no readable Git work tree
+    expect(Object.values(await durable(ended.sourceProject)), 'the patch reproduces the change in the source').toEqual(Object.values(await durable(project)));
+    await rm(ended.sourceProject, { recursive: true }); await rename(original, ended.sourceProject);
   }
+  const landed = await invoke('land', run); expect(landed.exit, landed.stderr).toBe(0);
+  expect(landed.json().deliveryPaths).toEqual(deliveryPaths);
+  expect((await shown()).deliveryPaths).toEqual(deliveryPaths);
+  if (plan) expect(await durable(directory), 'land changed the delivery').toEqual(delivered);
   for (const directory of ['pins', 'work']) await expect(access(join(context.storeRoot, directory, run))).rejects.toMatchObject({ code: 'ENOENT' });
   const rows = state.withState(join(context.home, 'state.sqlite'), false, db => ({ ok: true, value: db.prepare('SELECT id FROM resources WHERE holder=?').all(join(context.storeRoot, 'runs', run)) }));
   expect(get(rows)).toEqual([]);
@@ -685,35 +1088,42 @@ it('start and every resume inside the bound Codex session share one sender; stat
   await cp(new URL('./fixtures/fake-codex.mjs', import.meta.url), join(bin, 'codex'));
   await writeFile(join(bin, 'codex'), (await readFile(join(bin, 'codex'), 'utf8')).replace('#!/usr/bin/env node', `#!${process.execPath}`)); await chmod(join(bin, 'codex'), 0o755);
   context = { ...context, environment: { ...context.environment, CODEX_SESSION_ID: 'thread-1', FAKE_CODEX_LOG: join(root, 'codex.log') } };
+  await writeFile(join(root, 'config.json'), JSON.stringify({ ...JSON.parse(await readFile(join(root, 'config.json'), 'utf8')), notify: ['sh', '-c', `cat >> '${join(root, 'events')}'`] }));
+  const sent = async (file: string) => (await readFile(join(root, file), 'utf8')).trim().split('\n').map(line => JSON.parse(line));
   const setup = await invoke('setup', join(root, 'brief.md'), '--config', join(root, 'config.json'));
   expect(setup.exit, setup.stderr).toBe(0);
   const run = setup.json().run;
   const start = await invoke('start', run); expect(start.exit, start.stderr).toBe(0);
   const controller = start.json().operation.observation.owner;
   try {
-    while (!existsSync(join(root, 'gate-reached')) || senders(run).length === 0) await new Promise(done => setTimeout(done, 20));
+    while (!existsSync(join(root, 'review-reached')) || senders(run).length === 0) await new Promise(done => setTimeout(done, 20));
     for (let again = 0; again < 2; again++) await invoke('resume', run); // Already running: each still launches a sender, which the lock turns away
     await new Promise(done => setTimeout(done, 1500));
     expect(senders(run)).toHaveLength(1);
-    // Record an outcome for the running state, then lose the controller: the observed state becomes interrupted and the outcome stays visible.
+    // Lose the controller: the one sender tells the session and the notification command about the interruption, once each.
     const directory = join(context.storeRoot, 'runs', run);
-    const published = JSON.parse(await readFile(join(directory, 'status.json'), 'utf8'));
-    const { recordDelivery } = await import('../../dist-rewrite/host/session-push.mjs');
-    recordDelivery(directory, published, { result: 'accepted', detail: 'accepted by Codex (not a read receipt)' });
     process.kill(controller.pid, 'SIGKILL');
-    let cli: any;
-    do { await new Promise(done => setTimeout(done, 50)); cli = (await invoke('status', run)).json(); } while (cli.status !== 'interrupted' && !cli.interruption);
-    expect(cli.notification.delivery).toMatchObject({ result: 'accepted' });
+    while (senders(run).length) await new Promise(done => setTimeout(done, 50));
+    expect((await sent('codex.log')).map(call => call.argv[4])).toEqual([expect.stringMatching(new RegExp(`^FlowCrew ${run}: interrupted`))]);
+    expect(await sent('events')).toEqual([expect.objectContaining({ run, state: 'interrupted', reopen: { command: 'codex resume thread-1' } })]);
+    const cli = (await invoke('status', run)).json();
+    expect(cli.notification).toMatchObject({ delivery: { result: 'accepted', state: 'interrupted' }, channel: { result: 'accepted', state: 'interrupted' } });
     const { startMonitor } = await import('../../dist-monitor/rewrite-monitor/server.js');
     const server = await startMonitor({ storeRoots: [context.storeRoot], port: 0 });
     try {
       const html = await (await fetch(`http://127.0.0.1:${(server.address() as { port: number }).port}/`)).text();
-      expect(html).toContain('delivery accepted (running): accepted by Codex (not a read receipt)');
+      expect(html).toContain('Message to the launching session:</span> accepted (interrupted): accepted by codex (not a read receipt)');
     } finally { server.close(); }
-    expect(JSON.parse(await readFile(join(directory, 'status.json'), 'utf8')).notification.delivery).toBeUndefined();
-    while (senders(run).length) await new Promise(done => setTimeout(done, 50)); // an interrupted run ends its sender; a controller loss is never pushed
-    expect(existsSync(join(root, 'codex.log'))).toBe(false);
-  } finally { await invoke('cancel', run); await invoke('land', run); }
+    expect(JSON.parse(await readFile(join(directory, 'status.json'), 'utf8')).notification).not.toHaveProperty('delivery');
+    // A cancel is the next transition; landing the run reports nothing again.
+    expect((await invoke('cancel', run)).exit).toBe(0); expect((await invoke('land', run)).exit).toBe(0);
+    while (senders(run).length) await new Promise(done => setTimeout(done, 50));
+    expect((await sent('events')).map(event => event.state)).toEqual(['interrupted', 'cancelled']);
+    expect(await sent('codex.log')).toHaveLength(2);
+  } finally {
+    await invoke('cancel', run); await invoke('land', run);
+    while (senders(run).length) await new Promise(done => setTimeout(done, 50)); // they read the directory the teardown deletes
+  }
 }, 120_000);
 
 it('creation boundary reports prerequisites, uncertain INSERT and invocation-relative conflicts',async()=>{
@@ -827,6 +1237,29 @@ it.each(['cleanup','release'] as const)('a preparation control publishes committ
 });
 
 
+it('a reader that closes early ends the output without a stack trace, and Node\'s SQLite warning is never shown', async () => {
+  const { NODE_NO_WARNINGS: _quiet, ...environment } = context.environment;
+  const env = { ...environment, TMPDIR: root, FC_HOME: context.home, FLOWCREW_STORE_ROOT: context.storeRoot };
+  const prepared = cli('setup', join(root, 'brief.md'), '--config', join(root, 'config.json'));
+  expect(prepared.status, prepared.stderr).toBe(0);
+  const { run } = JSON.parse(prepared.stdout);
+  const reads = async (closed: 'stdout' | 'stderr' | undefined, ...args: string[]) => {
+    const child = spawn(process.execPath, [join(context.runtimeRoot, 'dist-rewrite', 'cli.js'), ...args], { cwd: source, env, stdio: ['ignore', 'pipe', 'pipe'] });
+    if (closed) child[closed].destroy();
+    let text = ''; for (const stream of [child.stdout, child.stderr]) stream.on('data', bytes => { text += bytes; });
+    const exit = await new Promise(done => child.once('close', done));
+    return { exit, text };
+  };
+  // Each line: which stream the reader closed, and the exit code the command has anyway.
+  for (const [closed, exit, ...args] of [['stdout', 0, 'status'], ['stdout', 0, 'status', run], ['stderr', 2, 'nonsense'], [undefined, 0, 'status', run],
+    ['stdout', 0, 'cancel', run], ['stdout', 0, 'land', run]] as const) {
+    const read = await reads(closed, ...args);
+    expect(read.exit, args.join(' ') + read.text).toBe(exit);
+    expect(read.text).not.toMatch(/\n\s+at |EPIPE|ExperimentalWarning/);
+  }
+  expect((await invoke('status', run)).json().reclaimed).toBeDefined(); // the command finished although nobody read it
+}, 120_000);
+
 it('the executable selects the setup installation before decoding or writing', async () => {
   const selected = join(root, 'selected');
   await mkdir(join(selected, 'dist-rewrite', 'ops'), { recursive: true });
@@ -844,6 +1277,8 @@ it('the executable selects the setup installation before decoding or writing', a
   expect(result.stdout, 'the selected installation owns decoding before writes').toContain('"selected":true');
   expect(JSON.parse(result.stdout)).toEqual({ selected: true, argv: args, runtimeRoot: selected });
   expect(await durable()).toEqual({});
+  const help = spawnSync(process.execPath, [entry, 'setup', '--help'], { cwd: source, env, encoding: 'utf8' });
+  expect(help.stdout, 'help never reaches another installation').toContain('Usage: flowcrew setup <brief>');
   const missing = spawnSync(process.execPath, [entry, ...args], { cwd: source,
     env: { ...env, FLOWCREW_RUNTIME_ROOT: join(root, 'missing') }, encoding: 'utf8' });
   expect(missing.status, missing.stderr).toBe(2);

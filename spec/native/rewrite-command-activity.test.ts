@@ -181,7 +181,7 @@ it('a command past its declared limit keeps running and is the run\'s attention;
     const noticed = status(), events = get(await readEvents(f.journal, 0)), at = events.findIndex(event => event.payload.type === 'command_limit') + 1;
     expect(events.filter(event => event.payload.type === 'command_limit')).toHaveLength(1);
     expect(noticed).toMatchObject({ status: 'running', stopReason: null,
-      attention: { reason: 'command_limit', cursor: at, condition: null, detail: expect.stringContaining('Long') } });
+      attention: { reason: 'command_limit', cursor: at, detail: expect.stringContaining('Long') } });
     expect(noticed.attention!.detail).toContain('flowcrew cancel');
     // The observer samples and the command writes more: the fact is the attention's only source, so none of it changes it.
     const observe = commandActivityObserver(f.execution);

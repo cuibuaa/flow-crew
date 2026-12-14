@@ -1,8 +1,11 @@
+import { execFileSync } from 'node:child_process';
 import { chmodSync, copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
-import { notify, recordDelivery, withDelivery } from '../../rewrite-src/host/session-push.mjs';
+import { message, notify, recordChannel, recordDelivery, withDelivery } from '../../rewrite-src/host/session-push.mjs';
+import { asked } from '../../rewrite-src/contract/status.mjs';
+import { identity } from '../../rewrite-src/host/identity.mjs';
 import type { RunStatus, RunStatusFile } from '../../rewrite-src/contract/runtime.js';
 import { status } from '../fixtures/rewrite-hooks.js';
 
@@ -25,16 +28,32 @@ beforeEach(() => {
 });
 afterEach(() => rmSync(root, { recursive: true, force: true }));
 
+it.each([
+  ['a passing run', { ...status('R', 'complete'), title: 'Fix it', delivery: { check: 'passed', review: 'none' }, checks: [{ id: 'unit', exit: 0 }] }, 'complete, check: passed', []],
+  ['a parked run', { ...status('R', 'parked'), title: 'Fix it', checks: [{ id: 'unit', exit: 1 }, { id: 'lint', exit: 0 }] }, 'parked, check: failed: unit', []],
+  ['a reviewed run', { ...status('R', 'complete'), title: 'Fix it', delivery: { check: 'passed', review: 'failures' }, checks: [{ id: 'unit', exit: 0 }],
+    lastReview: { round: 2, failures: 1, notes: 1 } }, 'complete, check: passed', ['review: 1 failure, 1 note (round 2)']],
+] as [string, RunStatusFile, string, string[]][])('the sample notification script in the guide shows title, state, check and review results for %s', async (_name, value, line, review) => {
+  const guide = readFileSync(new URL('../../guide/session-push.md', import.meta.url), 'utf8'), home = join(root, '.config', 'flowcrew');
+  mkdirSync(home, { recursive: true });
+  writeFileSync(join(home, 'notify.sh'), /```bash\n(#!\/bin\/sh\n.*?)```/s.exec(guide)![1]);
+  writeFileSync(join(home, 'ntfy-topic'), 'topic');
+  writeFileSync(join(bin, 'curl'), '#!/bin/sh\nprintf "%s\\n" "$@" > "$HOME/sent"\n', { mode: 0o755 });
+  recordChannel(run, ['sh', join(home, 'notify.sh')]);
+  publish(value);
+  await notify(run, environment({ HOME: root }), quick);
+  expect(readFileSync(join(root, 'sent'), 'utf8')).toContain(`--data-raw\nFix it\n${line}\n${review.map(text => text + '\n').join('')}${asked(value)}\nhttps://ntfy.sh/topic\n`);
+});
+
 describe('Codex transport', () => {
-  it('queues an information-only message from the given environment and records acceptance', async () => {
+  it('queues the one message from the given environment and records acceptance', async () => {
     publish(bound('complete'));
     expect(await notify(run, environment(), quick)).toBe('done');
     expect(calls()).toHaveLength(1);
     const [call] = calls();
     expect(call.argv.slice(0, 3)).toEqual(['queue', '--thread', 'thread-1']);
     expect(call.argv[3]).toBe('--message');
-    expect(call.argv[4]).toContain('Run R: complete');
-    expect(call.argv[4]).toContain('Information only: no action is requested');
+    expect(call.argv[4]).toBe(message(bound('complete')));
     expect(call.home).toBe(join(root, 'codex-home'));
     expect(delivery(bound('complete'))).toMatchObject({ result: 'accepted', exit: 0, state: 'complete' });
   });
@@ -86,11 +105,41 @@ describe('Codex transport', () => {
     ['a restart interruption', { ...bound('running'), host: { interpretation: [], boot: 'a-previous-boot' } } as RunStatusFile],
     ['a cancel', bound('cancelled')],
     ['a setup refusal', bound('refused')],
-  ])('pushes nothing for %s', async (_name, value) => {
+  ])('pushes %s once, like any other transition', async (_name, value) => {
     publish(value);
+    await notify(run, environment(), quick); await notify(run, environment(), quick);
+    expect(calls()).toHaveLength(1);
+    expect(delivery(value)).toMatchObject({ result: 'accepted' });
+  });
+
+  it('holds the report of an ended run until its delivery is written', async () => {
+    const ended = bound('complete'), paths = { directory: '/d', patch: '/d/changes.patch' };
+    publish({ ...ended, deliveryPending: [await identity()].map(owner => ({ ...owner, authority: 'synthetic' })) });
+    let pauses = 0;
+    await notify(run, environment(), { timeoutMs: 5000, pause: async () => { expect(calls()).toHaveLength(0); if (++pauses === 2) publish({ ...ended, deliveryPaths: paths }); } });
+    expect(calls()).toHaveLength(1); expect(calls()[0].argv[4]).toContain('patch: /d/changes.patch');
+  });
+
+  it('reports an ended run whose writer died without its patch', async () => {
+    publish({ ...bound('complete'), deliveryPending: [{ ...await identity(), start: 'another-start', authority: 'synthetic' }] });
     await notify(run, environment(), quick);
+    expect(calls()).toHaveLength(1); expect(calls()[0].argv[4]).not.toContain('patch:');
+  });
+
+  it('sends nothing for a run landed before its end was reported', async () => {
+    const landed = { ...bound('complete'), reclaimed: { at: '2026-01-01T00:00:00.000Z', delivery: '/d' } };
+    recordChannel(run, ['codex', 'channel']);
+    publish(landed);
+    expect(await notify(run, environment(), quick)).toBe('done');
     expect(calls()).toHaveLength(0);
-    expect(delivery(value)).toBeUndefined();
+    expect(withDelivery(landed, run).notification).not.toHaveProperty('delivery');
+  });
+
+  it('writes nothing when nothing is owed', async () => {
+    publish(bound('complete')); await notify(run, environment(), quick);
+    const lock = join(run, 'session-push', '.sender'); rmSync(lock);
+    await notify(run, environment(), quick);
+    expect(existsSync(lock)).toBe(false);
   });
 
   it('turns away a caller that is not the bound session', async () => {
@@ -112,5 +161,59 @@ describe('Codex transport', () => {
     expect(calls()).toHaveLength(1);
     expect(delivery(bound('parked'))).toMatchObject({ result: 'accepted', state: 'parked' });
     expect(readdirSync(join(run, 'session-push')).filter(name => /^[0-9a-f]{64}$/.test(name))).toHaveLength(1);
+  });
+});
+
+describe('notification command', () => {
+  const events = () => existsSync(join(root, 'events')) ? readFileSync(join(root, 'events'), 'utf8').trim().split('\n').map(line => JSON.parse(line)) : [];
+  const collect = () => ['sh', '-c', `cat >> ${join(root, 'events')}`];
+  const channel = (value: RunStatusFile, directory = run) => withDelivery(value, directory).notification.channel;
+
+  it('runs once per transition with one JSON event, whoever the run is bound to', async () => {
+    recordChannel(run, collect());
+    const { requester: _requester, ...value } = status('R', 'parked');
+    const parked = { ...value, notification: { ...value.notification, session: 'unbound' }, title: 'Title', sourceProject: '/p', deliveryPaths: { directory: '/d', patch: '/d/changes.patch' }, delivery: { check: 'not_passed', review: 'none' }, checks: [{ id: 'unit', exit: 1 }] } as RunStatusFile;
+    publish(parked);
+    await notify(run, environment(), quick); await notify(run, environment(), quick);
+    expect(events()).toEqual([{ run: 'R', title: 'Title', project: '/p', state: 'parked', asked: asked(parked), patch: '/d/changes.patch', check: 'not_passed', checks: [{ id: 'unit', exit: 1 }] }]);
+    publish(bound('cancelled'));
+    await notify(run, environment(), quick);
+    expect(events()).toHaveLength(2); expect(events()[1]).toMatchObject({ state: 'cancelled', reopen: { command: 'codex resume thread-1' } });
+    expect(calls()).toHaveLength(1); // the session is told as well, by its own record
+  });
+
+  it.each([
+    ['exits non-zero', ['sh', '-c', 'echo no topic >&2; exit 3'], { result: 'failed', exit: 3, detail: 'no topic' }],
+    ['does not exist', ['absent-notifier'], { result: 'failed' }],
+    ['never exits', ['sh', '-c', 'sleep 30'], { result: 'timeout' }],
+  ])('a command that %s is recorded, is not repeated, and leaves the run and the session message alone', async (_name, argv, outcome) => {
+    recordChannel(run, argv); publish(bound('complete'));
+    const before = readFileSync(join(run, 'status.json'), 'utf8');
+    await notify(run, environment(), { pause: async () => undefined, timeoutMs: 400 });
+    expect(channel(bound('complete'))).toMatchObject(outcome);
+    expect(delivery(bound('complete'))).toBeDefined();
+    const recorded = channel(bound('complete')); await notify(run, environment(), quick);
+    expect(channel(bound('complete'))).toEqual(recorded);
+    expect(readFileSync(join(run, 'status.json'), 'utf8')).toBe(before);
+  });
+
+  it('two runs of one project bound to one session: two messages, two events, and the second patch applies after the first', async () => {
+    const git = (cwd: string, ...args: string[]) => execFileSync('git', ['-c', 'user.name=T', '-c', 'user.email=t@example.invalid', ...args], { cwd, encoding: 'utf8' });
+    const project = join(root, 'project'); mkdirSync(project); git(project, 'init', '-q');
+    writeFileSync(join(project, 'file'), Array.from({ length: 20 }, (_, index) => `line ${index}\n`).join('')); git(project, 'add', '.'); git(project, 'commit', '-qm', 'base');
+    for (const [index, name] of ['First', 'Second'].entries()) {
+      // Each run starts from the same base, as two runs launched together do.
+      const copy = join(root, `copy-${name}`), directory = join(root, 'runs', name); git(root, 'clone', '-q', project, copy); mkdirSync(directory, { recursive: true });
+      writeFileSync(join(copy, 'file'), readFileSync(join(copy, 'file'), 'utf8').replace(`line ${index * 15}\n`, `line ${index * 15} by ${name}\n`));
+      writeFileSync(join(directory, 'changes.patch'), git(copy, 'diff', '--binary', '--full-index'));
+      recordChannel(directory, collect());
+      writeFileSync(join(directory, 'status.json'), JSON.stringify({ ...status(name, 'complete', 'codex:thread-1'), sourceProject: project, deliveryPaths: { directory, patch: join(directory, 'changes.patch') } }));
+      await notify(directory, environment(), quick);
+    }
+    expect(calls().map(call => /^FlowCrew (\w+): complete/.exec(call.argv[4])?.[1])).toEqual(['First', 'Second']);
+    expect(events().map(event => event.run)).toEqual(['First', 'Second']);
+    for (const call of calls()) git(project, 'apply', '--3way', /^patch: (.*)$/m.exec(call.argv[4])![1]!);
+    expect(readFileSync(join(project, 'file'), 'utf8')).toMatch(/line 0 by First\n[^]*line 15 by Second\n/);
+    expect(git(project, 'log', '--oneline').trim().split('\n')).toHaveLength(1);
   });
 });

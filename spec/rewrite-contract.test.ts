@@ -5,7 +5,6 @@ import { describe, expect, it, vi } from 'vitest';
 import { z } from 'zod';
 import { stringify } from 'yaml';
 import { parseBrief, pathSchema, declaredPathSchema } from '../dist-rewrite/contract/brief.js';
-import { parsePlan } from '../dist-rewrite/contract/plan.js';
 import { answerSchema, type AnswerContext } from '../dist-rewrite/contract/answers.js';
 import { parseLaunch, parseSetupRequest, parseSetupEvidence, parseRunRef, parseRunObservation, parseIntervention, parseControlIntent,
  parseOperation, parsePublicRunStatus, parseRunStatusFile, parseRuntime } from '../dist-rewrite/contract/runtime.js';
@@ -22,24 +21,12 @@ function declaration() {
 function brief(value: unknown = declaration(), body = '# Goal\nKeep this exact text.\n') {
   return new TextEncoder().encode(`---\n${JSON.stringify(value)}\n---\n${body}`);
 }
-const planContext = { commandIds: ['check'], checkpointIds: ['safe'], roleIds: ['author', 'reviewer'] };
-function plan() {
-  return { stages: [
-      { id: 'work', role: 'author', purpose: 'work', after: [], instruction: 'Produce the deliverable.', },
-      { id: 'review', role: 'reviewer', purpose: 'gate', after: ['work'], commands: ['check'], repair: { stage: 'work', returnsTo: 'review' } },
-    ] };
-}
-const gateContext: AnswerContext = {
-  ...planContext, purpose: 'gate', criterionIds: ['c1'], resultIds: ['delivered'],
-  allowBlocked: false, final: true, revision: 'revision_a',
-};
-function gate() {
-  return { kind: 'gate', answer: {
-      outcome: 'accepted', reason: 'The evidence satisfies the brief.',
-      criteria: { c1: { status: 'pass', evidence: 'Observed independently.' } },
-      findings: [], remainingWork: [], result: 'delivered',
-    } };
-}
+const authorContext: AnswerContext = { purpose: 'work', criterionIds: ['c1'], resultIds: ['delivered'], revision: 'revision_a' };
+const reviewContext: AnswerContext = { ...authorContext, purpose: 'review' };
+const work = (patch: object = {}) => ({ kind: 'work', answer: { status: 'delivered', summary: 'Written and run.', caveats: [],
+  remainingWork: [], blocks: null, result: 'delivered', ...patch } });
+const note = { reason: 'The total is wrong.', command: 'node check.js', output: 'expected 2, got 3' };
+const review = (patch: object = {}) => ({ kind: 'review', answer: { summary: 'Ran the checks.', findings: [note], ...patch } });
 it.each([
   [undefined,true], [['src/file.ts','data','tests/'],true],
   [[],false], [[''],false], [['/absolute'],false], [['../escape'],false], [['a/../b'],false],
@@ -82,6 +69,36 @@ it('a BOM or CRLF line endings change nothing about the declaration or the body 
 });
 
 describe('rewrite contract: exact brief declaration', () => {
+  it('refuses an invalid runDurationMs at brief admission', () => {
+    for (const value of [0, -1, 1.5, '2']) {
+      const parsed = parseBrief(brief({...declaration(), runDurationMs:value}));
+      expect(parsed).toMatchObject({ok:false, detail:expect.stringContaining('Expected a positive integer')});
+      if (!parsed.ok) expect(parsed.detail).toContain('runDurationMs');
+    }
+  });
+  it('takes the review declaration from one optional boolean and still parses the former allowBlocked field', () => {
+    const { allowBlocked: _allowBlocked, ...without } = declaration();
+    expect(parseBrief(brief(without))).toMatchObject({ ok: true });
+    for (const value of [true, false]) {
+      expect(parseBrief(brief({ ...without, review: value }))).toMatchObject({ ok: true, value: { review: value } });
+      expect(parseBrief(brief({ ...without, allowBlocked: value }))).toMatchObject({ ok: true, value: { allowBlocked: value } });
+    }
+    expect(parseBrief(brief({ ...without, review: 'yes' })).ok).toBe(false);
+  });
+  it.each([
+    ['branches', { branches: 2 }], ['roundDurationMs', { roundDurationMs: 1000 }],
+    ['score', { commands: [{ id: 'check', argv: ['node', 'check.js'], env: {}, inputs: ['data'], required: true, score: { direction: 'min' } }] }],
+  ])('refuses the removed %s declaration by name', (name, patch) => {
+    expect(parseBrief(brief({ ...declaration(), ...patch }))).toMatchObject({ ok: false, detail: expect.stringContaining(name) });
+  });
+  it('takes the continuation decision from a Boolean on each declared result', () => {
+    const authored = declaration();
+    const result = authored.results[0];
+    expect(parseBrief(brief({ ...authored, results: [{ ...result, continue: true }] }))).toMatchObject({
+      ok: true, value: { results: [{ ...result, continue: true }] },
+    });
+    expect(parseBrief(brief({ ...authored, results: [{ ...result, continue: 'true' }] })).ok).toBe(false);
+  });
   it('preserves body bytes as text without interpreting prose', () => {
     const body = '\nRejected repairable is a quoted phrase.\r\nDo not derive an outcome from it.\n';
     const parsed = parseBrief(brief(declaration(), body));
@@ -135,21 +152,48 @@ describe('rewrite contract: exact brief declaration', () => {
   });
   it.each(['a\u2028\\.md', 'a\u2029b\\c'])('refuses reviewed path bypass %j', path => {
     expect(parseBrief(brief({ ...declaration(), outputs: [{ ...declaration().outputs[0], path }] })).ok).toBe(false);
-    expect(answerSchema(gateContext).parse({ ...gate(), answer: { ...gate().answer,
-        findings: [{ id: 'f1', paths: [path], reason: 'Evidence.', criterionIds: ['c1'], class: 'advisory' }],
-      } }).ok).toBe(false);
   });
   it.each(['a\u2028b.md', 'a\u2029b', '文档/😀.md'])('admits literal Unicode components %j', path => {
     expect(pathSchema.safeParse(path).success).toBe(true);
   });
-  it('refuses malformed finding paths; absolute declared products remain admissible', () => {
-    for (const path of ['docs//file', 'docs/../file']) {
+  it('refuses malformed declaration paths that a reviewer may still report', () => {
+    for (const path of ['docs//file', 'docs/../file', 'scratch/']) {
       expect(parseBrief(brief({ ...declaration(), inputs: [{ ...declaration().inputs[0], path }] })).ok).toBe(false);
       expect(parseBrief(brief({ ...declaration(), outputs: [{ ...declaration().outputs[0], path }] })).ok).toBe(false);
-      expect(answerSchema(gateContext).parse({ ...gate(), answer: { ...gate().answer,
-          findings: [{ id: 'f1', paths: [path], reason: 'Evidence.', criterionIds: ['c1'], class: 'advisory' }],
-        } }).ok).toBe(false);
     }
+  });
+  // Only what the engine acts on is checked; report content is only quoted back, so it cannot void the answer.
+  const reported = ['dir/', '../x', 'docs//file', './a', 'a\\b', ''];
+  const absent = '(not sent as text)';
+  // Deep enough that any recursive read or serialization of it overflows the stack.
+  const deep: unknown = JSON.parse('['.repeat(7500) + ']'.repeat(7500));
+  it('admits an author block report whatever spelling its paths use, verbatim', () => {
+    const value = { kind: 'work', answer: { status: 'blocked', summary: 'No device.', caveats: [], remainingWork: [],
+      blocks: { criterionIds: ['c1'], paths: reported }, result: 'delivered' } };
+    expect(answerSchema(authorContext).parse(value)).toEqual({ ok: true, value });
+  });
+  it.each([
+    ['a structured reason', { reason: { line: 3 } }, { reason: absent }],
+    ['a numeric command', { command: 7 }, { command: '' }],
+    ['no output', { output: undefined }, { output: '' }],
+    ['deeply nested fields', { reason: deep, command: deep, output: deep, severity: deep }, { reason: absent, command: '', output: '' }],
+  ])('keeps a review finding that has %s', (_name, sent, kept) => {
+    const parsed = answerSchema(reviewContext).parse(review({ findings: [{ ...note, ...sent }] }));
+    expect(parsed).toEqual({ ok: true, value: review({ findings: [{ ...note, ...kept }] }) });
+  });
+  it('never refuses or converts the other reported content of a review or work answer', () => {
+    expect(answerSchema(reviewContext).parse(review({ summary: deep }))).toEqual({ ok: true, value: review({ summary: absent }) });
+    expect(answerSchema(authorContext).parse(work({ status: 'blocked', summary: 5, caveats: null, remainingWork: [1], blocks: 'no device' })))
+      .toEqual({ ok: true, value: work({ status: 'blocked', summary: absent, caveats: [absent], remainingWork: [absent], blocks: null }) });
+  });
+  it.each([
+    ['a finding that is not an object', { findings: ['Scratch left behind.'] }],
+    ['findings that are not a list', { findings: note }],
+    ['no findings list', { findings: undefined }],
+    ['a verdict outcome', { outcome: 'accepted' }],
+  ])('refuses a review answer with %s', (_name, patch) => {
+    expect(answerSchema(reviewContext).parse(review()).ok).toBe(true);
+    expect(answerSchema(reviewContext).parse(review(patch)).ok).toBe(false);
   });
   it('admits explicitly declared external inputs and outputs without granting physical access', () => {
     const value = { ...declaration(),
@@ -160,138 +204,41 @@ describe('rewrite contract: exact brief declaration', () => {
   });
 
 });
-describe('rewrite contract: configured graph identities', () => {
-  it('refuses an id outside the context and names it, listing the admissible ids', () => {
-    const stage = (patch: object) => ({ stages: [{ ...plan().stages[0], ...patch }, plan().stages[1]] });
-    for (const [patch, kind, ids] of [[{ role: 'missing' }, 'role', 'author, reviewer'],
-      [{ commands: ['missing'] }, 'command', 'check']] as const) {
-      const refused = parsePlan(stage(patch), planContext);
-      expect(refused).toMatchObject({ ok: false, detail: expect.stringContaining(`Unknown ${kind} id missing; admissible ${kind} ids: ${ids}`) });
-    }
-    expect(parsePlan(stage({ role: 'missing' }), { ...planContext, roleIds: [] })).toMatchObject({ ok: false, detail: expect.stringContaining('admissible role ids: none') });
-  });
-});
-it('a gate carries no instruction', () => {
-  expect(parsePlan({ stages: [plan().stages[0], { ...plan().stages[1], instruction: 'Invalid gate instruction' }] }, planContext).ok).toBe(false);
-});
 it('declares decomposition with one optional boolean brief field', () => {
   expect(parseBrief(brief()).ok && (parseBrief(brief()) as any).value.decompose).toBeUndefined();
   expect(parseBrief(brief({ ...declaration(), decompose: true }))).toMatchObject({ ok: true, value: { decompose: true } });
   expect(parseBrief(brief({ ...declaration(), decompose: false }))).toMatchObject({ ok: true, value: { decompose: false } });
   expect(parseBrief(brief({ ...declaration(), decompose: 'yes' })).ok).toBe(false);
 });
-describe('rewrite contract: executable graph and repair references', () => {
-  it('admits ordinary work and an independent gate with an explicit repair return', () => {
-    expect(parsePlan(plan(), planContext)).toMatchObject({ ok: true, value: plan() });
-  });
-  const badPlans: [
-    string,
-    unknown
-  ][] = [
-    ['missing work instruction', {stages:[{id:'work',role:'author',purpose:'work',after:[]}]}],
-    ['duplicate stage identity', { stages: [plan().stages[0], plan().stages[0]] }],
-    ['missing dependency', { stages: [{ ...plan().stages[0], after: ['missing'] }] }],
-    ['duplicate dependency', { stages: [plan().stages[0], { ...plan().stages[1], after: ['work', 'work'] }] }],
-    ['dependency cycle', { stages: [{ ...plan().stages[0], after: ['review'] }, plan().stages[1]] }],
-    ['unknown role', { stages: [{ ...plan().stages[0], role: 'undeclared' }] }],
-    ['unknown command', { stages: [plan().stages[0], { ...plan().stages[1], commands: ['undeclared'] }] }],
-    ['duplicate command', { stages: [plan().stages[0], { ...plan().stages[1], commands: ['check', 'check'] }] }],
-    ['unknown checkpoint base', { stages: [{ ...plan().stages[0], baseCheckpoint: 'undeclared' }] }],
-    ['missing repair target', { stages: [plan().stages[0], { ...plan().stages[1], repair: { stage: 'missing', returnsTo: 'review' } }] }],
-    ['gate repair target', { stages: [plan().stages[0], { ...plan().stages[1], repair: { stage: 'review', returnsTo: 'review' } }] }],
-    ['wrong repair return', { stages: [plan().stages[0], { ...plan().stages[1], repair: { stage: 'work', returnsTo: 'work' } }] }],
-    ['repair depends on rejecting gate', { stages: [plan().stages[0], { ...plan().stages[1], repair: { stage: 'repair',
-     returnsTo: 'review' } }, { ...plan().stages[0], id: 'repair', after: ['review'] }] }],
-    ['retired purpose', { stages: [{ ...plan().stages[0], purpose: 'choose' }] }],
-    ['planner artifact grammar', { stages: [{ ...plan().stages[0], products: [] }] }],
-    ['unknown plan field', { ...plan(), products: [] }],
-  ];
-  it.each(badPlans)('refuses %s', (_name, value) => {
-    expect(parsePlan(value, planContext).ok).toBe(false);
-  });
-});
 describe('rewrite contract: one typed answer owner', () => {
-  const pending = { status: 'not_assessed', reason: 'pending_work', evidence: 'The declared later work has not run.' };
-  const blocker = { id: 'f1', class: 'criterion_unmet', paths: [], reason: 'Unmet.', criterionIds: ['c1'] };
-  const failed = { status: 'fail', evidence: 'A declared criterion remains unsatisfied.' };
-  const gateCases: [
-    string,
-    AnswerContext,
-    unknown,
-    boolean
-  ][] = [
-    ['final accepted', gateContext, gate(), true],
-    ['missing criterion', gateContext, { ...gate(), answer: { ...gate().answer, criteria: {} } }, false],
-    ['extra criterion', gateContext, { ...gate(), answer: { ...gate().answer, criteria: { ...gate().answer.criteria,
-     extra: gate().answer.criteria.c1 } } }, false],
-    ['pending intermediate', { ...gateContext, final: false }, { ...gate(), answer: { ...gate().answer, criteria: { c1: pending },
-     result: undefined } }, false],
-    ['pending final', gateContext, { ...gate(), answer: { ...gate().answer, criteria: { c1: pending } } }, false],
-    ['failed full acceptance', gateContext, { ...gate(), answer: { ...gate().answer, criteria: { c1: failed } } }, false],
-    ['unpermitted blocked acceptance', gateContext, { ...gate(), answer: { ...gate().answer, outcome: 'accepted_blocked', criteria: {
-     c1: failed } } }, false],
-    ['permitted blocked acceptance', { ...gateContext, allowBlocked: true }, { ...gate(), answer: { ...gate().answer,
-     outcome: 'accepted_blocked' } }, true],
-    ['unknown result label', gateContext, { ...gate(), answer: { ...gate().answer, result: 'undeclared' } }, false],
-    ['required final result', gateContext, { ...gate(), answer: { ...gate().answer, result: undefined } }, false],
-    ['intermediate result label', { ...gateContext, final: false }, gate(), false],
-    ['rejected result label', gateContext, { ...gate(), answer: { ...gate().answer, outcome: 'rejected_repairable', criteria: {
-     c1: failed }, findings: [blocker] } }, true],
-    ['unknown outcome', gateContext, { ...gate(), answer: { ...gate().answer, outcome: 'maybe' } }, false],
-    ['unknown nested answer field', gateContext, { ...gate(), answer: { ...gate().answer, effectivePass: true } }, false],
-    ['unknown criterion field', gateContext, { ...gate(), answer: { ...gate().answer, criteria: { c1: { ...gate().answer.criteria.c1,
-     score: 1 } } } }, false],
-    ['wrong purpose envelope', { ...gateContext, purpose: 'work' }, gate(), false],
-  ];
-  it('refuses a repairable rejection without a blocking finding on receipt only; the wire schema is unchanged', () => {
-    const value = { ...gate(), answer: { ...gate().answer, outcome: 'rejected_repairable', criteria: { c1: failed } } };
-    const schema = answerSchema(gateContext);
-    expect(schema.parse(value).ok).toBe(false);
-    expect(z.fromJSONSchema(schema.json).safeParse(value).success).toBe(true);
-  });
-  it.each(gateCases)('%s', (_name, context, value, admitted) => {
-    const schema = answerSchema(context);
+  it.each([
+    ['an author answer', authorContext, work(), true],
+    ['an author answer with an unlisted status', authorContext, work({ status: 'accepted' }), false],
+    ['an author answer without a result label', authorContext, work({ result: undefined }), false],
+    ['an author answer with an undeclared result label', authorContext, work({ result: 'undeclared' }), false],
+    ['no result label when the brief declares none', { ...authorContext, resultIds: [] }, work({ result: undefined }), true],
+    ['a result label when the brief declares none', { ...authorContext, resultIds: [] }, work(), false],
+    ['an unknown author field', authorContext, work({ passed: true }), false],
+    ['a review answer', reviewContext, review(), true],
+    ['a review with no findings', reviewContext, review({ findings: [] }), true],
+    ['a review answering the author', authorContext, review(), false],
+    ['an author answer to the review', reviewContext, work(), false],
+  ] as const)('%s', (_name, context, value, admitted) => {
+    const schema = answerSchema(context as AnswerContext);
     expect(schema.parse(value).ok).toBe(admitted);
     expect(z.fromJSONSchema(schema.json).safeParse(value).success).toBe(admitted);
   });
-  const labelCases = [
-    [true, ['delivered'], 'accepted', 'delivered', true],
-    [true, ['delivered'], 'accepted', undefined, false],
-    [true, ['delivered'], 'accepted_blocked', 'delivered', true],
-    [true, ['delivered'], 'accepted_blocked', undefined, false],
-    [true, ['delivered'], 'rejected_repairable', undefined, true],
-    [true, ['delivered'], 'rejected_repairable', 'delivered', true],
-    [true, ['delivered'], 'rejected_irreparable', undefined, true],
-    [true, ['delivered'], 'rejected_irreparable', 'delivered', true],
-    [false, ['delivered'], 'accepted', undefined, true],
-    [false, ['delivered'], 'accepted', 'delivered', false],
-    [true, [], 'accepted', undefined, true],
-    [true, [], 'accepted', 'delivered', false],
-    [true, ['delivered'], 'accepted', 'unknown', false],
-    [true, ['delivered'], 'accepted', ['delivered'], false],
-  ] as const;
-  it.each(labelCases)('result grammar final=%s labels=%j outcome=%s result=%j', (final, resultIds, outcome, result, expected) => {
-    const schema = answerSchema({ ...gateContext, final, resultIds: [...resultIds], allowBlocked: true });
-    const value = { ...gate(), answer: { ...gate().answer, outcome, result, findings: outcome === 'rejected_repairable' ? [blocker] : [] } };
-    expect(schema.parse(value).ok).toBe(expected);
-    expect(z.fromJSONSchema(schema.json).safeParse(value).success).toBe(expected);
-  });
-  it('author evidence is admitted without treating its prose as an engine outcome', () => {
-    const value = { kind: 'work', answer: { status: 'environment_gap', summary: 'accepted', caveats: [],
-     remainingWork: ['Criterion needs another environment.'], blocks: { criterionIds: ['c1'], paths: ['data/input.txt'] } } };
-    expect(answerSchema({ ...gateContext, purpose: 'work' }).parse(value)).toMatchObject({ ok: true, value });
-  });
   it.each([
-    ['duplicate criteria', { ...gateContext, criterionIds: ['c1', 'c1'] }],
-    ['invalid criterion identity', { ...gateContext, criterionIds: ['criterion.with.dot'] }],
-    ['duplicate command context', { ...gateContext, commandIds: ['check', 'check'] }],
+    ['duplicate criteria', { ...reviewContext, criterionIds: ['c1', 'c1'] }],
+    ['invalid criterion identity', { ...reviewContext, criterionIds: ['criterion.with.dot'] }],
+    ['duplicate results', { ...authorContext, resultIds: ['delivered', 'delivered'] }],
   ])('refuses schema generation with %s', (_name, context) => {
     expect(() => answerSchema(context)).toThrow();
   });
 });
 describe('rewrite contract: strict runtime configuration', () => {
   const runtime = { roles: [{ id: 'author', description: 'Writes the deliverable.',
-   prompt: 'Follow the brief.', backend: 'codex', model: 'declared-model', effort: 'declared-effort' }], sharedCaches: [], devices: ['/dev/null'], providerHomes: { codex: [], claude: [] } };
+   backend: 'codex', model: 'declared-model', effort: 'declared-effort' }], sharedCaches: [], devices: ['/dev/null'], providerHomes: { codex: [], claude: [] } };
   it.each([
     ['declared runtime', runtime, true],
     ['retired duplicate device declaration', { ...runtime, devices: ['/dev/null', '/dev/null'] }, true],
@@ -309,7 +256,7 @@ describe('rewrite contract: one pinned unit per run and addressed journal comman
   const ref = { path: 'runtime/.pin', sha256: hash };
   const admitted = { bytes: { ...ref, path: 'brief.md' }, declaration: { ...declaration(), body: 'Goal.' },
     digest: hash };
-  const role = { id: 'author', description: 'Author.', prompt: 'Follow the brief.', backend: 'codex', model: 'model', effort: 'effort' };
+  const role = { id: 'author', description: 'Author.', backend: 'codex', model: 'model', effort: 'effort' };
   const unit = { run: 'run_a', authority: 'synthetic-run', runtime: ref };
   const observation = { unit, state: 'unknown', owner: null, evidence: [], detail: 'Not observable.' };
   const setup = { project: 'source', target: 'project', brief: hash, inputs: [], outputs: [], nativeGrant: 'applied', commands: [] };
@@ -317,7 +264,7 @@ describe('rewrite contract: one pinned unit per run and addressed journal comman
   const intervention = { address: { run: 'run_a', stage: 'work', attempt: 'attempt_a', invocation: 1 }, kind: 'guide', content: ref };
   const intent = { id: 'intent_a', run: 'run_a', unit, expectedCursor: 0, kind: 'start' };
   const operation = { intent, state: 'acknowledged', cursor: 1, observation, evidence: [], detail: 'Appended.' };
-  const status = {...wireStatus('run_a'),journalCursor:1,statusSince:0,gates:[{scope:'delivery' as const,stage:'review',attempt:'attempt_a',outcome:'rejected_repairable' as const,answer:ref,cursor:1}]};
+  const status = {...wireStatus('run_a'),journalCursor:1,statusSince:0};
   const parsers = [
     ['Launch', parseLaunch, launch], ['SetupRequest', parseSetupRequest, { project: 'source', target: 'project', brief: admitted, runtime: ref }],
     ['SetupEvidence', parseSetupEvidence, setup], ['RunRef', parseRunRef, unit],
@@ -325,13 +272,13 @@ describe('rewrite contract: one pinned unit per run and addressed journal comman
     ['ControlIntent', parseControlIntent, intent], ['Operation', parseOperation, operation],
   ] as const;
   it.each(['codex', 'claude'] as const)('applies one launch backend %s to every role and retains configuration when absent', backend => {
-    expect(parseLaunch({ ...launch, backend, roles: [role, { ...role, id: 'gate', backend: 'claude' }] })).toMatchObject({ ok: true,
-     value: { backend, roles: [{ ...role, backend }, { ...role, id: 'gate', backend }] } });
+    expect(parseLaunch({ ...launch, backend, roles: [role, { ...role, id: 'review', backend: 'claude' }] })).toMatchObject({ ok: true,
+     value: { backend, roles: [{ ...role, backend }, { ...role, id: 'review', backend }] } });
     expect(parseLaunch(launch)).toMatchObject({ ok: true, value: { roles: [role] } });
     expect(parseLaunch({ ...launch, backend: 'other' }).ok).toBe(false);
   });
   it('a launch recorded without a backend keeps each role on its own; a stored one with a backend still applies it', () => {
-    const mixed = [role, { ...role, id: 'gate', backend: 'claude' }];
+    const mixed = [role, { ...role, id: 'review', backend: 'claude' }];
     expect(parseLaunch({ ...launch, roles: mixed })).toMatchObject({ ok: true, value: { roles: mixed } });
     expect(parseLaunch({ ...launch, backend: 'claude', setup: { ...setup, backend: 'claude' }, roles: mixed })).toMatchObject({ ok: true,
      value: { roles: [{ ...role, backend: 'claude' }, mixed[1]] } });
@@ -394,10 +341,6 @@ describe('rewrite contract: one pinned unit per run and addressed journal comman
     ['future status version', parseRunStatusFile, { ...status, version: 5 }],
     ['unknown run status', parseRunStatusFile, { ...status, status: 'maybe' }],
     ['removed stop reason', parseRunStatusFile, { ...status, stopReason: 'held' }],
-    ['future gate cursor', parseRunStatusFile, { ...status, journalCursor: 0 }],
-    ['duplicate gate attempt', parseRunStatusFile, { ...status, gates: [...status.gates, ...status.gates] }],
-    ['gate metadata', parseRunStatusFile, { ...status, gates: [{ ...status.gates[0], score: 1 }] }],
-    ['unknown gate outcome', parseRunStatusFile, { ...status, gates: [{ ...status.gates[0], outcome: 'pass' }] }],
     ['negative journal cursor', parseRunStatusFile, { ...status, journalCursor: -1 }],
     ['status entered beyond cursor', parseRunStatusFile, { ...status, statusSince: 2 }],
   ];
@@ -405,7 +348,7 @@ describe('rewrite contract: one pinned unit per run and addressed journal comman
   it.each(['interrupted','unknown'])('accepts declared correction focus on %s with a valid journal lifecycle',state=>{
     const value={...status,status:state,journalStatus:'running',stopReason:null,currentStage:null,
       ...(state==='interrupted'?{interruption:{detail:'interrupted',resume:'flowcrew resume run_a'}}:{}),
-      attention:{reason:'recovery_unknown',detail:'Controller unavailable',condition:null},
+      attention:{reason:'recovery_unknown',detail:'Controller unavailable'},
       host:{...status.host,activation:{state:'unknown',owner:null,checkedAt:null}}};
     expect(parseRunStatusFile(value).ok).toBe(false);
     expect(parsePublicRunStatus(value).ok).toBe(true);
@@ -443,12 +386,10 @@ it('ships native CLI defaults without operational budgets', () => {
   if (result.ok)
     expect(result.value.roles.map(role => [role.backend, role.model, role.effort])).toEqual(Array(2).fill(['codex', 'default', 'default']));
 });
-it('ships roles with no prompt of their own, and a role without one adds no text', () => {
+it.each(['', 'declared'])('refuses a runtime role prompt and names the field to delete (%j)', prompt => {
   const shipped = JSON.parse(readFileSync(new URL('../config/runtime.json', import.meta.url), 'utf8'));
-  expect(shipped.roles.every((role: Record<string, unknown>) => !('prompt' in role))).toBe(true);
-  const result = parseRuntime(shipped);
-  expect(result.ok && result.value.roles.map(role => role.prompt)).toEqual(['', '']);
-  expect(parseRuntime({ roles: [{ ...shipped.roles[0], prompt: 'declared' }] })).toMatchObject({ ok: true, value: { roles: [{ prompt: 'declared' }] } });
+  expect(parseRuntime({ roles: [{ ...shipped.roles[0], prompt }] })).toMatchObject({ ok: false, kind: 'invalid',
+    detail: expect.stringContaining('Delete roles[].prompt') });
 });
 // Independent synthetic transcriptions replace private acceptance declarations.
 // The private rehearsal is external and never discovered by Vitest.
@@ -487,13 +428,12 @@ it('retires nested command keys identically in public parsing, admission and rec
     expect(admittedBriefSchema.parse({ bytes: ref, digest: ref.sha256, declaration: recorded }).declaration.commands).toEqual([command]);
   }
   expect(parseBrief(brief({ ...declaration(), commands: [{ ...command, surprise: true }] })).ok).toBe(false);
-  const original = plan();
-  expect(parsePlan(original, planContext).ok).toBe(true);
-  expect(parsePlan({ stages: [original.stages[0], { ...original.stages[1], unconfined: true }] }, planContext).ok).toBe(false);
 });
 it('retires runtime sandbox keys together with one visible advisory and still rejects unrelated keys', () => {
-  const roles = [{ id: 'role', backend: 'codex', model: 'fixture', effort: 'low', prompt: 'synthetic', description: '' }];
+  const roles = [{ id: 'role', backend: 'codex', model: 'fixture', effort: 'low', description: '' }];
   const warnings: string[] = [];
+  expect(parseRuntime({ roles, notify: ['sh', '-c', 'cat'] })).toMatchObject({ ok: true, value: { notify: ['sh', '-c', 'cat'] } });
+  for (const notify of [[], [''], 'sh']) expect(parseRuntime({ roles, notify }).ok).toBe(false);
   expect(parseRuntime({ roles, sharedCaches: ['missing'], devices: null, providerHomes: false }, line => warnings.push(line))).toEqual({ ok: true, value: { roles } });
   expect(warnings).toHaveLength(1); expect(warnings[0]).toContain('these keys constrain nothing');
   expect(parseRuntime({ roles, another: true }).ok).toBe(false);
@@ -530,40 +470,26 @@ it('decodes historical authority/setup DTOs and omits sandbox fields from new se
 });
 
 it('retires historical relation fields without exposing them to new authors',()=>{
-  const legacy={...plan(),observations:{arbitrary:'retired data'}};
-  expect(parsePlan(legacy,planContext)).toEqual({ok:true,value:plan()});
-  const work={kind:'work',answer:{status:'delivered',summary:'Historical work',caveats:[],remainingWork:[],blocks:null}};
-  const schema=answerSchema({...gateContext,purpose:'work'});
+  const sent = work();
+  const schema=answerSchema(authorContext);
   expect(JSON.stringify(schema.json)).not.toContain('observations');
-  expect(schema.parse({...work,answer:{...work.answer,observations:'ignored'}})).toEqual({ok:true,value:work});
-  expect(schema.parse({...work,answer:{...work.answer,surprise:true}}).ok).toBe(false);
-});
-
-
-
-it('keeps unknown plan and stage object keys as strict-schema refusal Results after retirement', () => {
-  for (const key of ['constructor', 'toString']) {
-    const proposal = plan();
-    for (const value of [{ ...proposal, [key]: { unexpected: true } },
-      { ...proposal, stages: [{ ...proposal.stages[0], [key]: { unexpected: true } }, ...proposal.stages.slice(1)] }]) {
-      expect(parsePlan(value, planContext)).toMatchObject({ ok: false, kind: 'invalid', detail: expect.stringContaining(key) });
-    }
-  }
+  expect(schema.parse({...sent,answer:{...sent.answer,observations:'ignored'}})).toEqual({ok:true,value:sent});
+  expect(schema.parse({...sent,answer:{...sent.answer,surprise:true}}).ok).toBe(false);
 });
 
 // Literal expected rows are independent of the production predicates.
 describe('journal disposition to displayed state',()=>{
-  const row={id:'Work',purpose:'gate' as const,role:'author',after:[],goal:'Goal',commands:[],revision:'Revision',
+  const row={id:'Work',purpose:'review' as const,role:'author',after:[],goal:'Goal',commands:[],revision:'Revision',
     attempts:1,lastEnding:null,verdict:null,startedAt:null,settledAt:null};
   it.each(['parked','needs-correction','interrupted','unknown'])('rejects displayed %s in the journal status file',state=>{
     const {readiness,...host}=wireStatus().host;
-    const output={...wireStatus(),version:4,host,stages:[{...row,id:'gate',after:['work'],state}]};
+    const output={...wireStatus(),version:4,host,stages:[{...row,id:'review',after:['work'],state}]};
     expect(parseRunStatusFile(output).ok).toBe(false);
     expect(parsePublicRunStatus(output).ok).toBe(true);
   });
   it.each(['pending','dormant','running','settled','skipped'])('decodes journal %s without displaying it twice',state=>{
     const {readiness,...host}=wireStatus().host;
-    const file={...wireStatus(),version:4,host,stages:[{...row,id:'gate',after:['work'],state}]};
+    const file={...wireStatus(),version:4,host,stages:[{...row,id:'review',after:['work'],state}]};
     expect(parseRunStatusFile(file).ok).toBe(true);
     expect(parsePublicRunStatus(file).ok).toBe(state!=='dormant');
   });
@@ -606,7 +532,7 @@ it('preserves an optional declared brief title without extracting prose', () => 
 it('a running run carries a command-limit attention through display, and only a running run with no stop reason may', async () => {
   const {wireStatus}=await import('./fixtures/rewrite-status.js');
   const {currentStatus,commandLimit,validStatus}=await import('../dist-rewrite/contract/status.mjs');
-  const attention={reason:'command_limit' as const,cursor:9,condition:null,detail:'command Long passed its time limit'};
+  const attention={reason:'command_limit' as const,cursor:9,detail:'command Long passed its time limit'};
   const running={...wireStatus(),version:4,status:'running',journalStatus:'running',stopReason:null,attention,journalCursor:9,statusSince:1,
     host:{interpretation:[],activation:{owner:null,state:'active',checkedAt:null}}};
   expect(validStatus(running)).toBe(true);
@@ -616,15 +542,15 @@ it('a running run carries a command-limit attention through display, and only a 
   for(const refused of [{...running,status:'parked',journalStatus:'parked',stopReason:'backstop'},{...running,attention:{...attention,condition:'gate'}},
     {...running,stopReason:'cancelled'},{...running,attention:{...attention,reason:'unheard'}}])expect(validStatus(refused)).toBe(false);
 });
-it('validates bounded checkpoint, attention cause and recorded backstop time metadata',async()=>{
+it('validates bounded checkpoint and attention cause metadata',async()=>{
   const {wireStatus}=await import('./fixtures/rewrite-status.js');
   const base=wireStatus('Facts','parked'),{readiness,...host}=base.host;
   const s={...base,version:4 as const,host};
   const value={...s,checkpoints:{count:4,latestAt:'2026-11-18T14:22:19Z'},
-    attention:{...s.attention!,cause:'resume_refused'},backstop:{...s.backstop,pausedAt:'2026-11-18T14:22:19Z'}};
+    attention:{...s.attention!,cause:'resume_refused'}};
   expect(parseRunStatusFile(value)).toEqual({ok:true,value});
   for(const patch of [{checkpoints:{count:-1,latestAt:null}},{checkpoints:{count:4,latestAt:'unknown'}},
-    {attention:{...value.attention,cause:'free prose'}},{backstop:{...value.backstop,pausedAt:'unknown'}}]){
+    {attention:{...value.attention,cause:'free prose'}}]){
     expect(parseRunStatusFile({...value,...patch}).ok).toBe(false);
   }
 });
@@ -645,11 +571,10 @@ describe('rewrite contract: answer fields carry their own meaning', () => {
     return found;
   }
   it.each([
-    ['work', { ...gateContext, purpose: 'work' }],
-    ['gate with results and blocking allowed', { ...gateContext, allowBlocked: true }],
-    ['progress gate', { ...gateContext, final: false }],
+    ['work', authorContext],
+    ['review', reviewContext],
   ] as const)('describes every %s field', (_name, context) => {
-    expect(undescribed(answerSchema(context as AnswerContext).json as Node)).toEqual([]);
+    expect(undescribed(answerSchema(context).json as Node)).toEqual([]);
   });
 });
 
@@ -658,16 +583,14 @@ it('validates lifecycle reasons and required status fields at the canonical owne
     ['parked','backstop'],['parked','attempt_failed'],['parked','recovery_unknown'],['parked','closure_unconfirmed'],
     ['parked','accounting_unsettled'],['parked','claim_unreleased'],['parked','command_unfinished'],['complete','completed'],
     ['accepted_blocked','accepted_blocked'],['incomplete','command_missing'],['incomplete','command_nonzero'],
-    ['incomplete','command_unfinished'],['incomplete','outputs_unpreserved'],['failed','gate_irreparable'],
+    ['incomplete','command_unfinished'],['incomplete','outputs_unpreserved'],['incomplete','attempt_failed'],['failed','review_irreparable'],
     ['failed','attempt_failed'],['failed','contract_refused'],['failed','isolation_refused'],['escalated','recovery_unknown'],['cancelled','cancelled']] as const;
   for (const [state,reason] of pairs) {
     const base = wireStatus('RunOne',state);
-    const value = {...base,stopReason:reason,attention:reason === null ? null : {reason,detail:'Opaque diagnostic',condition:reason === 'backstop' ? 'gate' : null},
-      ...(reason === 'backstop' ? {backstop:{...base.backstop,gateSuffix:3,condition:'gate'}} : {})};
+    const value = {...base,stopReason:reason,attention:reason === null ? null : {reason,detail:'Opaque diagnostic'}};
     expect(parseRunStatusFile(value).ok,`${state}/${reason}`).toBe(true);
   }
   expect(parseRunStatusFile({...wireStatus(),usage:{...wireStatus().usage,state:'partial'}}).ok).toBe(true);
-  expect(parseRunStatusFile({...wireStatus(),backstop:null}).ok).toBe(false);
   for (const key of Object.keys(wireStatus()).filter(key=>key !== 'requester')) {
     const value: Record<string,unknown> = {...wireStatus()}; delete value[key];
     expect(parseRunStatusFile(value).ok,key).toBe(false);
@@ -685,7 +608,7 @@ it.each([
 });
 
 
-const status = {...wireStatus('run_a'),currentStage:'delivery_work',gates:[{stage:'progress_gate',attempt:'attempt_a',scope:'delivery',outcome:'accepted',answer:{path:'evidence/gate.json',sha256:'a'.repeat(64)},cursor:4}]};
+const status = {...wireStatus('run_a'),currentStage:'delivery_work'};
 it.each([
   ['complete/cancelled', { status: 'complete', stopReason: 'cancelled', currentStage: null }],
   ['cancelled/completed', { status: 'cancelled', stopReason: 'completed', currentStage: null }],
@@ -694,12 +617,10 @@ it.each([
   ['pending with stop', { status: 'pending', stopReason: 'recovery_unknown', currentStage: null }],
   ['parked without reason', { status: 'parked', stopReason: null }],
   ['failed/completed', { status: 'failed', stopReason: 'completed', currentStage: null }],
-  ['incomplete/gate rejection', { status: 'incomplete', stopReason: 'gate_irreparable', currentStage: null }],
+  ['incomplete/review rejection', { status: 'incomplete', stopReason: 'review_irreparable', currentStage: null }],
   ['terminal with current stage', { status: 'complete', stopReason: 'completed' }],
   ['malformed time', { publishedAt: 'yesterday' }],
   ['missing time', { publishedAt: undefined }],
-  ['retired progress scope', { gates: [{ ...status.gates[0], scope: 'progress' }] }],
-  ['unknown scope', { gates: [{ ...status.gates[0], scope: 'finalish' }] }],
 ])('refuses inconsistent public status: %s', (_label, patch) => {
   expect(parseRunStatusFile({ ...status, ...patch }).ok).toBe(false);
 });
@@ -739,4 +660,47 @@ it('decodes fixed status graphs and their pending subsets at both wire boundarie
       expect(decode({...wireStatus('Run','pending'),stages:rows,plan:{revision:'Revision',pending:{stages:pending}}}).ok).toBe(true);
     }
   }
+});
+
+it.each([{ check: 'passed', review: 'none' }, { check: 'not_passed', review: 'unavailable' }, { check: 'none', review: 'no_failure' },
+  { check: 'passed', review: 'failures' }] as const)(
+  'reads delivery %j and the author claim as optional status fields at both wire boundaries', delivery => {
+  const value = { ...wireStatus('Run', 'complete'), stopReason: 'completed' as const, currentStage: null, delivery, authorResult: 'delivered', lastReview: { round: 1, failures: 0, notes: 2 } };
+  for (const parse of [parseRunStatusFile, parsePublicRunStatus]) {
+    expect(parse(value)).toMatchObject({ ok: true, value: { delivery, authorResult: 'delivered', lastReview: { round: 1, failures: 0, notes: 2 } } });
+    for (const wrong of ['passed', { check: 'passed' }, { ...delivery, check: 'failed' }, { ...delivery, review: 'passed' }])
+      expect(parse({ ...value, delivery: wrong })).toMatchObject({ ok: false });
+  }
+});
+
+it('reads a status file of 0.12.x under the current names, counting the findings it holds', () => {
+  const stage = {id:'gate',purpose:'gate',role:'gate',after:['work'],commands:[],revision:'R',state:'settled',attempts:1,lastEnding:'delivered',verdict:null,startedAt:null,settledAt:null};
+  const note = {text:'Review finding: Note: stale comment',command:'',output:''}, failure = {text:'Review finding: crashes',command:'sh probe.sh',output:'TypeError'};
+  const activity = {invocation:{charge:'work',address:{kind:'stage',run:'Run',stage:'gate',attempt:'A',invocation:1}},source:'gate',stage:'gate',state:'ended',lastEventAt:null,lastTool:null,summary:null,toolRunning:false,observation:'progress'};
+  const old = {...wireStatus('Run','complete'),stages:[stage],activity:[activity],reviewedRound:2,delivery:{check:'passed',review:'findings'},reviewFindings:[note,failure,note],
+    advisoryFindings:[note,failure].map(item => ({text:`${item.text}${item.command && ` Command: ${item.command}`}`,criterionIds:[]})),gates:[],backstop:{rule:'C2',gateThreshold:3,gateSuffix:0},attention:{reason:'completed',detail:'Done',condition:null}};
+  for (const parse of [parseRunStatusFile, parsePublicRunStatus]) {
+    const read = parse(old);
+    expect(read).toMatchObject({ok:true,value:{stages:[{id:'gate',purpose:'review'}],activity:[{source:'review'}],lastReview:{round:2,failures:1,notes:2},delivery:{review:'failures'}}});
+    expect((read as any).value.reviewFindings.map((item: any) => item.text)).toEqual(['Review note: Note: stale comment','Review failure: crashes','Review note: Note: stale comment']);
+    expect((read as any).value.advisoryFindings.map((item: any) => item.text)).toEqual(['Review note: Note: stale comment','Review failure: crashes Command: sh probe.sh']);
+    for (const retired of ['gates','backstop','reviewedRound']) expect((read as any).value).not.toHaveProperty(retired);
+    expect(parse({...old,reviewFindings:[note]})).toMatchObject({ok:true,value:{lastReview:{round:2,failures:0,notes:1},delivery:{review:'no_failure'}}});
+    // Pre-release builds of 0.12.4 wrote neither the round nor the findings in parts, only the review's lines.
+    const {reviewedRound:_round,reviewFindings:_parts,advisoryFindings:_lines,...first} = old;
+    const lines = [{text:`${failure.text} Command: sh probe.sh\n Output: TypeError`,criterionIds:[]},{text:note.text,criterionIds:[]},{text:'A later review gave no usable answer.',criterionIds:[]}];
+    expect(parse({...first,advisoryFindings:lines})).toMatchObject({ok:true,value:{lastReview:{failures:1,notes:1},delivery:{review:'failures'},
+      reviewFindings:[{text:'Review failure: crashes',command:'sh probe.sh\n',output:'TypeError'},{text:'Review note: Note: stale comment',command:'',output:''}],
+      advisoryFindings:[{text:'Review failure: crashes Command: sh probe.sh\n Output: TypeError'},{text:'Review note: Note: stale comment'},{text:'A later review gave no usable answer.'}]}});
+    expect(parse({...first,delivery:{check:'passed',review:'clean'}})).toMatchObject({ok:true,value:{lastReview:{failures:0,notes:0},delivery:{review:'no_failure'}}});
+  }
+  expect(parseRunStatusFile({...wireStatus('Run','failed'),stopReason:'gate_irreparable',attention:{reason:'gate_irreparable',detail:'Rejected',condition:null}}))
+    .toMatchObject({ok:true,value:{stopReason:'review_irreparable',attention:{reason:'review_irreparable'}}});
+});
+
+it('refuses a configuration that still names the old reviewer role, whatever else it declares, and says what to rename', () => {
+  const role = (id: string) => ({id,description:id,backend:'codex' as const,model:'default',effort:'default'});
+  for (const roles of [['work','gate'],['work','gate','review']])
+    expect(parseRuntime({roles:roles.map(role)})).toMatchObject({ok:false,kind:'invalid',detail:expect.stringContaining('rename the role id gate to review')});
+  expect(parseRuntime({roles:['work','review'].map(role)}).ok).toBe(true);
 });

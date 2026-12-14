@@ -1,11 +1,12 @@
 import type { DatabaseSync } from 'node:sqlite';
-import {identity, currentBoot, nativeTool, observeController} from './identity.mjs';
-export {identity, ownIdentity, nativeTool, observeStatus, observeController} from './identity.mjs';
-export {notify, pushes, withDelivery} from './session-push.mjs';
+import {sqlite, identity, currentBoot, nativeTool, observeController} from './identity.mjs';
+export {sqlite, identity, ownIdentity, nativeTool, observeStatus, observeController} from './identity.mjs';
+export {notify, pushes, recordChannel, withDelivery} from './session-push.mjs';
 export { ActivityWindow, sampleActivity, INACTIVITY_MESSAGE, authorActivity, quietObservation,
   type ExecutionActivity, type GuideDelivery, type GuideStatus } from './activity.js';
 import { isAbsolute, resolve } from 'node:path';
 import { spawn, execFile } from 'node:child_process';
+import { writeSync, closeSync } from 'node:fs';
 import { readFile, open, rm, access, stat, readdir } from 'node:fs/promises';
 import { createHash, randomUUID } from 'node:crypto';
 import { promisify, isDeepStrictEqual } from 'node:util';
@@ -400,11 +401,22 @@ if (inOperation) {
     try {
       if (message.exec) {
         process.removeListener('disconnect', disconnected);
-        process.chdir(message.exec.cwd);
         // The operation executor anchors the recorded group until the recorder closes it.
         // Losing the recorder interrupts work; it never leaves a crash-proof exit waiter.
         process.once('disconnect', () => process.kill(-process.pid, 'SIGKILL'));
-        const native = spawn(message.exec.argv[0], message.exec.argv.slice(1), { cwd: message.exec.cwd, env: message.exec.env, stdio: 'inherit' });
+        // No pid means no process: entering the directory or spawn threw, or spawn has only its error left to emit.
+        let native: ReturnType<typeof spawn> | undefined, refused: unknown;
+        try {
+          process.chdir(message.exec.cwd);
+          native = spawn(message.exec.argv[0], message.exec.argv.slice(1), { cwd: message.exec.cwd, env: message.exec.env, stdio: 'inherit' });
+          if (!native.pid) refused = await new Promise(resolve => native!.once('error', resolve));
+        } catch (error) { refused = error; }
+        // This executor never reads stdin; only the native program's copy may, so a write it never reads fails instead of blocking the recorder.
+        closeSync(0);
+        if (!native?.pid) {
+          writeSync(2, `Could not start ${message.exec.argv[0]}: ${String(refused)}\n`); // Into the retained stderr.
+          process.send!({ notStarted: true }); return;
+        }
         // Keep the executor alive to report the native exit before the recorder closes the group.
         const exited = new Promise<{ exit: number | null; signal: string | null }>((resolve, reject) => {
           native.once('error', reject); native.once('exit', (exit, signal) => resolve({ exit, signal }));
@@ -417,8 +429,7 @@ if (inOperation) {
         process.removeListener('disconnect', disconnected);
         // The controller creates this witness before acknowledgement, holds it through its last write,
         // and never removes it. Its identity survives land outside the raw-evidence deletion extents.
-        const { DatabaseSync } = await import('node:sqlite');
-        controllerLock = new DatabaseSync(message.controllerLock!);
+        controllerLock = new (sqlite().DatabaseSync)(message.controllerLock!);
         controllerLock.exec('BEGIN EXCLUSIVE'); // Held until process exit; the kernel also releases it on SIGKILL.
         cooperativeAbort();
         const entry = message.supervisor; inOperation = false; controllerOwner = owner;
@@ -488,7 +499,7 @@ export async function launchInvocation(program: OwnedProgram, ports: ProcessPort
     }
   })() : Promise.resolve();
   worker.owner = { ...worker.owner,
-    streams: { stdout: paths[0], stderr: paths[1] } };
+    streams: { stdout: paths[0], stderr: paths[1] }, ...(program.attempt ? { attempt: program.attempt } : {}) };
   let limited: Promise<void> = Promise.resolve(), limitFailure: Extract<Result<never>, { ok: false }> | undefined;
   let released = false, closureAttempted = false, timer: NodeJS.Timeout | undefined, grace: NodeJS.Timeout | undefined;
   let retire = (_reason: ProcessReceipt['terminationCause'] | null = null) => { };
@@ -503,27 +514,31 @@ export async function launchInvocation(program: OwnedProgram, ports: ProcessPort
     if (program.stdin && createHash('sha256').update(input.value).digest('hex') !== program.stdin.sha256) return bad('invalid',
       'Stdin reference mismatch');
     worker.child.stdin!.on('error', () => { });
-    let nativeExit = false, updates = Promise.resolve();
+    let nativeExit = false, notStarted = false, updates = Promise.resolve();
     const elapsed = new Promise<ProcessReceipt['terminationCause'] | null>(resolve => { retire = (reason = null) => resolve(reason); });
     const outcome = new Promise<{ exit: number | null; signal: string | null }>(resolve => {
       worker.child.on('message', (value: any) => {
         updates = updates.then(async () => {
           if (value.member) await recordMember(worker, value.member, async (_previous, owner) =>
             ports.recordProcess({ type: 'ownership', owner, state: 'live' }));
-          else { nativeExit = !!value.nativeExit; worker.child.stdin!.end(); resolve(value.nativeExit ?? { exit: null, signal: null }); }
+          else { nativeExit = !!value.nativeExit; notStarted = !!value.notStarted; worker.child.stdin!.end(); resolve(value.nativeExit ?? { exit: null, signal: null }); }
         }).catch(() => resolve({ exit: null, signal: null }));
       });
       worker.done.then(() => updates.then(() => resolve({ exit: null, signal: null })));
     });
-    if (!abort.aborted && (io?.onLimit || program.durationMs === undefined || performance.now() - started < program.durationMs)) {
+    const end = program.deadline ?? Infinity;
+    if (!abort.aborted && performance.now() < end
+      && (io?.onLimit || program.durationMs === undefined || performance.now() - started < program.durationMs)) {
       if (!await send(worker.child, { exec: { argv: program.argv, env: environment, cwd: program.cwd } }
         )) return bad('unknown', 'Invocation interrupted at recorded start barrier');
       released = true; if (abort.aborted) cancel();
-      const tick = () => { if (program.durationMs === undefined) return; const remaining = program.durationMs - (performance.now() - started);
-        if (remaining > 0) { timer = setTimeout(tick, Math.min(remaining, 2147483647)); return; }
-        if (!io?.onLimit) return interrupt('duration');
-        limited = io.onLimit().catch((error: unknown) => bad('unknown', String(error))).then(recorded => {
-          if (!recorded.ok) { limitFailure = recorded; interrupt('duration'); } }); }; tick();
+      let limit = program.durationMs === undefined ? Infinity : started + program.durationMs;
+      // One timer for both: the deadline stops the invocation, its own limit asks `onLimit` once. A long wait is capped and rechecked.
+      const tick = () => { const now = performance.now(); if (now >= end) return interrupt('duration');
+        if (now >= limit) { limit = Infinity; if (!io?.onLimit) return interrupt('duration');
+          limited = io.onLimit().catch((error: unknown) => bad('unknown', String(error))).then(recorded => {
+            if (!recorded.ok) { limitFailure = recorded; interrupt('duration'); } }); }
+        const next = Math.min(end, limit); if (next < Infinity) timer = setTimeout(tick, Math.min(next - now, 2147483647)); }; tick();
       const write = (bytes: Uint8Array) => new Promise<boolean>(resolve => {
         if (worker.child.stdin!.destroyed || worker.child.stdin!.writableEnded) return resolve(false);
         worker.child.stdin!.write(bytes, error => resolve(!error));
@@ -551,7 +566,7 @@ export async function launchInvocation(program: OwnedProgram, ports: ProcessPort
       if (!ref.ok) return ref; refs.push(ref.value);
     }
     const receipt: ProcessReceipt = {
-owner: worker.owner, state: !closed.ok ? 'closure_unknown' : !released ? 'not_started' : nativeExit || exited === null || terminationCause ? 'closed' : 'closure_unknown',
+owner: worker.owner, state: !closed.ok ? 'closure_unknown' : !released || notStarted ? 'not_started' : nativeExit || exited === null || terminationCause ? 'closed' : 'closure_unknown',
   exit: released ? ending.exit : null, signal: ending.signal,
       stdout: refs[0], stderr: refs[1], durationMs: Math.ceil(performance.now() - started),
         ...(closed.ok ? closureFields(closed) : { scope: 'group' as const, detail: closed.detail }), ...(terminationCause ? { terminationCause } : {}), ...(closed.ok && exited === null ? { closedAtTerminal: true as const } : {})
@@ -627,8 +642,7 @@ export async function waitForControllerExit(run: RunRef, context: RunContext, in
     let lock: DatabaseSync | undefined;
     try {
       if (witnessed) {
-        const { DatabaseSync } = await import('node:sqlite');
-        lock = new DatabaseSync(path, { readOnly: true });
+        lock = new (sqlite().DatabaseSync)(path, { readOnly: true });
         const remaining = Math.max(0, CLOSURE_RUNAWAY_MS - Math.ceil(performance.now() - started));
         try { lock.exec(`PRAGMA busy_timeout=${remaining}; BEGIN; SELECT count(*) FROM sqlite_master`); }
         catch (error) {
@@ -719,6 +733,14 @@ export async function nativeOutput({ child, done }: ReturnType<typeof nativeSpaw
   if (await done !== 0) throw Error('Native operation refused: ' + stderr);
   return Buffer.concat(chunks);
 }
+/** Add to the owner only the permissions a tree lacks: on directories `rx` to read it or `rwx` to remove it, and with
+ * `files` read on files. No other bit changes, so Git sees no mode change. What chmod cannot change is left to the caller. */
+export async function grantOwner(root: string, dirs: 'rx' | 'rwx', files = false): Promise<void> {
+  const chmod = await nativeTool('chmod');
+  await nativeExec([await nativeTool('find'), root, '-type', 'd', '!', '-perm', dirs === 'rwx' ? '-700' : '-500', '-exec', chmod, 'u+' + dirs, '{}', ';',
+    ...files ? ['-o', '-type', 'f', '!', '-perm', '-400', '-exec', chmod, 'u+r', '{}', '+'] : []]).catch(() => undefined);
+}
+
 export async function nativeExec(argv: readonly string[], options: { env: Record<string, string>; cwd?: string } = { env: {} }): Promise<{
   stdout: string; stderr: string }> {
   const { child, done } = nativeSpawn(argv, options); let stderr = '';

@@ -35,12 +35,12 @@ interface Scenario {
 async function sequence<T>(scenario: Scenario, inspect: (ctx: { f: Awaited<ReturnType<typeof stateFixture>>; result: unknown }) => Promise<T>): Promise<T> {
   const command = { id: 'visible-1', argv: [process.execPath, '-e', "require('node:fs').writeFileSync('command.txt','ran')"], env: {}, inputs: [], required: true };
   const declared = [command];
-  const f = await stateFixture({ commands: declared, inputs: scenario.inputs ?? [] });
+  const f = await stateFixture({ commands: declared, inputs: scenario.inputs ?? [], review: true });
   try {
     await writeFile(join(f.project, 'source.txt'), 'original\n');
     await f.admit();
-    await mkdir(join(f.configRoot, 'roles'), { recursive: true });
-    for (const role of ['work', 'gate']) await writeFile(join(f.configRoot, 'roles', role + '.md'), 'Role ' + role);
+    await mkdir(join(f.configRoot, 'template'), { recursive: true });
+    for (const role of ['work', 'review']) await writeFile(join(f.configRoot, 'template', role + '.md'), 'Role ' + role);
     const scope = { ...f.scope, authority: { ...f.scope.authority, preferences: [{ role: 'author', backend: 'codex' as const,
       settings: { model: 'fixture', effort: 'fixture', source: { model: 'role' as const, effort: 'role' as const } } }] } };
     const proc = runServices(f).process(f.execution);
@@ -48,9 +48,9 @@ async function sequence<T>(scenario: Scenario, inspect: (ctx: { f: Awaited<Retur
     const adapter = { invoke: async (backend: { attempt: { stage: string }; schema: unknown; role: unknown; input: unknown }) => {
       const stage = backend.attempt.stage, invocation = (attempts.set(stage, (attempts.get(stage) ?? 0) + 1), attempts.get(stage)!);
       if (stage === 'work') await (scenario.author ?? (async project => { await appendFile(join(project, 'source.txt'), 'edited\n'); }))(f.project, invocation);
-      if (stage === 'gate') await scenario.reviewer?.(f.project);
+      if (stage === 'review') await scenario.reviewer?.(f.project);
       const answer = stage === 'work' ? { kind: 'work', answer: { status: 'delivered', summary: 'ok', caveats: [], remainingWork: [], blocks: null } }
-        : { kind: 'gate', answer: { outcome: 'accepted', reason: 'ok', criteria: { correct: { status: 'pass', evidence: 'x' } }, findings: [], remainingWork: [] } };
+        : { kind: 'review', answer: { summary: 'ok', findings: [] } };
       const answerBytes = get(await state.putEvidence(f.journal, Buffer.from(JSON.stringify(answer))));
       const schema = get(await state.putEvidence(f.journal, Buffer.from(JSON.stringify(backend.schema))));
       const raw = get(await state.putEvidence(f.journal, Buffer.from(JSON.stringify({ attempt: backend.attempt, role: backend.role, input: backend.input, schema, answerBytes }))));
@@ -75,8 +75,8 @@ it('work, command and gate bind the bytes they judged', async () => {
   await sequence({}, async ({ f, result }) => {
     expect(result).toMatchObject({ ok: true, value: { status: 'complete' } });
     const p = await f.projection();
-    const [work, gate] = [p.attempts.find(a => a.address.stage === 'work')!, p.attempts.find(a => a.address.stage === 'gate')!];
-    const [workCheckpoint, gateCheckpoint] = [p.checkpoints.find(c => c.address.stage === 'work')!, p.checkpoints.find(c => c.address.stage === 'gate')!];
+    const [work, gate] = [p.attempts.find(a => a.address.stage === 'work')!, p.attempts.find(a => a.address.stage === 'review')!];
+    const [workCheckpoint, gateCheckpoint] = [p.checkpoints.find(c => c.address.stage === 'work')!, p.checkpoints.find(c => c.address.stage === 'review')!];
     const receipt = p.commands.find(c => c.command === 'visible-1')!;
     expect(workCheckpoint.tree).toBe(work.after);
     expect(gateCheckpoint.tree).toBe(gate.after);
@@ -97,7 +97,7 @@ it('a write by a process the engine did not start is seen by the next step, whic
     const work = p.attempts.find(a => a.address.stage === 'work')!;
     const workCheckpoint = p.checkpoints.find(c => c.address.stage === 'work')!;
     const receipt = p.commands.find(c => c.command === 'visible-1')!;
-    const gate = p.attempts.find(a => a.address.stage === 'gate')!;
+    const gate = p.attempts.find(a => a.address.stage === 'review')!;
     expect(workCheckpoint.tree).toBe(work.after);
     // The command's key and its before-binding name the tree with the foreign file, not the checkpoint's.
     expect(receipt.before).not.toBe(workCheckpoint.tree);
@@ -128,7 +128,7 @@ it('a frozen input the author changed is restored, and the checkpoint binds the 
   });
 });
 
-it('what a reviewing gate leaves in the project is not delivered: the checkpoint binds the tree it reviewed and the accepted run completes', async () => {
+it('what a reviewing gate leaves in the project is not delivered: the checkpoint binds the tree it reviewed and the run completes', async () => {
   let reviewed = false;
   await sequence({ reviewer: async project => {
     if (reviewed) return;
@@ -139,8 +139,8 @@ it('what a reviewing gate leaves in the project is not delivered: the checkpoint
   } }, async ({ f, result }) => {
     expect(result).toMatchObject({ ok: true, value: { status: 'complete' } });
     const p = await f.projection();
-    const gate = p.attempts.find(a => a.address.stage === 'gate')!;
-    const checkpoint = p.checkpoints.find(c => c.address.stage === 'gate')!;
+    const gate = p.attempts.find(a => a.address.stage === 'review')!;
+    const checkpoint = p.checkpoints.find(c => c.address.stage === 'review')!;
     expect(gate.ending).toBe('delivered');
     // The receipt keeps what the invocation left; the checkpoint, and so the delivery, binds what it reviewed.
     expect(get(await content.changedTreePaths(f.journal, gate.before, gate.after))).toEqual(['byproduct.txt', 'command.txt', 'source.txt']);

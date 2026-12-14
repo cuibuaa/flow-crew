@@ -35,7 +35,7 @@ it('one controller identity drives CLI single/list, published v4, monitor and ho
       members:[{pid:helper.pid,start:helper.start,boot:helper.boot}]};
     const invocation={charge:'command' as const,address:{kind:'stage' as const,run:'Run',stage:'work',attempt:'CommandPhase',invocation:1}};
     await f.append(f.execution,[{type:'run_observed',observation:{unit:f.launch.unit,state:'active',owner,evidence:[],detail:'Synthetic controller'}},
-      {type:'invocation_reserved',invocation},{type:'command_reserved',reservation:{identity:'VerifyDeclared',invocation,state:'reserved',
+      {type:'invocation_reserved',invocation:{...invocation,charge:'work'}},{type:'invocation_reserved',invocation},{type:'command_reserved',reservation:{identity:'VerifyDeclared',invocation,state:'reserved',
         key:{tree:'a'.repeat(64),declaration:'b'.repeat(64),inputHashes:[],context:'c'.repeat(64)}}}]);
     for (const mode of ['live','dead','reboot','unknown'] as const) {
       if(mode==='dead'){child.stdin.write('kill\n');expect(await next()).toEqual({dead:true});expect(groupState(owner)).toBe('live');}
@@ -72,7 +72,7 @@ it('one controller identity drives CLI single/list, published v4, monitor and ho
       await writeFile(join(f.journal.root,'status.json'),JSON.stringify(bound));
       const before=await readFile(join(f.journal.root,'status.json'),'utf8');
       const page=await html(); expect(page).toContain(`data-status="${observedFile.status}"`);
-      expect(page).toContain(`aria-label="${label === 'running' ? 'Running' : label === 'unknown' ? 'Unknown' : label}"`);
+      expect(page).toContain(`<span class="state">${label === 'running' ? 'Working on the first attempt' : label === 'unknown' ? 'FlowCrew cannot tell' : label.replace('i', 'I')}`);
       if(mode!=='live')expect(page).not.toContain('data-status="running"');
       if(mode==='live')expect(page).toContain('data-stage="work"');
       const line=await runHook({session_id:'status-session'},config,'--statusline');expect(line.stderr).toBe('');

@@ -1,14 +1,17 @@
 import { putEvidence } from './state.js';
 import type { RunAuthority, RunLocation } from '../contract/runtime.js';
 import type { AdmittedBrief, Hash, Ref, Result } from '../contract/brief.js';
-import { type AttemptAddress, type Checkpoint, type CheckpointId, type Journal, type OutputReceipt, type Writer } from '../contract/runtime.js';
-import { inOperation, probeOwner, nativeTool, nativeSpawn, nativeOutput, sourceGit, publishNoReplace, type Claim } from '../host/process.js';
+import { type AcceptedUnmetCriterion, type AttemptAddress, type Checkpoint, type CheckpointId, type Journal, type JournalPayload, type OutputReceipt, type Writer } from '../contract/runtime.js';
+import { inOperation, probeOwner, nativeTool, nativeExec, nativeSpawn, nativeOutput, sourceGit, publishNoReplace, type Claim } from '../host/process.js';
 import { createHash, randomUUID } from 'node:crypto';
+import * as fs from 'node:fs/promises';
 import { lstat, realpath, rm, open, appendFile } from 'node:fs/promises';
 import { constants, createReadStream, type PathLike } from 'node:fs';
 import { basename, dirname, isAbsolute, join, resolve, relative, sep } from 'node:path';
 import { idSchema } from '../contract/brief.js';
-import { recordOperation, committedCheckpoint, readProjection, readClosure, appendEvents } from './state.js';
+import { REVIEWS_FILE, reviewHistory } from '../contract/delivery.js';
+import { deliveryDirectory } from './held.js';
+import { recordOperation, committedCheckpoint, readProjection, readClosure, appendEvents, deliveryFallback } from './state.js';
 import { readEvidence, validateRecordRef, evidenceRepository, publishObject, evidenceOid, git, syncPath } from './evidence.js';
 /** Hash the exact bytes of a declared file. */
 export async function fileHash(path: PathLike): Promise<string> {
@@ -160,6 +163,74 @@ async function canonicalDirectory(path: string): Promise<string> {
 /** The source's index entries, read once through the single source-read owner; Git's own read-time housekeeping applies. */
 export async function sourceIndex(source: string): Promise<Buffer> {
   return nativeOutput(await sourceGit(source, ['ls-files', '--stage', '-z'])).catch(error => fail('invalid', String(error)));
+}
+
+export function copyProject(journal: Journal, source: string, target: string): Promise<Result<null>> {
+  return recordOperation(journal, 'construct', {module: import.meta.url, method: 'importTask', args: [source, target, true]});
+}
+
+/** Native selective import into fresh private staging. */
+export async function importTask(source: string, target: string, workspace: boolean): Promise<Result<null>> {
+  return result(async () => {
+    const parent = dirname(target);
+    let staging: string | undefined;
+    try {
+      await fs.mkdir(parent, { recursive: true });
+      staging = await fs.mkdtemp(join(parent, '.import-'));
+      const stat = await fs.lstat(source);
+      // The copier's working directory is the staging directory, so the source operand must not depend on the caller's.
+      const operand = resolve(source) + (stat.isDirectory() ? '/' : '');
+      // The copier runs inside the staging directory and names its destination relatively. A Unix socket entry is
+      // created by binding a path built from the destination operand, and bind(2) accepts at most 104 bytes on macOS
+      // (108 on Linux; unix(7) and the macOS sys/un.h). openrsync, the macOS system rsync, fails with EINVAL
+      // ("mkstempsock") when the operand is an absolute path past that limit, and run directories under a long
+      // home or TMPDIR are. A relative operand is bounded by its own length, not by where the run lives.
+      const copy = stat.isDirectory() ? 'content/' : 'content', destination = staging + '/' + copy;
+      if (stat.isDirectory()) await fs.mkdir(destination);
+      const args = ['--recursive', '--links', '--perms', '--times', '--devices', '--specials', '--super',
+        ...(workspace ? ['--exclude=/.git'] : [])];
+      const copier = await nativeTool('rsync');
+      try { await nativeExec([copier, ...args, '--', operand, copy], { env: {}, cwd: staging }); }
+      catch (error) { return fail('invalid', String(error)); }
+      if (workspace && stat.isDirectory()) {
+        const git = await nativeTool('git');
+        const probe = await sourceGit(source, ['rev-parse', '--show-toplevel']);
+        let top = ''; probe.child.stdout.on('data', chunk => top += chunk); probe.child.stderr.resume(); probe.child.stdin.end();
+        if (await probe.done === 0 && top === await fs.realpath(source) + '\n') {
+          const repository = join(staging, 'repository');
+          const run = (args: string[]) => nativeExec([git, ...args], { env: {}, cwd: destination });
+          await nativeOutput(await sourceGit(source, ['clone', '--no-checkout', '--no-hardlinks', '--template=', '--dissociate', '--', operand, repository]));
+          await fs.rename(join(repository, '.git'), join(destination, '.git'));
+          await run(['remote', 'remove', 'origin']);
+          await run(['config', 'core.filemode', (await nativeOutput(await sourceGit(source,
+            ['config', '--bool', '--default=true', 'core.filemode']))).toString().trim()]);
+          // Rebuild the index, including staged/conflicted entries, without source index extensions or worktree links.
+          const index = await sourceIndex(source);
+          await nativeOutput(nativeSpawn([git, 'update-index', '-z', '--index-info'], { env: {}, cwd: destination }), index);
+          // Clone omits staged-only objects in shallow sources; transport only missing index objects.
+          const objects = [...new Set(index.toString('latin1').split('\0').filter(Boolean)
+            .map(entry => entry.slice(0, entry.indexOf('\t')).split(' ')).filter(([mode]) => mode !== '160000').map(([, oid]) => oid))];
+          const checked = await nativeOutput(nativeSpawn([git, 'cat-file', '--batch-check'], { env: {}, cwd: destination }),
+            Buffer.from(objects.map(oid => oid + '\n').join('')));
+          const missing = checked.toString().split('\n').filter(line => line.endsWith(' missing')).map(line => line.split(' ')[0]);
+          if (missing.length) {
+            const packed = await sourceGit(source, ['pack-objects', '--stdout']);
+            const imported = nativeSpawn([git, 'index-pack', '--stdin'], { env: {}, cwd: destination });
+            let errors = '';
+            for (const child of [packed.child, imported.child]) {
+              child.stderr.on('data', chunk => errors += chunk); child.stdin.on('error', () => undefined);
+            }
+            packed.child.stdin.end(missing.join('\n') + '\n'); imported.child.stdout.resume();
+            packed.child.stdout.pipe(imported.child.stdin);
+            const exits = await Promise.all([packed.done, imported.done]);
+            if (exits.some(code => code !== 0)) throw Error('Index object import failed: ' + errors);
+          }
+        }
+      }
+      await publishNoReplace(destination.replace(/\/$/, ''), target);
+      return null;
+    } finally { if (staging) await fs.rm(staging, { recursive: true, force: true }); }
+  });
 }
 
 /** Native exit 75 is a content conflict; 76 means a declared output changed during capture. */
@@ -317,9 +388,9 @@ export function captureProductBase(scope: ContentScope, source: string): Promise
 }
 
 /** One product projection. Exact declarations override ignores; raw snapshots and output refs never change meaning. */
-export function selectProducts(journal: Journal, base: Hash | undefined, snapshots: readonly Snapshot[], declared: readonly string[], prefix = '', context?: Snapshot): Promise<Result<Snapshot[]>> {
+export function selectProducts(journal: Journal, base: Hash | undefined, snapshots: readonly Snapshot[], declared: readonly string[], prefix = '', context?: Snapshot, project?: string): Promise<Result<Snapshot[]>> {
   if (!inOperation && !(base === undefined && declared.includes(''))) return recordOperation(journal, 'construct', { module: import.meta.url,
-    method: 'selectProducts', args: [journal, base, snapshots, declared, prefix, context] });
+    method: 'selectProducts', args: [journal, base, snapshots, declared, prefix, context, project] });
   return result(async () => {
     if (base === undefined && declared.includes('')) return [...snapshots];
     if (!base) return fail('invalid', 'Product selection needs a setup base');
@@ -327,7 +398,7 @@ export function selectProducts(journal: Journal, base: Hash | undefined, snapsho
     const ref = (await git(journal, ['for-each-ref', '--format=%(objectname)', 'refs/products/' + base])).toString().trim();
     const tracked = ref ? decodeJSON(await git(journal, ['cat-file', 'blob', ref])) : null;
     // Both sides use current membership, so ignore edits cannot manufacture file changes.
-    const selected = decodeJSON(await nativeContent(journal, 'products', journal.root, { original, snapshots, tracked, declared, prefix, context: context ?? snapshots.at(-1) }));
+    const selected = decodeJSON(await nativeContent(journal, 'products', journal.root, { original, snapshots, tracked, declared, prefix, context: context ?? snapshots.at(-1), project }));
     if (!Array.isArray(selected) || selected.length !== snapshots.length) fail('invalid', 'Invalid product selection');
     const products = (selected as unknown[]).map(checkedSnapshot);
     for (const snapshot of products) await publishObject(journal, snapshot.tree, 'content/' + snapshot.tree);
@@ -339,7 +410,7 @@ async function projectProducts(journal: Journal, base: Hash, snapshots: readonly
   const project = state.launch.project;
   const declared = state.launch.brief.declaration.outputs.map(output => resolve(project, output.path))
     .filter(path => inside(project, path)).map(path => relative(project, path));
-  return known(await selectProducts(journal, base, snapshots, declared, prefix, context));
+  return known(await selectProducts(journal, base, snapshots, declared, prefix, context, project));
 }
 
 type Root = Tree['roots'][number];
@@ -414,16 +485,15 @@ export interface ChangeView { readonly patch: string; readonly stat: string; rea
 
 const shellWord = (value: string) => "'" + value.replaceAll("'", "'\\''") + "'";
 
-/** Write the `base` → `current` project change to `patchPath` (always, even when empty). A snapshot also records what Git cannot hold (see
+/** Write the `since` → `current` project change to `patchPath` (always, even when empty). A snapshot also records what Git cannot hold (see
  * `recordedDifferences`): those differences, in every root, follow the patch as a list of `path: what base → now`.
- * `from` (default `base`) is the tree the change starts at; product selection stays keyed on `base`.
- * The base stays in the object store; `baseCommand` materializes its Git tree under `baseDirectory` only when the reviewer runs it, so cost
+ * `base` is setup's tree, which owns what counts as a product. `since` stays in the object store; `baseCommand` materializes its Git tree under `baseDirectory` only when the reviewer runs it, so cost
  * follows use rather than tree size. That tree has file bytes, the executable bit and symlinks; it has no other mode, empty directory or
  * special file, and a component named `.git` or starting `.fcrw-` appears as `.fcrw-` plus the hex of its name. */
 export function changeSince(journal: Journal, base: Hash, current: Hash, patchPath: string, baseDirectory: string,
-  from: Hash = base): Promise<Result<ChangeView>> {
+  since = base): Promise<Result<ChangeView>> {
   return result(async () => {
-    const prior = await recordedTree(journal, from), next = await recordedTree(journal, current);
+    const prior = await recordedTree(journal, since), next = await recordedTree(journal, current);
     const { pairs, gone } = pairedRoots(prior, next), project = { root: projectRoot(prior), following: projectRoot(next) };
     const others = pairs.filter(({ root }) => root.path !== PROJECT);
     const diff = ['-c', 'core.quotepath=off', 'diff', '--no-color', '--no-ext-diff'];
@@ -461,7 +531,6 @@ export function captureCheckpoint(scope: ContentScope, address: AttemptAddress, 
     };
   });
 }
-
 
 export function readCheckpoint(journal: Journal, id: CheckpointId): Promise<Result<Checkpoint>> {
   return result(async () => (await selectedCheckpoint(journal, id)).checkpoint);
@@ -518,25 +587,18 @@ export function materializeCheckpoint(scope: ContentScope, writer: Writer, check
     }
     // Refresh CAS before any destructive operation; callers must reconcile an unknown append.
     const events = known(await readProjection(scope.journal));
-    if (events.status === 'cancelled') fail('conflict',
+    if (events.status === 'cancelled' && deliveryFallback(events) !== checkpoint.id) fail('conflict',
       'Cancelled run cannot materialize an execution base');
     // Retain and journal current outputs before replacing any content, so an old base cannot erase later delivery bytes.
-    const retained: Ref[] = [];
-    for (const output of scope.brief.declaration.outputs) {
-      const path = location(scope, output.path);
-      try {
-        await canonical(path);
-        const entries = await snapshot(scope.journal, path);
-        retained.push(known(await putEvidence(scope.journal, bytes({ format: 'flowcrew-output-v2', path: output.path, snapshot: entries }))));
-      } catch (error) { if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error; }
-    }
+    const retained = known(await retainOutputs(scope));
     known(await appendEvents(writer, events.cursor, [{
       type: 'outputs_preserved', receipt: {
-        preserved: false, artifacts: retained, detail: 'Bytes retained before checkpoint materialization; final output obligations remain unchecked.',
+        preserved: false, artifacts: retained.artifacts,
+        detail: ['Bytes retained before checkpoint materialization; final output obligations remain unchecked.', retained.detail].filter(Boolean).join('\n'),
       }
     }]));
     const boundary = known(await readProjection(scope.journal));
-    if (boundary.status === 'cancelled') fail('conflict',
+    if (boundary.status === 'cancelled' && deliveryFallback(boundary) !== checkpoint.id) fail('conflict',
       'Cancelled run cannot materialize an execution base');
     known(await appendEvents(writer, boundary.cursor, [{ type: 'checkpoint_restore_started', checkpoint: checkpoint.id }]));
     await quiescent(scope);
@@ -621,8 +683,8 @@ async function outputProduct(journal: Journal, base: Hash | undefined, project: 
       relative(project, observed.kind === 'directory' ? absolute : dirname(absolute)), current))[0]
     : known(await selectProducts(journal, undefined, [observed], ['']))[0];
 }
-/** The caller authenticates the gated checkpoint/tree; this owner checks declared delivery obligations. */
-export async function preserveOutputs(scope: ContentScope, _checkpoint: Checkpoint): Promise<Result<OutputReceipt>> {
+/** The caller puts the delivered tree in place; this owner checks declared delivery obligations. */
+export async function preserveOutputs(scope: ContentScope): Promise<Result<OutputReceipt>> {
   return result(async () => {
     const receipt = known(await retainOutputs(scope)), problems: string[] = [];
     for (const artifact of receipt.artifacts) {
@@ -664,29 +726,39 @@ export async function captureExecutionOutputs(journal: Journal, outputs: readonl
   });
 }
 
-export interface AcceptedUnmetCriterion {
-  readonly criterionId: string;
-  readonly status: 'fail' | 'not_assessed';
-  readonly evidence: string;
-  readonly reason: string;
-  readonly at: string;
-}
 export interface DeliveryManifest {
   readonly outputs: readonly { path: string; archive: string; ref: Ref; absent?: true }[];
+  /** Declared outputs that could not be captured, for example a symlink, and so have no copy here. */
+  readonly unreadable?: readonly string[];
+  /** Filled only by earlier versions, which wrote the delivery at land; acceptance now lives in the journal. */
   readonly acceptedUnmet: readonly AcceptedUnmetCriterion[];
+}
+
+/** Write what the run delivers while its tree is in place, and return the facts that record it. The caller commits them; without
+ * them the directory is an unfinished attempt that no reader is told about. */
+export async function writeDelivery(scope: ContentScope, outputs: OutputReceipt, base: Hash | undefined): Promise<Result<readonly JournalPayload[]>> {
+  const delivery = deliveryDirectory(scope.journal.root);
+  const written = await recordOperation<readonly AcceptedUnmetCriterion[]>(scope.journal, 'construct', {
+    module: import.meta.url, method: 'materializeDelivery', args: [scope.journal, outputs.artifacts, delivery, base] });
+  if (!written.ok) return written;
+  return { ok: true, value: [{ type: 'outputs_preserved', receipt: outputs }, { type: 'delivery_preserved', at: new Date().toISOString(), delivery },
+    ...(written.value.length ? [{ type: 'unmet_accepted' as const, entries: written.value }] : [])] };
+}
+/** A run that goes on has not delivered: what an interrupted end left at the delivery address goes before the tree changes again. */
+export async function discardUnrecordedDelivery(scope: ContentScope): Promise<void> {
+  await rm(deliveryDirectory(scope.journal.root), { recursive: true, force: true });
 }
 
 /** Build privately, then publish the complete archive without replacing a delivery.
  * A retry authenticates an already published archive against the same artifacts. */
 export function materializeDelivery(journal: Journal, artifacts: readonly Ref[], destination: string,
-  base?: Hash, acceptedUnmet: readonly AcceptedUnmetCriterion[] = []): Promise<Result<readonly AcceptedUnmetCriterion[]>> {
+  base?: Hash): Promise<Result<readonly AcceptedUnmetCriterion[]>> {
   return result(async () => {
     const fs = await import('node:fs/promises');
     let existing: DeliveryManifest | undefined;
     try { existing = JSON.parse(await fs.readFile(join(destination, 'manifest.json'), 'utf8')) as DeliveryManifest; }
     catch (error) { if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error; }
-    // Land validates new declarations. Recovery reuses published metadata while authenticating the archive bytes.
-    if (existing) acceptedUnmet = existing.acceptedUnmet;
+    const acceptedUnmet = existing?.acceptedUnmet ?? [];
     const staging = join(dirname(dirname(journal.root)), 'work', basename(journal.root), 'delivery');
     await fs.mkdir(dirname(staging), { recursive: true });
     await fs.rm(staging, { recursive: true, force: true });
@@ -698,6 +770,7 @@ export function materializeDelivery(journal: Journal, artifacts: readonly Ref[],
     const current = base === undefined ? undefined : await snapshot(journal, project, [], projectPaths(project, state.brief));
     const selected = original && current ? await projectProducts(journal, base!, [original, current]) : undefined;
     const manifest: DeliveryManifest['outputs'][number][] = [];
+    const unreadable = state.brief.declaration.outputs.map(output => output.path).filter(path => !outputs.some(output => output.path === path));
     for (const [index, output] of outputs.entries()) {
       const archive = isAbsolute(output.path) ? join('external', String(index)) : join('project', output.path);
       const captured = await outputProduct(journal, base, project, current, output);
@@ -710,11 +783,18 @@ export function materializeDelivery(journal: Journal, artifacts: readonly Ref[],
       await fs.mkdir(dirname(target), { recursive: true });
       known(await restoreTask(journal, target, checkedSnapshot(captured)));
     }
-    await fs.writeFile(join(staging, 'manifest.json'), bytes({ outputs: manifest, acceptedUnmet }), {flag: 'wx', flush: true});
+    await fs.writeFile(join(staging, 'manifest.json'), bytes({ outputs: manifest, ...(unreadable.length ? { unreadable } : {}), acceptedUnmet }),
+      {flag: 'wx', flush: true});
+    const reviews = reviewHistory(state);
+    if (reviews.length) await fs.writeFile(join(staging, REVIEWS_FILE), JSON.stringify(reviews, null, 2) + '\n', {flag: 'wx', flush: true});
     const patch = join(staging, 'changes.patch');
     if (selected) {
       const trees = JSON.parse((await nativeContent(journal, 'decoded', journal.root, selected.map(snapshot => snapshot.tree))).toString()) as string[];
-      await git(journal, ['-c', 'core.quotepath=off', 'diff', '--no-color', '--no-ext-diff', '--binary', '--output=' + patch, ...trees]);
+      // Inside a larger Git work tree, git apply reads patch paths from that tree's top and silently skips all others.
+      const prefix = await sourceGit(state.launch.setup.project, ['rev-parse', '--show-prefix']).then(nativeOutput)
+        .then(output => output.toString().replace(/\n$/, ''), () => '');
+      await git(journal, ['-c', 'core.quotepath=off', 'diff', '--no-color', '--no-ext-diff', '--binary', '--output=' + patch,
+        ...(prefix ? ['--no-renames', `--src-prefix=a/${prefix}`, `--dst-prefix=b/${prefix}`] : []), ...trees]);
     }
     else await fs.writeFile(patch, '# Base unknown: no project patch is available. Retained outputs are listed in manifest.json.\n');
     await syncPath(patch);
@@ -837,6 +917,19 @@ def project_entries(root, declared, context=None):
                 directories.add(name)
                 if admitted or name in ancestors:dirs.append((name,forced))
     return selected,directories,excluded
+def bind_socket(path):
+    # bind(2) takes at most 104 bytes on macOS and 108 on Linux (unix(7), sys/un.h), and a restored path under a long
+    # run directory is longer. Bind a short name in a fresh directory beside it, then rename the entry into place.
+    back=os.open('.',os.O_RDONLY)
+    try:
+        os.chdir(os.path.dirname(path))
+        holder=os.path.relpath(tempfile.mkdtemp(prefix=b'.sock-',dir=b'.'))
+        sock=socket.socket(socket.AF_UNIX)
+        try:sock.bind(holder+b'/s')
+        finally:sock.close()
+        os.rename(holder+b'/s',os.path.basename(path));os.rmdir(holder)
+    finally:
+        os.fchdir(back);os.close(back)
 def capture(root, project=False):
     with private(True) as quarantine:
         value=observe(root,project);seal(quarantine);return value
@@ -938,8 +1031,7 @@ elif action==b'restore':
         for name,kind,mode,rdev in value['specials']:
             path=staging+b'/'+bytes.fromhex(name)
             os.makedirs(os.path.dirname(path),exist_ok=True)
-            if kind==stat.S_IFSOCK:
-                sock=socket.socket(socket.AF_UNIX);sock.bind(path);sock.close()
+            if kind==stat.S_IFSOCK:bind_socket(path)
             else:os.mknod(path,kind|mode,rdev)
             os.chmod(path,mode)
         for name,mode in reversed(value['modes']):
@@ -997,7 +1089,7 @@ elif action==b'restore':
         held.close()
 elif action==b'products':
     value=json.load(sys.stdin)
-    def select(snapshot,tracked,declared,prefix=b'',context=None):
+    def select(snapshot,tracked,declared,prefix=b'',context=None,within=None):
         with private(True) as directory:
             work=directory+b'/work';os.mkdir(work);env[b'GIT_WORK_TREE']=work
             rows=[row.split(b'\t',1) for row in git(b'ls-tree',b'-r',b'-t',b'-z',snapshot['tree'].encode()).split(b'\0') if row]
@@ -1024,7 +1116,8 @@ elif action==b'products':
                 except (FileExistsError,NotADirectoryError):pass
             hidden=ignored(work,sorted(full(name) for name in names))
             def metadata(name):return full(name)==b'.git' or full(name).startswith(b'.git/')
-            admitted={name for name in names if not metadata(name) and (full(name) not in hidden or full(name) in tracked or full(name) in declared)}
+            admitted={name for name in names if not metadata(name) and (full(name) not in hidden or full(name) in tracked or full(name) in declared)
+                and (within is None or name in within)}
             def selected(name):return name in admitted or any(child.startswith(name+b'/') for child in admitted)
             git(b'read-tree',snapshot['tree'].encode())
             removed=[name for header,name in entries if decoded(name) not in admitted]
@@ -1039,12 +1132,19 @@ elif action==b'products':
             result['empty']=sorted(set(result['empty']) | {name.hex() for name in directories if name in admitted and not any(child.startswith(name+b'/') for child in admitted)})
             seal(directory)
             return result,{full(name) for name in admitted}
-    tracked=value['tracked']
-    if tracked is None:_,tracked=select(value['original'],set(),[])
-    else:
+    original=value['original'];snapshots=value['snapshots'];context=value['context'];tracked=value['tracked']
+    if tracked is not None:
         if not isinstance(tracked,list) or any(not isinstance(name,str) for name in tracked):raise ValueError('Invalid tracked membership')
         tracked={bytes.fromhex(name) for name in tracked}
-    print(json.dumps([select(snapshot,tracked,[os.fsencode(path) for path in value['declared']],os.fsencode(value['prefix']),value.get('context'))[0] for snapshot in value['snapshots']]))
+    declared=[os.fsencode(path) for path in value['declared']];within=None
+    if tracked is None or original in snapshots:
+        final={decoded(name) for name in git(b'ls-tree',b'-r',b'--name-only',b'-z',context['tree'].encode()).split(b'\0')}
+        hidden=project_entries(os.fsencode(value['project']),value['declared'])[2] if value.get('project') else set()
+        _,own=select(original,tracked or set(),declared)
+        # The final view omits an ignore file that ignores itself. A setup path it lacks was deleted only if neither setup's rules nor the copy's hide it.
+        within={name for name in own if name in declared or name in (tracked or ()) or not ({name}|parents({name}))&hidden}|final
+        if tracked is None:tracked=own
+    print(json.dumps([select(snapshot,tracked,declared,os.fsencode(value['prefix']),context,within if snapshot==original else None)[0] for snapshot in snapshots]))
 elif action==b'decoded':
     def decode_tree(oid):
         rows=[]

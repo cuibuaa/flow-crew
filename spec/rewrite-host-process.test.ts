@@ -4,7 +4,8 @@ import { afterEach, expect, it, vi } from 'vitest';
 import { closeOperation, endOperation, identity, probeOwner, stopRun, scanMarker, GROUP_DRAIN_MS, CLOSURE_RUNAWAY_MS } from '../dist-rewrite/host/process.js';
 
 const native = vi.hoisted(() => ({ execute: vi.fn(), lock: vi.fn(), close: vi.fn() }));
-vi.mock('node:sqlite', () => ({ DatabaseSync: class { exec = native.lock; close = native.close; } }));
+vi.mock('../dist-rewrite/host/identity.mjs', async original => ({ ...await original<typeof import('../dist-rewrite/host/identity.mjs')>(),
+  sqlite: () => ({ DatabaseSync: class { exec = native.lock; close = native.close; } }) }));
 vi.mock('node:child_process', async original => {
   const actual = await original<typeof import('node:child_process')>();
   const { promisify } = await import('node:util');

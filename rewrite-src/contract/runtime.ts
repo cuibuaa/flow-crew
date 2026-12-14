@@ -9,6 +9,8 @@ import {
 import { type Plan, type AdmittedPlan, type Stage } from './plan.js';
 import type { AnswerContext, AnswerSchema, GateOutcome, StageAnswer } from './answers.js';
 import type { LiveHooks, ExecutionActivity, GuideDelivery, GuideStatus } from './live.js';
+import type { CheckResult, Delivery, DeliveryPaths, LastReview, ReviewedFinding, RoundCheck } from './delivery.js';
+export type { Delivery, RoundCheck } from './delivery.js';
 
 // Runtime values describe observations. Only the decision owner interprets
 // an observation against the operator's declaration and current run state.
@@ -47,7 +49,7 @@ export type OutputFact = 'absent' | 'file' | 'directory' | 'other';
 
 
 export type RunStatus = 'preparing' | 'refused' | 'pending' | 'running' | 'parked' | 'complete' | 'accepted_blocked' | 'incomplete' | 'failed' | 'escalated' | 'cancelled';
-export type StopReason = 'completed' | 'accepted_blocked' | 'gate_irreparable' | 'command_missing' | 'command_nonzero' | 'command_unfinished' | 'outputs_unpreserved' | 'backstop' | 'attempt_failed' | 'contract_refused' | 'isolation_refused' | 'cancelled' | 'recovery_unknown' | 'closure_unconfirmed' | 'accounting_unsettled' | 'claim_unreleased';
+export type StopReason = 'completed' | 'accepted_blocked' | 'review_irreparable' | 'command_missing' | 'command_nonzero' | 'command_unfinished' | 'outputs_unpreserved' | 'backstop' | 'attempt_failed' | 'contract_refused' | 'isolation_refused' | 'cancelled' | 'run_limit' | 'recovery_unknown' | 'closure_unconfirmed' | 'accounting_unsettled' | 'claim_unreleased';
 
 export interface Conclusion {
   readonly status: RunStatus;
@@ -55,11 +57,13 @@ export interface Conclusion {
   readonly detail: string;
   readonly authoredGate?: Ref;
   readonly cause?: 'resume_refused';
+  /** Derived by the journal when the run ends; writers never supply it. */
+  readonly delivery?: Delivery;
 }
 
 export type Ending = 'delivered' | 'invalid_answer' | 'work_failed'
   | 'technical_failure' | 'auth' | 'refused' | 'input_too_large' | 'quota' | 'duration'
-  | 'cancelled' | 'isolation_failure' | 'closure_unknown' | 'provider_unknown';
+  | 'cancelled' | 'time_box' | 'isolation_failure' | 'closure_unknown' | 'provider_unknown';
 
 export interface AttemptAddress {
   readonly run: Id;
@@ -73,10 +77,9 @@ export type InvocationSite =
   | { readonly kind: 'setup'; readonly run: Id }
   | { readonly kind: 'final'; readonly run: Id };
 
-export type Invocation = (
+export type Invocation =
   | { readonly charge: 'work' | 'technical' | 'correction' | 'continuation'; readonly address: Extract<InvocationSite, { kind: 'stage' }> }
-  | { readonly charge: 'command'; readonly address: InvocationSite }
-);
+  | { readonly charge: 'command'; readonly address: InvocationSite };
 
 export interface Usage {
   readonly state: 'known' | 'partial' | 'unknown';
@@ -90,47 +93,24 @@ export interface Usage {
 export interface AttemptRequest {
   /** Tree capture the caller already holds for the moment the invocation starts; absent means the attempt reads the project itself. */
   readonly before?: Hash;
-  readonly commandReview?: { readonly commands: readonly CommandReceipt[]; readonly reusedCommands: readonly CommandReuse[] };
+  /** Present when the brief bounds the run: the session ends when the remaining time does. */
+  readonly timing?: { readonly remainingMs: number; readonly runDeadline: number };
   readonly address: AttemptAddress;
   readonly brief: AdmittedBrief;
   readonly plan: AdmittedPlan;
   readonly stage: Stage;
   readonly role: Role;
   readonly invocation: Invocation;
-  readonly evidence: readonly Ref[];
   readonly guidance?: readonly { readonly intent: Id; readonly cursor: number; readonly intervention: Intervention }[];
   readonly context: AnswerContext;
   /** Provider activity hooks; guidance is consumed through the next author input. */
   readonly live?: LiveHooks;
 }
 
-/** Command provenance in the historical reusedCommands carrier; an empty intersection attests satisfaction. */
-export interface CommandReuse {
-  readonly receipt: CommandReceipt;
-  readonly sourceTree: Hash;
-  readonly source: { readonly stage: Id; readonly attempt: Id; readonly invocation?: number };
-  readonly dependencyIntersection?: readonly [];
-}
-
-/** Display only: every satisfied receipt has provenance; earlier invocations are labelled reused. */
-export function commandEvidenceLabel(item: CommandReuse, displaying: AttemptAddress): {source:string;reused?:string} {
-  const source = `${item.source.stage}/${item.source.attempt}`;
-  const reused = item.source.stage !== displaying.stage || item.source.attempt !== displaying.attempt
-    || item.source.invocation !== undefined && item.source.invocation !== displaying.invocation;
-  return {source:`${reused ? 'reused from' : 'from'} ${source}/${item.source.invocation ?? '?'} (tree ${item.sourceTree})`,
-    ...(reused ? {reused:`reused from ${source}`} : {})};
-}
-
-/** What a gate was supplied as engine records, never as model input: the receipts it was shown and the command history at that moment.
- * One shape for its writer (`composeInput`), its checker (settlement) and the fixtures that stand in for either. */
-export const gateReview = (projection: { readonly commands: readonly CommandReceipt[]; readonly lineage: RunProjection['lineage'] },
-  commands: readonly CommandReceipt[], reusedCommands: readonly CommandReuse[]) =>
-  ({ commands, reusedCommands, history: { commands: projection.commands, lineage: projection.lineage } });
-
 export interface AttemptReceipt {
-  readonly reusedCommands?: readonly CommandReuse[];
   readonly address: AttemptAddress;
   readonly ending: Ending;
+  /** Present only for a valid final answer, whatever settlement then makes of the ending. */
   readonly answer?: StageAnswer;
   readonly answerRef?: Ref;
   readonly before: Hash;
@@ -144,11 +124,8 @@ export interface AttemptReceipt {
   readonly guidance?: readonly Id[];
 }
 
-/** Exact inline receipt set shared by prompt composition and settlement attestation. */
-export function currentCommandReceipts(commands: readonly CommandReceipt[], stage: Stage, brief: AdmittedBrief): CommandReceipt[] {
-  const selected = new Set([...(stage.commands ?? []),...brief.declaration.commands.filter(command => command.required).map(command => command.id)]);
-  return [...new Map(commands.filter(receipt => selected.has(receipt.command)).map(receipt => [receipt.command,receipt])).values()];
-}
+export const workUsable = (receipt: AttemptReceipt) => receipt.closure === 'dead'
+  && (receipt.ending === 'delivered' || receipt.ending === 'time_box');
 
 export interface CommandKey {
   readonly generation?: Ref;
@@ -229,8 +206,17 @@ export interface Checkpoint {
   readonly evidence: readonly Ref[];
 }
 
+/** A human's decision to accept a criterion the run did not meet, recorded by land. */
+export interface AcceptedUnmetCriterion {
+  readonly criterionId: string;
+  readonly status: 'fail' | 'not_assessed';
+  readonly evidence: string;
+  readonly reason: string;
+  readonly at: string;
+}
 export interface OutputReceipt {
   readonly released?: readonly string[];
+  /** `reviewed` marks the bytes of an accepted delivery; the name predates optional review. */
   readonly disposition?: 'reviewed' | 'unreviewed';
   readonly preserved: boolean;
   readonly artifacts: readonly Ref[];
@@ -247,6 +233,8 @@ export interface Owner {
     | { readonly kind: 'marker'; readonly marker: string };
   readonly streams?: { readonly stdout: string; readonly stderr: string };
   readonly members?: readonly { readonly pid: number; readonly start: string; readonly boot: string }[];
+  /** The attempt a provider launch serves; commands and controllers have none. */
+  readonly attempt?: AttemptAddress;
 }
 
 export type OwnerState = 'live' | 'dead' | 'reused' | 'unknown';
@@ -257,6 +245,9 @@ export interface OwnedProgram {
   readonly env: Readonly<Record<string, string>>;
   readonly stdin?: Ref;
   readonly durationMs?: number;
+  /** `performance.now()` reading at which the launch timer stops the invocation, whatever its own limit asks. */
+  readonly deadline?: number;
+  readonly attempt?: AttemptAddress;
 }
 
 export interface ProcessReceipt {
@@ -285,21 +276,28 @@ export const processClosed = (receipt: Pick<ProcessReceipt, 'state'>): boolean =
 const roleSchema = z.strictObject({
   id: idSchema,
   description: z.string(),
-  prompt: z.string().default(''),
   backend: z.enum(['codex', 'claude']),
   model: z.string().min(1),
   effort: z.string().min(1),
-});
+}, { error: issue => issue.code === 'unrecognized_keys' && issue.keys.includes('prompt')
+  ? 'Delete roles[].prompt from runtime.json and put the role text in a template' : undefined });
 
 export type Role = Readonly<z.infer<typeof roleSchema>>;
 const runtimeSchema = z.strictObject({
   roles: z.array(roleSchema).min(1),
+  notify: z.array(z.string().min(1)).min(1).optional(),
 }).superRefine((value, context) => {
   if (new Set(value.roles.map(role => role.id)).size !== value.roles.length)
     context.addIssue({ code: 'custom', path: ['roles'], message: 'Duplicate declaration' });
+  if (value.roles.some(role => role.id === 'gate'))
+    context.addIssue({ code: 'custom', path: ['roles'], message: 'The reviewer role is now called review: rename the role id gate to review' });
 });
 
-export interface RuntimeConfig { readonly roles: readonly Role[]; }
+export interface RuntimeConfig {
+  readonly roles: readonly Role[];
+  /** The notification command (argv): run once per reported transition, with one JSON event on stdin. */
+  readonly notify?: readonly string[];
+}
 
 export function parseRuntime(value: unknown, advisory?: (line: string) => void): Result<RuntimeConfig> {
   return parseValue(runtimeSchema, ignoreRetired(value, 'config', line => advisory?.(`config.${line}`)));
@@ -318,6 +316,7 @@ export interface BackendRequest {
   readonly scratch: string;
   readonly abort: AbortSignal;
   readonly durationMs?: number;
+  readonly runDeadline?: number;
   /** Provider activity hooks; guidance is consumed through the next author input. */
   readonly live?: LiveHooks;
 }
@@ -345,7 +344,8 @@ export const ownerSchema = z.preprocess(value => ignoreRetired(value, 'owner'), 
     z.strictObject({ kind: z.literal('cgroup'), inode: z.string().regex(/^\d+$/), path: z.string().min(1) }),
     z.strictObject({ kind: z.literal('marker'), marker: z.string().uuid() })
   ]).optional(), streams: z.strictObject({ stdout: declaredPathSchema, stderr: declaredPathSchema }).optional(),
-  members: z.array(z.strictObject({ pid: positive, start: z.string().min(1), boot: z.string().min(1) })).optional() }));
+  members: z.array(z.strictObject({ pid: positive, start: z.string().min(1), boot: z.string().min(1) })).optional(),
+  attempt: z.strictObject({ run: idSchema, stage: idSchema, attempt: idSchema, invocation: positive }).optional() }));
 const runRefSchema = z.strictObject({ run: idSchema, runtime: refSchema, authority: z.string().min(1) });
 
 export type RunRef = Immutable<z.infer<typeof runRefSchema>>;
@@ -377,8 +377,14 @@ export const commandReceiptSchema = z.preprocess(value => ignoreRetired(value, '
   spent: z.strictObject({ durationMs: natural }), owner: ownerSchema.optional(),
 }).refine(receipt => (receipt.after === undefined) === (receipt.delta === undefined) && (receipt.after === undefined) === (receipt.unpinned !== undefined),
   'A receipt pins its after-tree or records why not'));
+const templateSchema = z.strictObject({
+  name: z.string().min(1), source: z.enum(['built-in', 'user']), path: declaredPathSchema, digest: hashSchema,
+});
+export type Template = Immutable<z.infer<typeof templateSchema>>;
+
 const setupRequestSchema = z.strictObject({
   project: declaredPathSchema, target: declaredPathSchema, brief: admittedBriefSchema, runtime: refSchema,
+  template: templateSchema.optional(),
 });
 
 export type SetupRequest = Immutable<z.infer<typeof setupRequestSchema>>;
@@ -386,12 +392,13 @@ export function parseSetupRequest(value: unknown): Result<SetupRequest> { return
 const setupEvidenceSchema = z.preprocess(value => ignoreRetired(value, 'setupEvidence'), z.strictObject({
   project: declaredPathSchema, target: declaredPathSchema, brief: hashSchema,
   inputs: z.array(refSchema), outputs: z.array(refSchema),
-  /** The project and exact outputs as setup left them, before any stage ran: the base every gate's change view compares with.
+  /** The project and exact outputs as setup left them, before any stage ran: the base every review's change view compares with.
    * Absent only in a run prepared before it was recorded. */
   tree: hashSchema.optional(),
   commands: z.array(commandReceiptSchema),
   backend: z.enum(['codex', 'claude']).optional(),
   interpretation: z.array(z.string()).optional(),
+  template: templateSchema.optional(),
 }));
 
 export type SetupEvidence = Immutable<z.infer<typeof setupEvidenceSchema>>;
@@ -468,7 +475,7 @@ export interface CommandActivity {
 /** Published from the admitted graph and existing execution facts; absent in older snapshots. */
 export interface RunStageStatus {
   readonly id: Id; readonly purpose: Stage['purpose']; readonly role: Id; readonly after: readonly Id[];
-  /** Present for work stages; a gate has no instruction. */
+  /** Present for work stages; a review has no instruction. */
   readonly goal?: string; readonly instruction?: string; readonly commands: readonly Id[];
   readonly revision: Id;
   /** File: journal disposition. Observed read: displayed state after controller availability. */
@@ -477,6 +484,7 @@ export interface RunStageStatus {
   readonly startedAt: string | null; readonly settledAt: string | null;
   readonly summary?: string;
   readonly segments?: readonly StageSegment[];
+  /** `reused` and `source` appear only in files written by engines that carried a command result to a later stage. */
   readonly commandProgress?: readonly { readonly command: Id; readonly reused?: string; readonly source?: string; readonly basis?: CommandBasis; readonly state: 'passed' | 'running' | 'not_started' | 'failed' | 'unfinished' }[];
 }
 
@@ -494,15 +502,35 @@ export interface StageHistory {
 }
 export interface RunTimeline {
   readonly checkpoints?: { readonly count: number; readonly latestAt: string | null };
-  readonly backstopAt?: string;
   readonly startedAt?: string; readonly lastActivityAt: string; readonly endedAt?: string;
   readonly stages: readonly StageHistory[];
 }
 
 // Shared status fields; status.mjs owns the separate file and public-output decoders.
 export interface RunStatusFile {
-  /** Advisory findings of the final accepting review, to check before accepting; absent when it listed none. */
+  /** The round of the last tree that passed the check. */
+  readonly acceptedRound?: number;
+  /** What the last review that answered came to; absent when none did. */
+  readonly lastReview?: LastReview;
+  /** What the delivered tree is known to be; absent until the run ends. */
+  readonly delivery?: Delivery;
+  /** Where the delivery is, as absolute paths; present once the ended run's delivery is written. */
+  readonly deliveryPaths?: DeliveryPaths;
+  /** The live processes still writing an ended run's delivery; absent once it is written or they are gone. */
+  readonly deliveryPending?: readonly Owner[];
+  /** Each required command's exit code on the tree an ended run delivered, or a parked run stopped at; null when it has none. */
+  readonly checks?: readonly CheckResult[];
+  /** The last completed check: its round and each required command's exit code, null when the command ended without one. */
+  readonly lastCheck?: { readonly round: number; readonly checks: readonly CheckResult[] };
+  /** Read-time overlay: how to open the bound session again. `remote` is a link for phone or web; never present in status.json. */
+  readonly reopen?: { readonly remote?: string; readonly command: string };
+  readonly acceptedUnmet?: readonly AcceptedUnmetCriterion[];
+  /** The delivered round's author claim among the brief's result labels. */
+  readonly authorResult?: Id;
+  /** What a review reported, to check before accepting; absent when it listed nothing. */
   readonly advisoryFindings?: readonly { readonly text: string; readonly criterionIds: readonly Id[] }[];
+  /** The review findings that `advisoryFindings` starts with, in parts. */
+  readonly reviewFindings?: readonly ReviewedFinding[];
   readonly guidance?: readonly GuideStatus[];
   readonly activity?: readonly ExecutionActivity[];
   /** Declared brief title, otherwise its first level-one heading; absent on historical files. */
@@ -522,11 +550,9 @@ export interface RunStatusFile {
   readonly startedAt?: string; readonly lastActivityAt?: string; readonly endedAt?: string;
   readonly plan?: { readonly revision: Id; readonly pending: Plan };
   readonly unconfinedCommands?: readonly Id[];
-  readonly backstop: Backstop & { readonly rule: 'C2'; readonly gateThreshold: 3; readonly failureThreshold: 4;
-    readonly scope: 'engine-outcomes'; readonly condition: 'gate' | 'failure' | null; readonly pausedAt?: string };
   readonly step: { readonly label?: string | null; readonly stageLabel?: string | null; readonly attempt?: Id | null; readonly startedAt: string | null; readonly elapsedMs: number | null };
   readonly usage: Usage & { readonly invocations: number; readonly activeDurationMs: number | null };
-  readonly attention: { readonly cause?: 'resume_refused'; readonly reason: StopReason | 'command_limit'; readonly cursor?: number; readonly detail: string; readonly condition: 'gate' | 'failure' | null; readonly obligations?: readonly RunObligation[] } | null;
+  readonly attention: { readonly cause?: 'resume_refused'; readonly reason: StopReason | 'command_limit'; readonly cursor?: number; readonly detail: string; readonly obligations?: readonly RunObligation[] } | null;
   readonly reclaimed?: { readonly at: string; readonly delivery: string };
   /** Historical retained-byte observation; new endings leave space unmeasured. */
   readonly heldBytes?: number;
@@ -537,10 +563,10 @@ export interface RunStatusFile {
   readonly notification: { readonly session: 'bound' | 'unbound';
     readonly scope: 'persistent-status; optional bound-session wake'; readonly transport: 'unobserved';
     /** Read-time overlay from the run's session-push records; never present in status.json. */
-    readonly delivery?: { readonly result: 'accepted' | 'failed' | 'timeout' | 'unconfirmed'; readonly detail: string; readonly state: string; readonly exit?: number | null; readonly at?: string } };
-  readonly gates: readonly { readonly stage: Id; readonly attempt: Id; readonly scope: 'delivery'; readonly result?: string;
-    readonly outcome: GateOutcome; readonly answer: Ref; readonly cursor: number }[];
+    readonly delivery?: NotificationOutcome; readonly channel?: NotificationOutcome };
 }
+
+interface NotificationOutcome { readonly result: 'accepted' | 'failed' | 'timeout' | 'unconfirmed'; readonly detail: string; readonly state: string; readonly exit?: number | null; readonly at?: string }
 
 export interface RunObligation {
   readonly kind: 'closure-unconfirmed' | 'accounting-unsettled' | 'claim-unreleased';
@@ -558,6 +584,7 @@ export type JournalPayload = (
   | { readonly type: 'owner_closed'; readonly owner: Owner }
   | { readonly type: 'run_reclaimed'; readonly at: string; readonly delivery: string }
   | { readonly type: 'delivery_preserved'; readonly at: string; readonly delivery: string }
+  | { readonly type: 'unmet_accepted'; readonly entries: readonly AcceptedUnmetCriterion[] }
   | { readonly type: 'reclaim_completed' }
   | { readonly type: 'held_measured'; readonly ending: number; readonly bytes: number }
   | { readonly type: 'preparation_ended'; readonly state: 'refused' | 'cancelled'; readonly detail: string }
@@ -576,18 +603,16 @@ export type JournalPayload = (
   | { readonly type: 'process'; readonly receipt: ProcessReceipt }
   | { readonly type: 'invocation_reserved'; readonly invocation: Invocation }
   | { readonly type: 'attempt_received'; readonly receipt: AttemptReceipt }
-  | { readonly type: 'outcome_settled'; readonly address: AttemptAddress; readonly obligation: string; readonly completed: boolean;
-    readonly backstop: Backstop }
   | { readonly type: 'attempt_settled'; readonly receipt: AttemptReceipt }
   | { readonly type: 'command_reserved'; readonly reservation: Reservation }
   | { readonly type: 'command'; readonly receipt: CommandReceipt }
   | { readonly type: 'checkpoint'; readonly checkpoint: Checkpoint }
+  | ({ readonly type: 'round_checked' } & RoundCheck)
   | { readonly type: 'checkpoint_restore_started'; readonly checkpoint: CheckpointId }
   | { readonly type: 'checkpoint_materialized'; readonly checkpoint: CheckpointId }
   | { readonly type: 'outputs_preserved'; readonly receipt: OutputReceipt }
   | { readonly type: 'stage_settled'; readonly stage: Id; readonly state: 'pending' | 'running' | 'settled' | 'skipped';
     readonly evidence: readonly Ref[] }
-  | GateTransition
   | { readonly type: 'active_time_opened'; readonly interval: ActiveInterval }
   | { readonly type: 'active_time_closed'; readonly interval: Id; readonly spentMs: number }
   | { readonly type: 'lifecycle'; readonly conclusion: Conclusion }
@@ -632,6 +657,7 @@ export interface Writer {
 }
 
 export interface RunProjection {
+  readonly acceptedUnmet?: readonly AcceptedUnmetCriterion[];
   readonly guideDeliveries?: readonly GuideDelivery[];
   readonly timeline?: RunTimeline;
   readonly reclaimed?: { readonly at: string; readonly delivery: string };
@@ -642,7 +668,6 @@ export interface RunProjection {
   readonly launch: Launch;
   readonly currentStage: Id | null;
   readonly stageStates: readonly StageState[];
-  readonly transitions: readonly GateTransition[];
   readonly revisions: readonly AdmittedPlan[];
   readonly reservations: readonly Reservation[];
   readonly intervals: readonly ActiveInterval[];
@@ -666,10 +691,13 @@ export interface RunProjection {
   readonly invocations: readonly Invocation[];
   readonly owners: readonly { readonly owner: Owner; readonly state: OwnerState }[];
   readonly restoring: CheckpointId | null;
+  readonly materialized?: { readonly checkpoint: CheckpointId; readonly cursor: number };
+  /** The last tree that passed the check. */
+  readonly rounds?: readonly RoundCheck[];
+  readonly workStartedAt?: string;
   readonly checkpoints: readonly Checkpoint[];
   readonly outputs: readonly OutputReceipt[];
 }
-
 
 export interface RunLocation {
   readonly database: string;
@@ -680,18 +708,6 @@ export interface RunLocation {
 export interface StageState {
   readonly stage: Id;
   readonly state: 'dormant' | 'pending' | 'running' | 'settled' | 'skipped';
-  readonly obligation: string;
-  readonly completed: boolean;
-}
-
-
-export interface GateTransition {
-  readonly type: 'gate_transition';
-  readonly stage: Id;
-  readonly attempt: Id;
-  readonly outcome: GateOutcome;
-  readonly next: Id | null;
-  readonly evidence: readonly Ref[];
 }
 
 

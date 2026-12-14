@@ -1,10 +1,12 @@
 import { isDeepStrictEqual } from 'node:util';
-import { basename, dirname } from 'node:path';
+import { basename, dirname, join, resolve } from 'node:path';
 import type { Result } from '../contract/brief.js';
-import type { JournalPayload, RunObservation, RunObligation, Writer } from '../contract/runtime.js';
-import { endOperation, isUnconfirmedClosure, observeRun, probeOwner, stopRun,
+import type { JournalPayload, Launch, RunLocation, RunObservation, RunObligation, RunProjection, Writer } from '../contract/runtime.js';
+import { endOperation, grantOwner, isUnconfirmedClosure, observeRun, probeOwner, stopRun,
   type Claim, type ProcessPorts, type RunContext } from '../host/process.js';
 import { appendEvents, readAccountingPending, intervalOpen, ownerRecordedClosed, isFinal, readProjection, reclaimRecordOperations, reconcileClaims, releaseRunResources } from '../records/state.js';
+import { deliveryFallback, claim, protectedStatePaths, readRunAuthority, release } from '../records/state.js';
+import { materializeCheckpoint, retainOutputs, validateRecordLayout, writeDelivery, type ContentScope } from '../records/content.js';
 import { publishRunStatus } from './status.js';
 
 /** Failed closure and explicitly requested claim retirement are obligations; ordinary refusals are caller answers. */
@@ -71,6 +73,9 @@ export async function reconcileRun(writer: Writer, ports: ProcessPorts, context:
   }
   // An execution writer reconciles predecessors while retaining its own live activation.
   if (writer.kind === 'execution') return observed;
+  const delivered = await settleDelivery({ storeRoot: context.storeRoot, database: context.database, run: unit.run }, writer, fresh.value);
+  if (!delivered.ok) return delivered;
+  cursor = delivered.value ?? cursor;
   const retired = await releaseRunResources(writer, { cursor, retained });
   if (!retired.ok) {
     const failure: RunObligation = { kind: 'claim-unreleased', detail: retired.detail, members: [] };
@@ -78,4 +83,40 @@ export async function reconcileRun(writer: Writer, ports: ProcessPorts, context:
   }
   return observed;
 }
+
+export async function runContentScope(location: RunLocation, launch: Launch, writer: Writer, projectClaim: Claim): Promise<Result<ContentScope>> {
+  const runtimeRoot = dirname(join(resolve(location.storeRoot), launch.runtime.path));
+  const layout = await validateRecordLayout({ location, project: launch.project, protectedRoots: [writer.journal.root, runtimeRoot,
+    ...protectedStatePaths(location.database)] });
+  if (!layout.ok) return layout;
+  const authority = readRunAuthority(writer.journal); if (!authority.ok) return authority;
+  return { ok: true, value: { journal: writer.journal, layout: layout.value, brief: launch.brief,
+    inputBaseline: launch.setup.inputs, outputBaseline: launch.setup.outputs, projectClaim, authority: authority.value } };
+}
+
+/** Every ended run without a recorded delivery gets it here: put back the tree the one delivery choice names, then write it. The
+ * controller holds the project claim, or a control does this after the controller and its writers close. */
+export async function settleDelivery(location: RunLocation, writer: Writer, run: RunProjection, project?: Claim): Promise<Result<number | undefined>> {
+  if (!isFinal(run.status) || run.delivery) return { ok: true, value: undefined };
+  const id = deliveryFallback(run);
+  const placed = !id || !run.restoring && run.materialized?.checkpoint === id && run.materialized.cursor >= run.statusSince;
+  const checkpoint = run.checkpoints.find(item => item.id === id);
+  if (!placed && !checkpoint) return bad('unknown', 'The passing round has no checkpoint');
+  const held = project ? { ok: true as const, value: project }
+    : await claim(resolve(run.launch.project), run.launch.unit, { database: location.database, holder: writer.journal.root });
+  if (!held.ok) return held;
+  const write = async (): Promise<Result<number>> => {
+    const scope = await runContentScope(location, run.launch, writer, held.value); if (!scope.ok) return scope;
+    // A file its own run made unreadable would withhold the whole patch; what chmod cannot change is reported by the capture below.
+    await grantOwner(scope.value.layout.project, 'rx', true);
+    if (!placed) { const restored = await materializeCheckpoint(scope.value, writer, checkpoint!); if (!restored.ok) return restored; }
+    const outputs = await retainOutputs(scope.value); if (!outputs.ok) return outputs;
+    const facts = await writeDelivery(scope.value, outputs.value, run.launch.setup.tree);
+    return facts.ok ? appendEvents(writer, null, facts.value) : facts;
+  };
+  let written: Result<number>, released: Awaited<ReturnType<typeof release>> | undefined;
+  try { written = await write(); } finally { if (!project) released = await release(held.value); }
+  return released && !released.ok ? released : written;
+}
+
 function bad(kind: 'conflict' | 'unknown', detail: string): Result<never> { return { ok: false, kind, detail }; }

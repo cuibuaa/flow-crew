@@ -7,7 +7,7 @@ import { tmpdir } from 'node:os';
 import { beforeEach, afterEach, describe, it, expect, vi } from 'vitest';
 import type { AdmittedBrief, Ref, Result } from '../dist-rewrite/contract/brief.js';
 import { answerSchema } from '../dist-rewrite/contract/answers.js';
-import { gateReview, type AttemptRequest, type BackendReply, type JournalEvent, type Reservation, type Writer, type ProcessReceipt, type CommandReceipt } from '../dist-rewrite/contract/runtime.js';
+import { type AttemptRequest, type BackendReply, type JournalEvent, type Reservation, type Writer, type ProcessReceipt, type CommandReceipt } from '../dist-rewrite/contract/runtime.js';
 import { captureGeneration, contentDelta, captureTree, hashInputs, readCheckpoint, changeSince,
  type ContentScope } from '../dist-rewrite/records/content.js';
 import { readProjection, readExecution } from '../dist-rewrite/records/state.js';
@@ -29,7 +29,7 @@ vi.mock('../dist-rewrite/host/process.js', async (original) => ({
 const get = <T>(result: Result<T>): T => { if (!result.ok)
   throw new Error(result.detail); return result.value; };
 const encoder = new TextEncoder(), decoder = new TextDecoder();
-const h = (text: string) => createHash('sha256').update(text).digest('hex');
+const h = (text: string | Uint8Array) => createHash('sha256').update(text).digest('hex');
 let root: string, scope: ContentScope, request: AttemptRequest, context: ExecutionContext, events: JournalEvent[];
 let blobs: Map<string, Uint8Array>, writer: Writer, ports: ProcessPorts, tree: string, inputRefs: Ref[];
 let reservation: Reservation | null, processReceipt: ProcessReceipt;
@@ -63,7 +63,7 @@ beforeEach(async () => {
     return result.ok ? { ok: true, value: ref } : result;
   });
   vi.mocked(readProjection).mockResolvedValue({ ok: true, value: { launch: { setup: { project: join(root, 'source'), tree: h('base-tree') }, roles: [] },
-    commands: [], lineage: [], attempts: [startAttempt()], transitions: [] } } as any);
+    commands: [], lineage: [], attempts: [startAttempt()], rounds: [], reservations: [], plan: { plan: { stages: [] } } } } as any);
   vi.mocked(changeSince).mockImplementation(async (_journal, _base, _current, patch, baseDirectory) => {
     await writeFile(patch, 'diff --git a/file.txt b/file.txt\n');
     return { ok: true, value: { patch, stat: ' file.txt | 2 +-\n 1 file changed, 1 insertion(+), 1 deletion(-)', otherRoots: [], unpatched: 0,
@@ -100,19 +100,18 @@ beforeEach(async () => {
   const stage = { id: 'stage', purpose: 'work' as const, role: 'role', instruction: 'current stage goal', after: [], };
   const address = { run: 'run', stage: 'stage', attempt: 'attempt', invocation: 1 };
   request = { address, brief: scope.brief, stage, plan: { revision: 'revision', digest: h('plan'), executed: [], plan: { stages: [stage] } },
-    role: { id: 'role', backend: 'codex', model: 'declared-model', effort: 'declared-effort', prompt: 'Exact role prompt {unchanged}',
+    role: { id: 'role', backend: 'codex', model: 'declared-model', effort: 'declared-effort',
      description: '' },
-    invocation: { charge: 'work', address: { kind: 'stage', ...address } }, evidence: [],
-    context: { purpose: 'work', criterionIds: ['criterion'], resultIds: [], roleIds: ['role'], commandIds: ['check'], checkpointIds: [],
-     allowBlocked: false, final: false, revision: 'revision' } };
+    invocation: { charge: 'work', address: { kind: 'stage', ...address } },
+    context: { purpose: 'work', criterionIds: ['criterion'], resultIds: [], revision: 'revision' } };
   ports = { putEvidence: value => putEvidence(scope.journal, value), readEvidence: ref => readEvidence(scope.journal, ref),
    recordProcess: async () => ({ ok: true, value: 1 }) };
   writer = { journal: scope.journal, owner, epoch: 'epoch', kind: 'execution', cursor: 0 };
   context = { scope, process: ports, adapter: { invoke: vi.fn() }, configRoot: join(root, 'runtime', 'config'), privateEnvironment: {
    PATH: '/explicit/tools', PRIVATE_MARKER: 'synthetic' }, abort: new AbortController().signal };
-  await mkdir(join(context.configRoot, 'roles'), { recursive: true });
-  for (const purpose of ['work', 'gate'])
-    await writeFile(join(context.configRoot, 'roles', `${purpose}.md`), `Exact ${purpose} purpose prompt\n`);
+  await mkdir(join(context.configRoot, 'template'), { recursive: true });
+  for (const purpose of ['work', 'review'])
+    await writeFile(join(context.configRoot, 'template', `${purpose}.md`), `Exact ${purpose} purpose prompt\n`);
   await mkdir(scope.layout.project);
   event({ type: 'admitted', launch: { plan: undefined, run: 'run', project: scope.layout.project, brief: scope.brief, roles: [request.role],
       runtime: briefRef, setup: { project: 'source', target: scope.layout.project, brief: scope.brief.digest, inputs: [], outputs: [],
@@ -132,10 +131,10 @@ beforeEach(async () => {
   vi.mocked(launchInvocation).mockImplementation(async () => ({ ok: true, value: processReceipt }));
 });
 afterEach(async () => { await rm(root, { recursive: true, force: true }); });
-function purpose(kind: 'work' | 'gate', backend: 'codex' | 'claude' = 'codex') {
-  const stage = kind === 'gate' ? { ...request.stage, purpose: kind, commands: [] } : { ...request.stage, purpose: kind };
+function purpose(kind: 'work' | 'review', backend: 'codex' | 'claude' = 'codex') {
+  const stage = kind === 'review' ? { ...request.stage, purpose: kind, commands: [] } : { ...request.stage, purpose: kind };
   request = { ...request, stage, role: { ...request.role, backend }, plan: { ...request.plan, plan: { stages: [stage] } },
-    context: { ...request.context, purpose: kind, final: kind === 'gate' } };
+    context: { ...request.context, purpose: kind } };
   scope.authority = { ...scope.authority, backend, preferences: [{ role: request.role.id, backend, settings: { model: request.role.model,
    effort: request.role.effort, source: { model: 'role', effort: 'role' } } }] };
   const admitted = events[0].payload;
@@ -165,36 +164,42 @@ describe('input composition', () => {
     String(request.address.invocation));
   function project(change: Record<string, unknown> = {}) {
     vi.mocked(readProjection).mockResolvedValue({ ok: true, value: { launch: { setup: { project: sourceCopy(), tree: h('base-tree') }, roles: [request.role] },
-      commands: [], lineage: [], attempts: [startAttempt()], transitions: [], ...change } } as any);
+      commands: [], lineage: [], attempts: [startAttempt()], rounds: [], reservations: [], plan: request.plan, ...change } } as any);
   }
   const compose = async () => get(await composeInput(request, answerSchema(request.context), scope, context.configRoot, tree));
   const receipt = async (command: string, execution: CommandReceipt['execution'], out = 'stdout text', err = 'stderr text'): Promise<CommandReceipt> => ({
     command, key: { tree, declaration: h(command), inputHashes: [], context: h('context'), execution: { id: 'execution-' + command,
       scratch: 'scratch/' + command, env: { SYNTHETIC_CONFIG: 'x'.repeat(200) } } }, execution, stdout: await put(out), stderr: await put(err),
     before: tree, after: tree, delta: await put('delta'), spent: { durationMs: 1 } });
-  it.each(['work', 'gate'] as const)('gives the %s role text as the instruction and the task as Markdown, not JSON', async (kind) => {
+  it.each(['work', 'review'] as const)('gives the %s role text as the instruction and the task as Markdown, not JSON', async (kind) => {
     purpose(kind);
     project();
     const schema = answerSchema(request.context);
     const result = get(await composeInput(request, schema, scope, context.configRoot, tree));
     const text = await read(result.input);
-    expect(result.instruction).toBe(`Exact ${kind} purpose prompt\n\nExact role prompt {unchanged}`);
+    expect(result.instruction).toBe(`Exact ${kind} purpose prompt`);
     expect(() => JSON.parse(text)).toThrow();
     expect(text).toContain(scope.brief.declaration.body);                       // verbatim: braces, newline and Unicode survive
     expect(text).not.toContain('\\n');
     expect(text).toContain('- criterion: goal');
-    expect(text).toContain('current stage goal');
+    expect(text).not.toContain('current stage goal');                                  // the stage has nothing to add to the brief
     expect(text).not.toContain('purpose prompt');                                      // the role text is not repeated in the message
     expect(result.chars).toBe(result.instruction.length + text.length);
     expect(result.workspace).toBe(baseDirectory());
     expect(result.schema).toBe(schema);
   });
-  it.each(['work', 'gate'] as const)('does not copy the answer schema or machine records into the %s message', async (kind) => {
+  it.each(['work', 'review'] as const)('does not copy the answer schema or machine records into the %s message', async (kind) => {
     purpose(kind);
     project();
     const text = await read((await compose()).input);
     for (const copied of ['"properties"', '"additionalProperties"', '"oneOf"', '"anyOf"', 'remainingWork', 'baseRevision', 'sha256', 'evidenceRoot',
       '"checkpoint"', tree, scope.journal.root]) expect(text).not.toContain(copied);
+  });
+  it.each(['work', 'review'] as const)('composes the %s message for an ordinary brief', async kind => {
+    purpose(kind);
+    project();
+    const result = await compose();
+    expect((await read(result.input)).replaceAll(root, '<fixture>')).toMatchSnapshot();
   });
   it('names the working copy and the read-only source, and maps source paths onto the copy', async () => {
     project();
@@ -204,11 +209,11 @@ describe('input composition', () => {
     expect(text).toContain(`\`${baseDirectory()}\``);
   });
   it('gives the gate the change as a file with its diffstat inline, and a command that extracts the base', async () => {
-    purpose('gate');
+    purpose('review');
     project({ attempts: [{ address: request.address, before: h('first-tree'), ending: 'delivered', evidence: [] }] });
     const result = await compose(), text = await read(result.input);
     const patch = join(baseDirectory(), 'change.patch');
-    expect(vi.mocked(changeSince).mock.calls.at(-1)!.slice(1)).toEqual([h('base-tree'), tree, patch, join(baseDirectory(), 'base')]);
+    expect(vi.mocked(changeSince).mock.calls.at(-1)!.slice(1)).toEqual([h('base-tree'), tree, patch, join(baseDirectory(), 'base'), undefined]);
     expect(await readFile(patch, 'utf8')).toContain('diff --git');
     expect(text).toContain(`\`${patch}\``);
     expect(text).toContain('1 file changed, 1 insertion(+), 1 deletion(-)');
@@ -222,7 +227,7 @@ describe('input composition', () => {
     expect(text).not.toContain('change.patch');
   });
   it('measures the gate\'s change from the base setup recorded, whatever attempts began from', async () => {
-    purpose('gate');
+    purpose('review');
     const later = { ...startAttempt(), address: { ...startAttempt().address, attempt: 'later' }, before: h('later-tree') };
     for (const attempts of [[], [startAttempt()], [startAttempt(), later]]) {
       project({ attempts });
@@ -232,7 +237,7 @@ describe('input composition', () => {
     }
   });
   it('refuses a gate when the run recorded no base tree', async () => {
-    purpose('gate');
+    purpose('review');
     project({ launch: { setup: { project: sourceCopy() }, roles: [request.role] } });
     const refused = await composeInput(request, answerSchema(request.context), scope, context.configRoot, tree);
     expect(refused).toMatchObject({ ok: false, kind: 'conflict' });
@@ -241,7 +246,7 @@ describe('input composition', () => {
     expect(changeSince).not.toHaveBeenCalled();
   });
   it('tells the gate what its patch and base copy leave out, and which other roots changed', async () => {
-    purpose('gate');
+    purpose('review');
     project();
     const baseline = vi.mocked(changeSince).getMockImplementation()!;
     vi.mocked(changeSince).mockImplementation(async (...args) => {
@@ -254,7 +259,7 @@ describe('input composition', () => {
     expect(text).toMatch(/file bytes, executable bits and symlinks only.*\.fcrw-/);
   });
   it('says nothing about unpatched differences or other roots when there are none', async () => {
-    purpose('gate');
+    purpose('review');
     project();
     const text = await read((await compose()).input);
     expect(text).not.toContain('also lists');
@@ -275,112 +280,96 @@ describe('input composition', () => {
     expect(text).toContain('## Declared outputs\n\n- report.txt (file, replace)');
     expect(text).toContain('## Declared commands\n\n- check (required): B=2 A=1 explicit-program "literal arg"');
   });
-  it('sends the role text alone when the role has no prompt of its own', async () => {
-    request = { ...request, role: { ...request.role, prompt: '' } };
-    project({ launch: { setup: { project: sourceCopy(), tree: h('base-tree') }, roles: [request.role] } });
-    expect((await compose()).instruction).toBe('Exact work purpose prompt');
+  it('sends no role text for the empty research work file', async () => {
+    const bytes = await readFile(new URL('../config/templates/research/work.md', import.meta.url));
+    expect(bytes).toHaveLength(0);
+    await writeFile(join(context.configRoot, 'template', 'work.md'), bytes);
+    expect((await compose()).instruction).toBe('');
   });
-  it('lists one line per command with its exit and a log file holding both streams', async () => {
-    const check = await receipt('check', { state: 'complete', exit: 1 }, 'the stdout', 'the stderr');
-    const lost = await receipt('lost', { state: 'unfinished', reason: 'closure_unknown' });
-    request = { ...request, stage: { ...request.stage, commands: ['check', 'lost'] } };
-    request = { ...request, plan: { ...request.plan, plan: { stages: [request.stage] } } };
-    project({ commands: [check, lost] });
-    const text = await read((await compose()).input);
-    const logs = join(baseDirectory(), 'commands');
-    expect(text).toContain(`- check: exit 1, log ${join(logs, 'check.log')}\n`);
-    expect(text).toContain(`- lost: unfinished (closure_unknown), log ${join(logs, 'lost.log')}`);
-    expect(await readFile(join(logs, 'check.log'), 'utf8')).toBe('exit: exit 1\n--- stdout ---\nthe stdout\n--- stderr ---\nthe stderr\n');
-    expect(text).not.toContain(check.stdout.sha256);
+  it.each(['engineering', 'research'])('the shipped %s review role forbids killing processes by pattern and git stash', async template => {
+    const text = await readFile(new URL(`../config/templates/${template}/review.md`, import.meta.url), 'utf8');
+    expect(text).toContain('Never kill processes by pattern (`pkill -f`');
+    expect(text).toContain('Never run `git stash`');
   });
-  it('marks a command result that an earlier stage produced', async () => {
-    const check = await receipt('check', { state: 'complete', exit: 0 });
-    request = { ...request, commandReview: { commands: [check], reusedCommands: [{ receipt: check, sourceTree: tree, source: { stage: 'earlier',
-      attempt: 'other', invocation: 1 } }] } };
+
+  // The author session of a round is fresh: the brief, the remaining time, the tree, and only what the round before it failed on.
+  const authorAt = (attempt: string) => ({ run: 'run', stage: 'stage', attempt, invocation: 1 });
+  const reserved = async (attempt: string, command: string, execution: CommandReceipt['execution'], out?: string, err?: string) => {
+    const result = await receipt(command, execution, out, err);
+    return { identity: command, key: result.key, state: 'committed', receipt: result, invocation: { charge: 'command',
+      address: { kind: 'stage', ...authorAt(attempt) } } };
+  };
+  const round = (number: number, check: 'passed' | 'failed', detail?: string) => ({ round: number, address: authorAt('round-' + number),
+    checkpoint: 'checkpoint-' + number, check, ...(detail ? { detail } : {}) });
+  const historyHeadings = ['The previous check failed', 'The review reported a reproducible failure', 'Command results', 'Change under review',
+    'Since the previous review', 'Findings to address', 'Remaining time'];
+
+  it('gives the first author the brief and the working copy with no history and no time line', async () => {
     project();
-    expect(await read((await compose()).input)).toContain(', log ' + join(baseDirectory(), 'commands', 'check.log') + ' (result of an earlier stage, earlier)');
+    const text = await read((await compose()).input);
+    for (const heading of historyHeadings) expect(text).not.toContain('## ' + heading);
   });
-  it('keeps command history out of the message: six stages with twelve receipts cost the same as one', async () => {
-    const commands: CommandReceipt[] = [], sizes: number[] = [];
-    for (let stage = 1; stage <= 6; stage++) {
-      for (const command of ['historical', 'check']) commands.push(await receipt(command, { state: 'complete', exit: 0 }, `out ${commands.length}`));
-      const node = { ...request.stage, id: `stage-${stage}`, after: stage > 1 ? [`stage-${stage - 1}`] : [], commands: ['check'] };
-      const address = { ...request.address, stage: node.id };
-      request = { ...request, address, stage: node, plan: { ...request.plan, plan: { stages: [node] } },
-        invocation: { ...request.invocation, address: { kind: 'stage', ...address } } };
-      project({ commands: [...commands] });
+  it('states the remaining run time only when the brief has a run duration', async () => {
+    project();
+    request = { ...request, timing: { remainingMs: 61_000, runDeadline: 99_000 } };
+    expect(await read((await compose()).input)).toContain('## Remaining time\n\n61000 ms of run time remain; this session is stopped when they end.');
+  });
+  it('gives the next author exactly the failed check of the previous round, as log files', async () => {
+    const failed = await reserved('round-2', 'check', { state: 'complete', exit: 1 }, 'the stdout', 'the stderr');
+    project({ rounds: [round(1, 'failed'), round(2, 'failed', 'A required command changed a frozen input; it was restored.')],
+      reservations: [await reserved('round-1', 'check', { state: 'complete', exit: 7 }, 'first round output'), failed] });
+    const result = await compose(), text = await read(result.input), logs = join(baseDirectory(), 'commands');
+    expect(text).toContain('## The previous check failed\n\nThe check is every required command; it passes only when each exits 0.'
+      + ` A required command changed a frozen input; it was restored.\n\n- check: exit 1, log ${join(logs, 'check.log')}`);
+    expect(await readFile(join(logs, 'check.log'), 'utf8')).toBe('exit: exit 1\n--- stdout ---\nthe stdout\n--- stderr ---\nthe stderr\n');
+    expect(text).not.toContain('exit 7');
+    expect(text).not.toContain(failed.receipt.stdout.sha256);
+  });
+  it('keeps round history out of the author message: six failed rounds cost the same as one', async () => {
+    const sizes: number[] = [], reservations: unknown[] = [], rounds: unknown[] = [];
+    for (let number = 1; number <= 6; number++) {
+      rounds.push(round(number, 'failed'));
+      reservations.push(await reserved('round-' + number, 'check', { state: 'complete', exit: 1 }));
+      project({ rounds: [...rounds], reservations: [...reservations] });
       sizes.push((await compose()).chars);
+      nextInvocation();
     }
     expect(new Set(sizes).size).toBe(1);
     expect(sizes[0]).toBeLessThan(1500);
   });
-  function reviewing(attempt: string) {
-    purpose('gate');
-    const stage = { ...request.stage, id: 'review' }, address = { ...request.address, stage: 'review', attempt };
-    request = { ...request, stage, address, plan: { ...request.plan, plan: { stages: [stage] } }, invocation: { ...request.invocation, address: { kind: 'stage', ...address } } };
-  }
-  const review = (outcome: string, findings: unknown[], criteria: Record<string, unknown>, reason = 'Overall reason.') =>
-    ({ kind: 'gate', answer: { outcome, reason, criteria, findings, remainingWork: [] } });
-  const regression = { id: 'f1', paths: ['src/parse.py'], reason: 'Trailing input is dropped.', criterionIds: ['criterion'], class: 'regression' };
-  const advisory = { id: 'f2', paths: [], reason: 'Naming is odd.', criterionIds: [], class: 'advisory' };
-  const gateReceipt = (attempt: string, invocation: number, outcome: string, findings: unknown[], extra: Record<string, unknown> = {}) => ({
-    address: { run: 'run', stage: 'review', attempt, invocation }, before: h(`tree-${attempt}-${invocation}`), ending: 'delivered', closure: 'dead', evidence: [],
-    answer: review(outcome, findings, { criterion: { status: 'fail', evidence: 'Ran parse("1 MB x"): returned 1048576' },
-      other: { status: 'pass', evidence: 'Ran pytest tests/test_units.py: 41 passed' } }), ...extra });
-  const rejection = (attempt: string) => ({ type: 'gate_transition', stage: 'review', attempt, outcome: 'rejected_repairable', next: 'stage', evidence: [] });
-  it('gives a repair author the blocking findings and every criterion\'s account, from the delivered invocation', async () => {
-    const invalid = { ...gateReceipt('gate-attempt', 1, 'rejected_repairable', []), ending: 'invalid_answer', answer: undefined };
-    project({ attempts: [startAttempt(), invalid, gateReceipt('gate-attempt', 2, 'rejected_repairable', [regression, advisory])],
-      transitions: [rejection('gate-attempt')] });
+  const finding = { reason: 'Trailing input is dropped.', command: 'node parse.js "1 MB x"', output: 'returned 1048576' };
+  const reviewAttempt = (findings: object[]) => ({ address: { run: 'run', stage: 'review', attempt: 'review-1', invocation: 1 }, ending: 'delivered',
+    closure: 'dead', evidence: [], before: h('reviewed'), answer: { kind: 'review', answer: { summary: 'Overall summary.', findings } } });
+  const withReview = () => ({ plan: { plan: { stages: [request.stage, { id: 'review', role: 'role', purpose: 'review', after: ['stage'] }] } } });
+  it('gives the round after a passed check only the review failures that can be reproduced', async () => {
+    project({ ...withReview(), rounds: [round(1, 'passed')], attempts: [reviewAttempt([finding, { reason: 'Naming is odd.', command: '', output: '' }])],
+      reservations: [await reserved('round-1', 'check', { state: 'complete', exit: 0 }, 'passing output')] });
     const text = await read((await compose()).input);
-    expect(text).toContain('- regression in src/parse.py: Trailing input is dropped. (criteria: criterion)');
-    expect(text).toContain('- criterion (fail): Ran parse("1 MB x"): returned 1048576');
-    expect(text).toContain('- other (pass): Ran pytest tests/test_units.py: 41 passed');
-    expect(text).toContain(join(scope.layout.location.storeRoot, 'work', 'run', 'stages', 'review', 'gate-attempt', '2'));
-    expect(text).not.toContain('Naming is odd');
-    expect(text).not.toContain('Overall reason');
-    expect(text).not.toContain('Fix every finding');
-    expect(text).toContain('## Findings to address');
+    expect(text).toContain('## The review reported a reproducible failure\n\n'
+      + 'Trailing input is dropped.\n\nCommand:\n\n```\nnode parse.js "1 MB x"\n```\n\nOutput:\n\n```\nreturned 1048576\n```');
+    for (const hidden of ['Naming is odd', 'Overall summary', 'passing output', 'The previous check failed', 'The check passed'])
+      expect(text).not.toContain(hidden);
   });
-  it('shows a re-reviewing gate the change since its last review and the earlier blockers as claims, and a first review neither', async () => {
-    reviewing('second');
-    project();
-    expect(await read((await compose()).input)).not.toContain('Since the previous review');
-    nextInvocation();
-    const first = gateReceipt('first', 1, 'rejected_repairable', [regression, advisory]);
-    project({ attempts: [startAttempt(), first] });
+  it('gives a later review the previous findings and only the change since the tree that review saw', async () => {
+    purpose('review');
+    const note = { reason: 'Naming is odd.', command: '', output: '' };
+    project({ ...withReview(), rounds: [round(1, 'passed'), round(2, 'passed')], attempts: [reviewAttempt([finding, note]), startAttempt()] });
     const text = await read((await compose()).input);
-    const call = vi.mocked(changeSince).mock.calls.at(-1)!;
-    expect(call[1]).toBe(h('base-tree'));
-    expect(call[5]).toBe(first.before);
-    expect(call[3]).toBe(join(baseDirectory(), 'since-review.patch'));
-    expect(text).toContain('## Since the previous review');
-    expect(text).toContain('blocking findings are claims, not facts');
-    expect(text).toContain('- regression in src/parse.py: Trailing input is dropped.');
-    for (const hidden of ['Naming is odd', 'Overall reason', 'rejected_repairable', 'Ran pytest']) expect(text).not.toContain(hidden);
+    expect(vi.mocked(changeSince).mock.calls.at(-1)!.at(-1)).toBe(h('reviewed'));
+    expect(text).toContain('The base is the tree the previous review saw.');
+    expect(text).toContain('## Findings of the previous review\n\nCheck only whether these are fixed and whether the change above breaks anything;'
+      + ' the rest was already reviewed. Report each one that still holds again.\n\nTrailing input is dropped.\n\nCommand:\n\n```\nnode parse.js "1 MB x"\n```'
+      + '\n\nOutput:\n\n```\nreturned 1048576\n```\n\nNaming is odd.\n\n## What to report');
   });
-  it('starts the delta at the latest review of the stage whatever it decided, and omits claims when it had no blockers', async () => {
-    reviewing('third');
-    const rejected = gateReceipt('first', 1, 'rejected_repairable', [regression]);
-    const accepted = { ...gateReceipt('second', 1, 'accepted', [advisory]), answer: review('accepted', [advisory], { criterion: { status: 'pass', evidence: 'ok' } }) };
-    project({ attempts: [startAttempt(), rejected, accepted] });
+  it('shows the review the results of the check it follows and nothing from earlier rounds', async () => {
+    purpose('review');
+    project({ rounds: [round(1, 'failed'), round(2, 'passed')], reservations: [
+      await reserved('round-1', 'check', { state: 'complete', exit: 7 }, 'first round output'),
+      await reserved('round-2', 'check', { state: 'complete', exit: 0 }, 'second round output')] });
     const text = await read((await compose()).input);
-    expect(vi.mocked(changeSince).mock.calls.at(-1)![5]).toBe(accepted.before);
-    expect(text).toContain('## Since the previous review');
-    expect(text).not.toContain('blocking findings follow');
-  });
-  it('names an external output the repair returned to its setup bytes in the delta, though the change from the base shows nothing', async () => {
-    reviewing('second');
-    project({ attempts: [startAttempt(), gateReceipt('first', 1, 'rejected_repairable', [regression])] });
-    const baseline = vi.mocked(changeSince).getMockImplementation()!;
-    vi.mocked(changeSince).mockImplementation(async (...args) => {
-      const view = get(await baseline(...args));
-      return { ok: true, value: args[5] ? { ...view, otherRoots: ['/out/report.txt'] } : view };
-    });
-    const text = await read((await compose()).input);
-    const [change, delta] = text.split('## Since the previous review');
-    expect(change).not.toContain('outside the working copy');
-    expect(delta).toContain('Elsewhere, these declared outputs changed too: /out/report.txt');
+    expect(text).toContain(`## Command results\n\n- check: exit 0, log ${join(baseDirectory(), 'commands', 'check.log')}`);
+    expect(text).not.toContain('exit 7');
+    expect(text).not.toContain('The previous check failed');
   });
   it('gives guidance verbatim, never to a gate', async () => {
     const content = await put('Exact guidance {unchanged}');
@@ -390,20 +379,8 @@ describe('input composition', () => {
      ...request.address } }, guidance: [{ intent: 'intent', cursor: 0, intervention: { kind: 'guide', address: originalAddress, content } }] };
     project();
     expect(await read((await compose()).input)).toContain('## Operator guidance\n\nExact guidance {unchanged}');
-    purpose('gate');
+    purpose('review');
     expect(await composeInput(request, answerSchema(request.context), scope, context.configRoot, tree)).toMatchObject({ ok: false, kind: 'conflict' });
-  });
-  it.each(['work', 'gate'] as const)('records what a %s was supplied for settlement to bind, in the audit and never in the message', async (kind) => {
-    purpose(kind);
-    const check = await receipt('check', { state: 'complete', exit: 0 });
-    request = { ...request, commandReview: { commands: [check], reusedCommands: [] } };
-    const result = get(await runAttempt(request, context));
-    const audit = JSON.parse(await read(result.audit));
-    if (kind === 'work') { expect(audit.review).toBeUndefined(); return; }
-    const projection = get(await readProjection(scope.journal));
-    expect(JSON.parse(await read(audit.review))).toEqual(JSON.parse(JSON.stringify(gateReview(projection, [check], []))));
-    expect(await read(audit.input)).not.toContain('"lineage"');
-    expect(result.evidence).not.toContainEqual(audit.review);
   });
   it('refuses a missing brief without truncation', async () => {
     project();
@@ -412,7 +389,7 @@ describe('input composition', () => {
   });
 });
 describe('one attempt', () => {
-  it.each(['work', 'gate'] as const)('runs one identified %s call for both backends with exact invocation context', async (kind) => {
+  it.each(['work', 'review'] as const)('runs one identified %s call for both backends with exact invocation context', async (kind) => {
     for (const backend of ['codex', 'claude'] as const) {
       if (backend === 'claude')
         nextInvocation();
@@ -449,6 +426,13 @@ describe('one attempt', () => {
     expect(result.evidence).toHaveLength(2);
     expect(context.adapter.invoke).toHaveBeenCalledTimes(1);
   });
+  it.each(['quota', 'duration', 'provider_unknown', 'closure_unknown'] as const)(
+   'takes no answer from a session that ended %s; its parseable draft stays evidence', async (ending) => {
+    await backendReply({ ending, ...(ending === 'closure_unknown' ? { closure: 'unknown' } : {}) });
+    const receipt = get(await runAttempt(request, context));
+    expect(receipt.answer).toBeUndefined();
+    expect(await read(receipt.answerRef!)).toBe(JSON.stringify(workAnswer()));
+  });
   it.each(['wrong-address', 'stale-plan', 'wrong-role', 'stale-context'] as const)('refuses %s before invocation', async (problem) => {
     if (problem === 'wrong-address')
       request = { ...request, address: { ...request.address, invocation: 2 } };
@@ -474,42 +458,37 @@ describe('one attempt', () => {
     await expect(runAttempt(request, context)).rejects.toThrow('Missing criterion');
     expect(context.adapter.invoke).not.toHaveBeenCalled();
   });
-  it('corrects an invalid answer after the next backend input includes the refusal and the answer', async () => {
-    await backendReply({}, '{broken');
-    const author = vi.mocked(context.adapter.invoke).getMockImplementation()!;
-    let reason: string | undefined;
-    vi.mocked(context.adapter.invoke).mockImplementation(async backend => {
-      const input = await read(backend.input);
-      if (reason) {
-        expect(input).toContain('{broken');
-        expect(input).toContain('## Your previous answer was not accepted');
-      }
-      if (reason && input.includes(reason)) return author(backend).then(async result => {
-        if (!result.ok) return result;
-        const answerBytes = await put(JSON.stringify(workAnswer()));
-        const raw = JSON.parse(await read(result.value.raw));
-        return {ok:true,value:{...result.value,answerBytes,raw:await put(JSON.stringify({...raw,answerBytes}))}};
-      });
-      return author(backend);
-    });
-    const refused = get(await runAttempt(request, context));
-    expect(refused.ending).toBe('invalid_answer');
-    expect(await read(refused.answerRef!)).toBe('{broken');
-    for (const ref of refused.evidence) { const refusal=decodeRefusal(blobs.get(ref.path)!);if(refusal)reason=refusal.detail; }
-    expect(reason).toContain('Answer must be valid JSON:');
-    const state=get(await readProjection(scope.journal));
-    vi.mocked(readProjection).mockResolvedValue({ok:true,value:{...state,attempts:[refused]}});
-    request={...request,evidence:refused.evidence};
-    nextInvocation();
-    const corrected=get(await runAttempt(request,context));
-    expect(corrected.ending).toBe('delivered');
-    expect(corrected.answer).toEqual(workAnswer());
-    expect(context.adapter.invoke).toHaveBeenCalledTimes(2);
-  });
   it('returns invalid-answer for malformed answers with no inner correction', async () => {
     await backendReply({}, '{broken');
     expect(get(await runAttempt(request, context)).ending).toBe('invalid_answer');
     expect(context.adapter.invoke).toHaveBeenCalledTimes(1);
+  });
+  // Sent as raw text, as a provider does: 'DEEP' stands for 7,500 nested arrays, which no serializer here could rebuild.
+  const nested = '['.repeat(7500) + ']'.repeat(7500);
+  const note = { reason: 'Note.', command: 'check', output: 'failed' };
+  const verdict = (finding: object, patch: object = {}) => JSON.stringify({ kind: 'review', answer: { summary: 'Observed.',
+    findings: [{ ...note, ...finding }], ...patch } }).replace('"DEEP"', nested);
+  it.each([
+    ['a numeric command', { command: 7 }],
+    ['7,500 nested arrays as its reason', { reason: 'DEEP' }],
+    ['an unknown extra field', { severity: 'low' }],
+  ])('delivers a review answer whose finding has %s', async (_name, finding) => {
+    purpose('review');
+    const sent = verdict(finding);
+    await backendReply({}, sent);
+    const receipt = get(await runAttempt(request, context));
+    expect(receipt).toMatchObject({ ending: 'delivered', answer: { kind: 'review' } });
+    expect(await read(receipt.answerRef!)).toBe(sent);
+  });
+  it.each([
+    ['findings list', {}, { findings: 'DEEP' }],
+    ['verdict field', {}, { outcome: 'accepted' }],
+  ])('ends invalid_answer on a malformed %s', async (_name, finding, patch) => {
+    purpose('review');
+    await backendReply({}, verdict(finding, patch));
+    const receipt = get(await runAttempt(request, context));
+    expect(receipt).toMatchObject({ ending: 'invalid_answer' });
+    expect(receipt.answer).toBeUndefined();
   });
   it('authenticates answer reference and request/schema binding', async () => {
     await backendReply({ answerBytes: { path: 'missing', sha256: h('missing') } });
@@ -528,8 +507,8 @@ describe('one attempt', () => {
     expect(await runAttempt(request, context)).toMatchObject({ ok: false, kind: 'unavailable' });
   });
   it('records changed gate trees for settlement and preserves unknown descendant closure', async () => {
-    purpose('gate');
-    await backendReply({}, { kind: 'gate', answer: { outcome: 'accepted', reason: 'Review', criteria: { criterion: { status: 'pass', evidence: 'Measured' } }, findings: [], remainingWork: [] } });
+    purpose('review');
+    await backendReply({}, { kind: 'review', answer: { summary: 'Review', findings: [] } });
     vi.mocked(captureTree).mockResolvedValueOnce({ ok: true, value: tree }).mockResolvedValueOnce({ ok: true, value: h('mutated') });
     const measured = get(await runAttempt(request, context));
     expect(measured.before).not.toBe(measured.after);
@@ -633,6 +612,8 @@ describe('commands', () => {
     [{ signal: 'SIGTERM', exit: null, durationMs: 90_000 }, 'signalled'],
     [{ terminationCause: 'duration', signal: null, exit: null, durationMs: 1 }, 'duration'],
     [{ state: 'not_started', exit: null }, 'preparation_failed'],
+    // Stopped before it started: the stop is the reason, not a failed preparation.
+    [{ state: 'not_started', terminationCause: 'cancelled', exit: null }, 'cancelled'],
   ] as const)('records direct unfinished/not-started facts %j', async (change, reason) => {
     processReceipt = { ...processReceipt, ...change };
     const req = await reserve();
@@ -806,7 +787,7 @@ it('refuses a noncanonical reservation identity before claiming its workspace', 
    ok: false, kind: 'invalid' });
   expect(launchInvocation).not.toHaveBeenCalled();
 });
-it.each(['work', 'gate'] as const)('retains %s scratch invocation context', async kind => {
+it.each(['work', 'review'] as const)('retains %s scratch invocation context', async kind => {
   purpose(kind);
   context = {...context,scope};
   const scratch = join(scope.layout.location.storeRoot,'work',request.address.run,'stages',request.address.stage,
