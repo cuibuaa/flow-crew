@@ -8,7 +8,7 @@ retained as reported release history, not current guarantees or benchmark eviden
 
 # Changelog
 
-## [Unreleased]
+## [0.13.0] - 2026-12-14
 
 ### Upgrade notes
 
