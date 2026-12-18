@@ -1,5 +1,6 @@
 import {ignoreRetired} from './retirement.mjs';
 import { nextLifecycle } from './lifecycle.mjs';
+import { workBegan } from './progress.mjs';
 // Shared wire fields for journal files and public read-only availability output, bundled into the session hook.
 /** @typedef {import('./runtime.js').RunStatusFile} RunStatusFile */
 /** @typedef {(value: any) => boolean} Check */
@@ -288,12 +289,13 @@ export const commandLimit = status => status.status === 'running' && status.atte
 
 /** Public display disposition, including availability states; escalation remains actionable retained work. An ended run whose delivery is
  * still being written is in progress, so every report of an ended run can name its patch.
+ * A run cancelled before any stage began owes no report: nobody has work to act on, and the cancel is the operator's own act.
  * @param {RunStatusFile} snapshot
  */
 export const consumerDisposition = snapshot => snapshot.deliveryPending ? {task:'in_progress',report:false} : ({
   preparing:{task:'in_progress',report:false}, pending:{task:'pending',report:false}, running:{task:'in_progress',report:false},
   refused:{task:'completed',report:true}, complete:{task:'completed',report:true}, accepted_blocked:{task:'completed',report:true},
-  incomplete:{task:'completed',report:true}, failed:{task:'completed',report:true}, cancelled:{task:'completed',report:true},
+  incomplete:{task:'completed',report:true}, failed:{task:'completed',report:true}, cancelled:{task:'completed',report:snapshot.stages === undefined || workBegan(snapshot) !== undefined},
   parked:{task:'in_progress',report:true}, escalated:{task:'in_progress',report:true},
   interrupted:{task:'in_progress',report:true}, unknown:{task:'in_progress',report:true}
 })[snapshot.status];

@@ -8,6 +8,17 @@ retained as reported release history, not current guarantees or benchmark eviden
 
 # Changelog
 
+## [Unreleased]
+
+### Added
+
+- `flowcrew monitor --background` starts the dashboard as a detached process, waits until it answers, prints the usual `FlowCrew monitor: <url>` line and exits 0 (or finds the one already serving the store). A server that cannot start makes the command exit nonzero and say why. Plain `flowcrew monitor` still serves in the foreground.
+
+### Fixed
+
+- The dashboard link given by a Codex session no longer goes dead as soon as the command that started it returns: `/fc-ship` and `/fc-status` now run `flowcrew monitor --background` instead of a shell `nohup ... &` that Codex ends together with the command.
+- A run you cancel before it ever started no longer sends a "cancelled" message to your notification command or your session. `flowcrew status` and the dashboard still show it as cancelled; every other state is reported as before.
+
 ## [0.13.0] - 2026-12-14
 
 ### Upgrade notes

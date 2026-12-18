@@ -65,8 +65,8 @@ flowcrew start <run-id>
 ```
 
 `<run-id>` is setup's returned `run`; start takes no brief file or setup options.
-Once it has started, run `nohup flowcrew monitor > <log> 2>&1 &`, which starts the dashboard or finds the one already serving this store.
-Report the operation result with the URL from the log's `FlowCrew monitor:` line (it opens on this computer only), and retain the run id beside the brief. On an unknown outcome
+Once it has started, run `flowcrew monitor --background`, which starts the dashboard or finds the one already serving this store and leaves it running.
+Report the operation result with the URL from its `FlowCrew monitor:` line (it opens on this computer only), and retain the run id beside the brief. On an unknown outcome
 follow the [exit-code rules](../guide/cli.md#exits-and-storage).
 In Claude Code with the `flowcrew` plugin active, its hook brings a bound run's message to this session, even one opened before the plugin was installed: do not poll or watch the run ([session integration](../guide/session-push.md)).
 

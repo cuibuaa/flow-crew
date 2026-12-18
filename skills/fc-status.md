@@ -27,10 +27,10 @@ An interrupted run shows the exact manual resume command. See
 
 ## Open the dashboard
 
-When the user asks for the dashboard, run `nohup flowcrew monitor > <log> 2>&1 &`, which starts it or
-finds the one already serving this store, and give the user the URL from the log's `FlowCrew monitor:`
-line; it opens on this computer only. Pass `--store-root DIR` only when the user selected a store
-explicitly. Leave the server running; it is read-only and `GET` only.
+When the user asks for the dashboard, run `flowcrew monitor --background`, which starts it or
+finds the one already serving this store and leaves it running after the command returns, and give the
+user the URL from its `FlowCrew monitor:` line; it opens on this computer only. Pass `--store-root DIR` only when the user selected a store
+explicitly. The server is read-only and `GET` only.
 
 Never start, resume, cancel or land work from this skill. To steer, stop or keep the
 results of a run, tell the user to ask the session that launched it.

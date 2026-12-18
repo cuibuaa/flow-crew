@@ -4,7 +4,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { message, notify, recordChannel, recordDelivery, withDelivery } from '../../rewrite-src/host/session-push.mjs';
-import { asked } from '../../rewrite-src/contract/status.mjs';
+import { asked, consumerDisposition, reportable } from '../../rewrite-src/contract/status.mjs';
 import { identity } from '../../rewrite-src/host/identity.mjs';
 import type { RunStatus, RunStatusFile } from '../../rewrite-src/contract/runtime.js';
 import { status } from '../fixtures/rewrite-hooks.js';
@@ -17,6 +17,8 @@ const publish = (value: RunStatusFile) => writeFileSync(join(run, 'status.json')
 const calls = () => existsSync(log) ? readFileSync(log, 'utf8').trim().split('\n').filter(Boolean).map(line => JSON.parse(line)) : [];
 const delivery = (value: RunStatusFile) => withDelivery(value, run).notification.delivery;
 const bound = (state: RunStatus) => status('R', state, 'codex:thread-1');
+// A prepared run discarded before `start` has no stage that began; one that worked has.
+const stage = (startedAt: string | null) => ({ id: 'work', purpose: 'work', role: 'work', after: [], goal: 'Deliver.', instruction: 'Deliver.', commands: [], revision: 'r_1', state: 'pending', attempts: 0, lastEnding: null, verdict: null, startedAt, settledAt: null, segments: [] });
 const quick = { pause: async () => undefined, timeoutMs: 5000 };
 
 beforeEach(() => {
@@ -112,6 +114,22 @@ describe('Codex transport', () => {
     expect(delivery(value)).toMatchObject({ result: 'accepted' });
   });
 
+  // A prepared run the operator or assistant discards before `start` has no stage that began: nothing is owed to anyone.
+  const cancelled = (startedAt: string | null) => ({ ...bound('cancelled'), stages: [stage(startedAt)] }) as unknown as RunStatusFile;
+
+  it('owes no message for a run cancelled before it started, and still one for a cancelled run that had begun', async () => {
+    expect(reportable(cancelled(null))).toBe(false);
+    expect(consumerDisposition(cancelled(null))).toEqual({ task: 'completed', report: false });
+    expect(reportable(cancelled('2020-01-01T00:00:01.000Z'))).toBe(true);
+    for (const state of ['refused', 'failed', 'parked'] as const) expect(reportable({ ...bound(state), stages: [stage(null)] } as unknown as RunStatusFile)).toBe(true);
+    publish(cancelled(null));
+    await notify(run, environment(), quick);
+    expect(calls()).toHaveLength(0);
+    publish(cancelled('2020-01-01T00:00:01.000Z'));
+    await notify(run, environment(), quick);
+    expect(calls()).toHaveLength(1);
+  });
+
   it('holds the report of an ended run until its delivery is written', async () => {
     const ended = bound('complete'), paths = { directory: '/d', patch: '/d/changes.patch' };
     publish({ ...ended, deliveryPending: [await identity()].map(owner => ({ ...owner, authority: 'synthetic' })) });
@@ -180,6 +198,17 @@ describe('notification command', () => {
     await notify(run, environment(), quick);
     expect(events()).toHaveLength(2); expect(events()[1]).toMatchObject({ state: 'cancelled', reopen: { command: 'codex resume thread-1' } });
     expect(calls()).toHaveLength(1); // the session is told as well, by its own record
+  });
+
+  it('is not run for a run cancelled before it started, and is for one cancelled after work began', async () => {
+    recordChannel(run, collect());
+    const unstarted = { ...status('R', 'cancelled'), stages: [stage(null)] } as unknown as RunStatusFile;
+    publish(unstarted);
+    await notify(run, environment(), quick);
+    expect(events()).toHaveLength(0);
+    publish({ ...unstarted, stages: [{ ...unstarted.stages![0], startedAt: '2020-01-01T00:00:01.000Z' }] } as unknown as RunStatusFile);
+    await notify(run, environment(), quick);
+    expect(events()).toHaveLength(1); expect(events()[0]).toMatchObject({ state: 'cancelled' });
   });
 
   it.each([

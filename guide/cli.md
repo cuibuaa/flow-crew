@@ -39,7 +39,7 @@ Retired declaration keys produce an advisory on stderr ([configuration](configur
 
 | Command | Behavior |
 |---|---|
-| `flowcrew monitor [--port N] [--host H] [--store-root DIR ...]` | Serve the GET-only dashboard and print its URL (default `http://127.0.0.1:8795`); when one already serves the same stores on that host and port, print its URL and exit 0 |
+| `flowcrew monitor [--port N] [--host H] [--store-root DIR ...] [--background]` | Serve the GET-only dashboard and print its URL (default `http://127.0.0.1:8795`); when one already serves the same stores on that host and port, print its URL and exit 0. With `--background` the server runs detached, so it keeps serving after the command returns and after the tool call or shell that ran it ends; the command prints the same URL line once the server answers, or exits nonzero with the reason |
 | `flowcrew status [<run-id> [--brief]]` | Inspect one run, print its stored brief with `--brief`, or list runs across projects in the selected store |
 | `flowcrew guide <run-id> <text>` | Queue author context without interrupting |
 | `flowcrew cancel <run-id>` | Record cancellation and end the run; safe to repeat ([stopping](operations.md#inspect-guide-and-stop), [wait/refusal](operations.md#runtime-pin-and-restart), [delivery](operations.md#the-delivery)) |
@@ -57,7 +57,7 @@ hold one. With `--port`, a port held by anything else is an error. A dashboard s
 
 Monitor uses the same default store as the CLI. Repeat `--store-root DIR` to read
 multiple stores; supplying roots replaces the default. Stop the foreground server with
-Ctrl-C. The dashboard is read-only; act in the owning Claude Code or Codex session.
+Ctrl-C; a `--background` server has no terminal, so stop it by its process (it holds the port it printed). The dashboard is read-only; act in the owning Claude Code or Codex session.
 
 Guidance delivery, its `pending` and `delivered` states, and which runs refuse guide and resume are described in [operations](operations.md#inspect-guide-and-stop).
 Prepare a new run with retained outputs as inputs to change workflow structure.

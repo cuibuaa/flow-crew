@@ -55,10 +55,11 @@ const commands: Record<string, { readonly usage: string; readonly options: Optio
     requester: { type: 'string' } }, usage: `setup <brief> [--project <dir>] [--backend codex|claude] [--config <file>] [--template <name>] [--requester <session>]
                                             Record the brief and options as a prepared run; prints its run id` },
   start: { operands: [1], options: {}, usage: `start <run-id>                             Launch exactly what setup recorded` },
-  monitor: { operands: [0], options: { port: { type: 'string' }, host: { type: 'string' }, 'store-root': { type: 'string', multiple: true } },
-    usage: `monitor [--port N] [--host H] [--store-root DIR ...]
+  monitor: { operands: [0], options: { port: { type: 'string' }, host: { type: 'string' }, 'store-root': { type: 'string', multiple: true }, background: { type: 'boolean' } },
+    usage: `monitor [--port N] [--host H] [--store-root DIR ...] [--background]
                                             Serve the read-only dashboard (127.0.0.1:8795), or print the URL of
-                                            the one already serving these stores` },
+                                            the one already serving these stores; --background leaves the server
+                                            running after this command exits` },
   status: { operands: [0, 1], options: { brief: { type: 'boolean' } },
     usage: `status [<run-id> [--brief]]                Read one run (--brief prints its stored brief) or list; never rewrite status.json` },
   guide: { operands: [2], options: {}, usage: `guide <run-id> <text>                       Queue author guidance; never interrupt` },
@@ -106,6 +107,7 @@ export async function main(argv: readonly string[], context: MainContext): Promi
     if (!commands[command].operands.includes(positionals.length)) throw new InputError('Wrong arguments; use flowcrew --help');
     let storeRoot = resolve(context.cwd, context.storeRoot), home = resolve(context.cwd, context.home);
     if (command === 'monitor') {
+      if (values.background) return await monitorInBackground(argv.filter(arg => arg !== '--background'), storeRoot, home, context);
       const port = values.port === undefined ? undefined : String(values.port);
       const { openMonitor, validMonitorPort } = await import(new URL('../../dist-monitor/rewrite-monitor/server.js', import.meta.url).href);
       if (port !== undefined && (!/^[0-9]+$/.test(port) || !validMonitorPort(Number(port)))) throw new InputError('Port must be 0..65535');
@@ -247,6 +249,27 @@ export async function main(argv: readonly string[], context: MainContext): Promi
     if (creation?.state === 'confirmed') launchSender(0, join(creation.location.storeRoot, 'runs', creation.location.run), boundTo, dirname(creation.location.database), context);
     return reportFailure(error, context, creation);
   }
+}
+
+/** `monitor --background`: the server is a detached process of its own, so it outlives the command and whatever tool call ran it.
+ * The command waits for the server's one output line and relays it; a server that exits first fails the command with its reason. */
+async function monitorInBackground(argv: readonly string[], storeRoot: string, home: string, context: MainContext): Promise<0 | 1 | 2 | 3> {
+  // The child decodes the same arguments the foreground command would, so there is one interpretation of them.
+  const child = spawn(process.execPath, [fileURLToPath(new URL('../cli.js', import.meta.url)), ...argv],
+    { cwd: context.cwd, env: { ...context.environment, FLOWCREW_STORE_ROOT: storeRoot, FC_HOME: home }, detached: true, stdio: ['ignore', 'pipe', 'pipe'] });
+  let out = '', err = '';
+  child.stderr.on('data', bytes => { err += bytes; });
+  const line = await new Promise<string | number>(done => {
+    child.stdout.on('data', bytes => { out += bytes; if (out.includes('\n')) done(out); });
+    child.once('close', code => done(code ?? 1));
+  });
+  if (typeof line === 'string') {
+    child.stdout.destroy(); child.stderr.destroy(); child.unref();
+    await context.stdout(Buffer.from(line));
+    return 0;
+  }
+  await context.stderr(Buffer.from(err || 'FlowCrew monitor did not start\n'));
+  return line === 2 || line === 3 ? line : 1;
 }
 
 /** Every command that can leave a run owing a message launches its sender, which exits at once when nothing is owed. The sender takes the command's own environment:
